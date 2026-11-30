@@ -1,13 +1,14 @@
-//! La interfaz común de los backends de modelo.
+//! La política de concurrencia y de descarte sobre un backend de modelo.
 //!
-//! El motor de conversación y la interfaz D-Bus sólo conocen este rasgo. Lo
-//! implementan Ollama ([`crate::ollama`]), cualquier servidor compatible con la
-//! API de OpenAI ([`crate::openai`]) y [`RejectedBackend`], que es lo que queda
-//! cuando la configuración no se puede usar. Las pruebas pueden poner uno de
-//! mentira.
+//! El rasgo [`ModelBackend`] y sus tipos viven en el crate compartido
+//! [`vasak_assistant_ipc`]: los comparten el demonio (que llama al rasgo) y el
+//! broker (que lo implementa sobre HTTP). Acá, del lado del demonio, quedan las
+//! piezas que son política del servicio y no van por el puente de red:
+//! [`Limited`] (el tope de pedidos simultáneos y la caché corta del modelo
+//! activo) y [`RejectedBackend`] (lo que se responde cuando la configuración no
+//! se puede usar). El cliente IPC que implementa el rasgo contra el broker vive
+//! en [`crate::broker_client`].
 
-use std::future::Future;
-use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -15,95 +16,12 @@ use tokio::sync::{Semaphore, SemaphorePermit};
 
 use vasak_assistant_protocol::{Message, ModelInfo};
 
-/// Un futuro en caja: el rasgo se usa como `dyn`, y un `async fn` en un rasgo
-/// no se puede.
-pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
-
-/// Por qué el backend no respondió.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum BackendError {
-    /// No hay con quién hablar: el proveedor no corre, no tiene el modelo, pide
-    /// una clave que no hay, o la configuración no se puede usar. El texto es
-    /// para la persona.
-    Unavailable(String),
-    /// Respondió, pero algo que no sirve: un estado HTTP de error, un cuerpo
-    /// ilegible o demasiado grande, o tardó más de la cuenta.
-    Failed(String),
-    /// El modelo responde, pero la configuración no deja usarlo: el modelo por
-    /// omisión de Ollama corre en la nube y no hay `allow_remote`. El texto es
-    /// para la persona.
-    NotAllowed(String),
-    /// El rechazo de [`ModelBackend::chat_local_only`]: el modelo que
-    /// respondería no es local, y no se mandó nada. El texto es [`NOT_LOCAL`].
-    NotLocal,
-    /// Como [`Self::NotLocal`], pero ya se mandó: la respuesta del chat dijo
-    /// que la respondió un modelo remoto (Ollama, `remote_host`) y se
-    /// descartó. El texto es [`REMOTE_AFTER_SEND`].
-    RemoteAfterSend,
-    /// El cupo de `models` está lleno. El servicio lo devuelve como `Busy`
-    /// ([`crate::service::to_dbus`]); el texto es [`METADATA_BUSY`].
-    Busy,
-}
-
-impl BackendError {
-    /// El texto para la persona.
-    pub fn text(&self) -> &str {
-        match self {
-            Self::Unavailable(text) | Self::Failed(text) | Self::NotAllowed(text) => text,
-            Self::NotLocal => NOT_LOCAL,
-            Self::RemoteAfterSend => REMOTE_AFTER_SEND,
-            Self::Busy => METADATA_BUSY,
-        }
-    }
-}
-
-pub trait ModelBackend: Send + Sync {
-    /// Lo que se sabe sin preguntarle nada a nadie: proveedor, host, si es
-    /// local, y el modelo configurado (vacío si se elige solo).
-    fn info(&self) -> ModelInfo;
-
-    /// Los modelos que el proveedor tiene. Sirve también para saber si está.
-    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>>;
-
-    /// El modelo con el que se va a responder: el configurado o, si no hay, uno
-    /// que el proveedor tenga.
-    fn active_model(&self) -> BoxFuture<'_, Result<ModelInfo, BackendError>>;
-
-    /// La respuesta del modelo a la conversación, que termina con el mensaje de
-    /// la persona.
-    fn chat<'a>(&'a self, messages: &'a [Message]) -> BoxFuture<'a, Result<String, BackendError>>;
-
-    /// Como [`Self::chat`], pero sólo si el modelo que responde es local: lo
-    /// decide la misma resolución que manda el pedido, así nada que haya
-    /// pasado la puerta de la memoria sale por un cambio de modelo en el
-    /// medio. Si no es local, o no se pudo saber, contesta
-    /// [`BackendError::NotLocal`] sin mandar nada. Por omisión decide
-    /// [`Self::info`], que vale para un backend cuya dirección y modelo son
-    /// fijos (el de OpenAI); el de Ollama lo resuelve por pedido.
-    fn chat_local_only<'a>(
-        &'a self,
-        messages: &'a [Message],
-    ) -> BoxFuture<'a, Result<String, BackendError>> {
-        Box::pin(async move {
-            if !self.info().local {
-                return Err(BackendError::NotLocal);
-            }
-            self.chat(messages).await
-        })
-    }
-}
-
-/// El motivo de [`ModelBackend::chat_local_only`] cuando el modelo no es local.
-pub const NOT_LOCAL: &str =
-    "El modelo que respondería no es local: lo que viene de la memoria no se le manda.";
-
-/// El motivo de [`BackendError::RemoteAfterSend`].
-pub const REMOTE_AFTER_SEND: &str =
-    "El modelo que respondió no era local: el pedido ya había salido y la respuesta se descartó.";
-
-/// El motivo de `models` cuando el cupo de modelos está lleno.
-pub const METADATA_BUSY: &str =
-    "Hay demasiados pedidos de la lista de modelos a la vez: volvé a intentarlo en un momento.";
+pub use vasak_assistant_ipc::{
+    BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolCall, ToolDef, METADATA_BUSY,
+};
+// `flatten_messages`, `NOT_LOCAL` y `REMOTE_AFTER_SEND` sólo los usan las pruebas;
+// las que los necesitan los toman de `vasak_assistant_ipc` directo, así este
+// `pub use` no queda sin uso en la compilación sin pruebas.
 
 /// El backend que queda cuando la configuración no se puede usar (un remoto sin
 /// permiso, una dirección inválida…): responde siempre «no disponible» con el
@@ -261,6 +179,47 @@ impl ModelBackend for Limited {
             result
         })
     }
+
+    fn supports_tools(&self) -> bool {
+        self.inner.supports_tools()
+    }
+
+    fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
+        // Sin lugar libre, `Busy`: la consulta del modelo va con el cupo de
+        // metadatos, no con el de los chats (#3).
+        Box::pin(async move {
+            let _permit = self.metadata_permit().await?;
+            self.inner.active_supports_tools().await
+        })
+    }
+
+    fn chat_tools<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: &'a [ToolDef],
+    ) -> BoxFuture<'a, Result<ModelTurn, BackendError>> {
+        Box::pin(async move {
+            let _permit = self.permit().await?;
+            let started = Instant::now();
+            let result = self.inner.chat_tools(messages, tools).await;
+            log_request(&self.inner, "chat_tools", started, &result);
+            result
+        })
+    }
+
+    fn chat_tools_local_only<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: &'a [ToolDef],
+    ) -> BoxFuture<'a, Result<ModelTurn, BackendError>> {
+        Box::pin(async move {
+            let _permit = self.permit().await?;
+            let started = Instant::now();
+            let result = self.inner.chat_tools_local_only(messages, tools).await;
+            log_request(&self.inner, "chat_tools_local_only", started, &result);
+            result
+        })
+    }
 }
 
 async fn acquire(semaphore: &Semaphore) -> Result<SemaphorePermit<'_>, BackendError> {
@@ -332,19 +291,8 @@ mod tests {
     use super::*;
     use crate::test_support::model_info;
 
-    #[test]
-    fn el_texto_de_cada_variante_es_el_que_le_toca() {
-        for (error, text) in [
-            (BackendError::Unavailable("a".into()), "a"),
-            (BackendError::Failed("b".into()), "b"),
-            (BackendError::NotAllowed("c".into()), "c"),
-            (BackendError::NotLocal, NOT_LOCAL),
-            (BackendError::RemoteAfterSend, REMOTE_AFTER_SEND),
-            (BackendError::Busy, METADATA_BUSY),
-        ] {
-            assert_eq!(error.text(), text, "{error:?}");
-        }
-    }
+    // El texto de cada variante de `BackendError` se prueba en el crate `ipc`,
+    // donde vive el tipo.
 
     fn rejected() -> RejectedBackend {
         RejectedBackend {
@@ -540,11 +488,13 @@ mod tests {
 #[cfg(test)]
 mod log_tests {
     use super::*;
-    use crate::ollama::OllamaBackend;
-    use crate::openai::OpenAiBackend;
-    use crate::test_support::{
-        capture_logs, client, closed_port_url, local_selection, FakeServer, FixedKey, LogCapture,
-        Reply, ScriptedBackend,
+    // Los backends reales viven en el broker; las pruebas de integración los
+    // manejan con la bandera `test-support`, igual que las del demonio.
+    use crate::test_support::{capture_logs, LogCapture, ScriptedBackend};
+    use vasak_assistant_broker::ollama::OllamaBackend;
+    use vasak_assistant_broker::openai::OpenAiBackend;
+    use vasak_assistant_broker::test_support::{
+        client, closed_port_url, local_selection, FakeServer, FixedKey, Reply,
     };
     use vasak_assistant_protocol::Role;
 
@@ -779,7 +729,7 @@ mod log_tests {
     async fn una_direccion_con_usuario_clave_y_consulta_no_se_repite_en_un_error_de_conexion() {
         let port_url = closed_port_url();
         let mut selection = local_selection("ollama", &port_url, None);
-        selection.url = reqwest::Url::parse(&port_url.replacen(
+        selection.url = url::Url::parse(&port_url.replacen(
             "http://",
             "http://usuariocanario:clavecanaria@",
             1,
@@ -1276,3 +1226,7 @@ mod metadata_tests {
         assert!(meta.peak.load(Ordering::SeqCst) <= MAX_METADATA_IN_FLIGHT);
     }
 }
+
+#[cfg(test)]
+#[path = "backend_tools_tests.rs"]
+mod tools_tests;

@@ -10,7 +10,10 @@ use reqwest::{Client, StatusCode, Url};
 use serde::{Deserialize, Serialize};
 use vasak_assistant_protocol::{Message, ModelInfo};
 
-use crate::backend::{BackendError, BoxFuture, ModelBackend};
+use vasak_assistant_ipc::{
+    BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolCall, ToolDef,
+};
+
 use crate::config::Selection;
 use crate::http::{self, CHAT_TIMEOUT, LIST_TIMEOUT};
 
@@ -64,6 +67,35 @@ impl OllamaBackend {
         parse_tags(&http::read_capped(self.base(), response).await?)
     }
 
+    /// Si el modelo efectivo tiene la capacidad `tools`. Lo dice `/api/show`
+    /// en `capabilities`: un modelo local sin esa capacidad rechaza cualquier
+    /// pedido con herramientas, hasta un saludo, así que no hay que ofrecérselas.
+    async fn model_supports_tools(&self) -> Result<bool, BackendError> {
+        let (model, _remote) = self.resolve_model().await?;
+        let response = self
+            .client
+            .post(http::endpoint(self.base(), "api/show")?)
+            .timeout(LIST_TIMEOUT)
+            .json(&ShowRequest { model: &model })
+            .send()
+            .await
+            .map_err(|error| http::map_error(self.base(), error))?;
+        tracing::debug!(
+            backend = "ollama",
+            operation = "api/show",
+            model = model.as_str(),
+            status = response.status().as_u16(),
+            "respuesta HTTP"
+        );
+        if !response.status().is_success() {
+            return Err(BackendError::Failed(format!(
+                "Ollama respondió {} al detalle del modelo",
+                response.status()
+            )));
+        }
+        parse_capabilities(&http::read_capped(self.base(), response).await?)
+    }
+
     /// El modelo con el que responder y si corre fuera de la máquina.
     async fn resolve_model(&self) -> Result<(String, bool), BackendError> {
         let installed = self.installed_models().await?;
@@ -80,36 +112,40 @@ impl OllamaBackend {
         Ok((model, remote))
     }
 
-    /// Una sola resolución del modelo para decidir y mandar. Con
-    /// `require_local`, si el modelo resuelto no es local (`cloud`, o una
-    /// dirección remota) no se manda nada.
-    async fn send_chat(
-        &self,
-        messages: &[Message],
-        require_local: bool,
-    ) -> Result<String, BackendError> {
+    /// Resuelve el modelo del pedido y aplica `require_local`: la selección y no
+    /// `info`, así decide con la resolución de este pedido y no con la última de
+    /// cualquiera. Si se pide local y el modelo resuelto no lo es (`cloud`, o
+    /// una dirección remota), no se manda nada ([`BackendError::NotLocal`]).
+    async fn resolve_for(&self, require_local: bool) -> Result<String, BackendError> {
         let (model, remote) = self.resolve_model().await?;
-        // La selección y no `info`: ésta decide con la resolución de este
-        // pedido, no con la última de cualquiera.
         if require_local && !(self.selection.local && !remote) {
             return Err(BackendError::NotLocal);
         }
+        Ok(model)
+    }
+
+    /// Manda el pedido ya armado a `/api/chat`, registra la respuesta, mira el
+    /// status y lee el cuerpo con tope; descarta la respuesta de un modelo que
+    /// cambió a remoto en el medio, sin dejar el host en el registro. Lo
+    /// comparten el chat común y el de herramientas.
+    async fn post_api_chat(
+        &self,
+        model: &str,
+        body: &impl Serialize,
+        require_local: bool,
+    ) -> Result<ChatResponse, BackendError> {
         let response = self
             .client
             .post(http::endpoint(self.base(), "api/chat")?)
             .timeout(CHAT_TIMEOUT)
-            .json(&ChatRequest {
-                model: &model,
-                messages,
-                stream: false,
-            })
+            .json(body)
             .send()
             .await
             .map_err(|error| http::map_error(self.base(), error))?;
         tracing::debug!(
             backend = "ollama",
             operation = "api/chat",
-            model = model.as_str(),
+            model,
             status = response.status().as_u16(),
             "respuesta HTTP"
         );
@@ -117,7 +153,7 @@ impl OllamaBackend {
             status if status.is_success() => {}
             // Ollama contesta 404 cuando el modelo no está: se pudo borrar entre
             // la lista y el pedido.
-            StatusCode::NOT_FOUND => return Err(model_missing(&model)),
+            StatusCode::NOT_FOUND => return Err(model_missing(model)),
             status => {
                 return Err(BackendError::Failed(format!(
                     "Ollama respondió {status} al pedido de chat"
@@ -138,10 +174,70 @@ impl OllamaBackend {
             return Err(if self.allow_remote {
                 BackendError::RemoteAfterSend
             } else {
-                remote_not_allowed(&model)
+                remote_not_allowed(model)
             });
         }
+        Ok(reply)
+    }
+
+    /// Una sola resolución del modelo para decidir y mandar. Con
+    /// `require_local`, si el modelo resuelto no es local (`cloud`, o una
+    /// dirección remota) no se manda nada.
+    async fn send_chat(
+        &self,
+        messages: &[Message],
+        require_local: bool,
+    ) -> Result<String, BackendError> {
+        let model = self.resolve_for(require_local).await?;
+        let reply = self
+            .post_api_chat(
+                &model,
+                &http::ChatRequest {
+                    model: &model,
+                    messages,
+                    stream: false,
+                },
+                require_local,
+            )
+            .await?;
         Ok(reply.message.content)
+    }
+
+    /// Un turno con herramientas: igual que [`Self::send_chat`] pero manda las
+    /// `tools` y lee `message.tool_calls`. Con `require_local`, si el modelo
+    /// resuelto no es local no se manda nada ([`BackendError::NotLocal`]).
+    async fn send_chat_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+        require_local: bool,
+    ) -> Result<ModelTurn, BackendError> {
+        let model = self.resolve_for(require_local).await?;
+        let payload = http::ToolsChatRequest {
+            model: &model,
+            messages: messages.iter().map(ollama_message).collect(),
+            stream: false,
+            tools: tools.iter().map(http::tool_spec).collect(),
+        };
+        let reply = self.post_api_chat(&model, &payload, require_local).await?;
+        if reply.message.tool_calls.is_empty() {
+            Ok(ModelTurn::Text(reply.message.content))
+        } else {
+            Ok(ModelTurn::Calls(
+                reply
+                    .message
+                    .tool_calls
+                    .into_iter()
+                    .map(|call| ToolCall {
+                        // Ollama no manda un id de llamada: se genera uno para
+                        // aparear el resultado.
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: call.function.name,
+                        arguments: call.function.arguments,
+                    })
+                    .collect(),
+            ))
+        }
     }
 }
 
@@ -181,15 +277,78 @@ impl ModelBackend for OllamaBackend {
     ) -> BoxFuture<'a, Result<String, BackendError>> {
         Box::pin(self.send_chat(messages, true))
     }
+
+    fn supports_tools(&self) -> bool {
+        true
+    }
+
+    fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
+        Box::pin(self.model_supports_tools())
+    }
+
+    fn chat_tools<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: &'a [ToolDef],
+    ) -> BoxFuture<'a, Result<ModelTurn, BackendError>> {
+        Box::pin(self.send_chat_tools(messages, tools, false))
+    }
+
+    fn chat_tools_local_only<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: &'a [ToolDef],
+    ) -> BoxFuture<'a, Result<ModelTurn, BackendError>> {
+        Box::pin(self.send_chat_tools(messages, tools, true))
+    }
+}
+
+/// Un mensaje del hilo en el formato de Ollama.
+fn ollama_message(message: &ChatMessage) -> serde_json::Value {
+    use serde_json::json;
+    match message {
+        ChatMessage::System(content) => json!({"role": "system", "content": content}),
+        ChatMessage::User(content) => json!({"role": "user", "content": content}),
+        ChatMessage::Assistant { text, calls } if calls.is_empty() => {
+            json!({"role": "assistant", "content": text})
+        }
+        ChatMessage::Assistant { text, calls } => json!({
+            "role": "assistant",
+            "content": text,
+            "tool_calls": calls
+                .iter()
+                .map(|call| json!({"function": {"name": call.name, "arguments": call.arguments}}))
+                .collect::<Vec<_>>(),
+        }),
+        ChatMessage::Tool { content, .. } => json!({"role": "tool", "content": content}),
+    }
 }
 
 // ── Lo que va y viene ─────────────────────────────────────────────────────────
 
+/// El pedido a `/api/show`: sólo el nombre del modelo.
 #[derive(Serialize)]
-struct ChatRequest<'a> {
+struct ShowRequest<'a> {
     model: &'a str,
-    messages: &'a [Message],
-    stream: bool,
+}
+
+/// La respuesta de `/api/show`. `capabilities` lista lo que el modelo sabe
+/// hacer (`"completion"`, `"tools"`, …); falta en versiones viejas de Ollama.
+#[derive(Debug, Deserialize)]
+pub struct ShowResponse {
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+/// Si `/api/show` dice que el modelo tiene la capacidad `tools`.
+pub fn parse_capabilities(body: &[u8]) -> Result<bool, BackendError> {
+    serde_json::from_slice::<ShowResponse>(body)
+        .map(|show| {
+            show.capabilities
+                .iter()
+                .any(|capability| capability == "tools")
+        })
+        .map_err(|_| BackendError::Failed("detalle del modelo ilegible".into()))
 }
 
 /// La respuesta de `/api/chat`. `remote_host` (con `omitempty`) dice si la
@@ -201,10 +360,28 @@ pub struct ChatResponse {
     pub remote_host: String,
 }
 
-/// El mensaje de la respuesta de `/api/chat`: sólo el texto.
+/// El mensaje de la respuesta de `/api/chat`: el texto y, si el modelo las pidió,
+/// las llamadas a herramientas.
 #[derive(Debug, Deserialize)]
 pub struct ChatResponseMessage {
     pub content: String,
+    #[serde(default)]
+    pub tool_calls: Vec<OllamaToolCall>,
+}
+
+/// Una llamada a herramienta de la respuesta de Ollama. No trae id: lo genera
+/// [`OllamaBackend::send_chat_tools`].
+#[derive(Debug, Deserialize)]
+pub struct OllamaToolCall {
+    pub function: OllamaToolFunction,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct OllamaToolFunction {
+    pub name: String,
+    /// Ollama manda los argumentos como objeto JSON, no como texto.
+    #[serde(default)]
+    pub arguments: serde_json::Value,
 }
 
 /// La respuesta de `/api/tags`: una fila por modelo instalado.
@@ -973,3 +1150,7 @@ mod tests {
         assert_eq!(chats(&server), 0);
     }
 }
+
+#[cfg(test)]
+#[path = "ollama_tools_tests.rs"]
+mod tools_tests;

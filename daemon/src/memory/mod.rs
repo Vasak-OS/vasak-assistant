@@ -68,7 +68,7 @@ use std::sync::Arc;
 use grafeo::{Config, EncryptionConfig, GrafeoDB, KeyChain, Value};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, Semaphore};
-use vasak_assistant_protocol::{Error, MemoryStatus, Message, Role};
+use vasak_assistant_protocol::{Error, Memory as MemoryRecord, MemoryStatus, Message, Role};
 use zeroize::Zeroizing;
 
 use crate::backend::ModelBackend;
@@ -162,6 +162,11 @@ pub struct Memory {
     /// Si ya se podó en el episodio actual sobre [`MAX_MEMORY_DISK_BYTES`].
     /// Se limpia cuando la base vuelve a estar dentro del tope.
     pruned_over_limit: Arc<AtomicBool>,
+    /// Si ya se compactó (se reescribió dejando sólo lo vivo) en el episodio
+    /// actual sobre [`MAX_MEMORY_DISK_BYTES`]: una sola vez por episodio, para
+    /// no reescribir la base en cada intento mientras siga pasada. Se limpia
+    /// cuando una escritura entra (la base volvió dentro del tope).
+    compacted_over_limit: Arc<AtomicBool>,
     /// El último motivo por el que no se pudo abrir la base, para registrarlo
     /// sólo cuando cambia.
     last_open_problem: parking_lot::Mutex<Option<&'static str>>,
@@ -235,6 +240,7 @@ impl Memory {
             epoch: AtomicU64::new(0),
             windows: parking_lot::Mutex::default(),
             pruned_over_limit: Arc::default(),
+            compacted_over_limit: Arc::default(),
             last_open_problem: parking_lot::Mutex::default(),
             forgotten: parking_lot::Mutex::default(),
             pending_deletes: parking_lot::Mutex::default(),
@@ -385,6 +391,8 @@ impl Memory {
         ) else {
             return;
         };
+        // El último mensaje de la persona, para fundar Style/Correction (#10).
+        let last_user = user.content.clone();
         let Some(gate) = learn::worth_learning(&user.content, &reply.content, user_turns) else {
             return;
         };
@@ -446,7 +454,14 @@ impl Memory {
                     return;
                 }
             };
-            let extraction = learn::parse_extraction(&reply);
+            let mut extraction = learn::parse_extraction(&reply);
+            // #10: un Style/Correction se inyecta en todos los turnos y con el
+            // peso más alto, así que sólo se acepta si nace de lo que dijo la
+            // persona —no de un texto pegado que el modelo haya convertido en
+            // «preferencia»—.
+            extraction
+                .items
+                .retain(|item| learn::item_is_grounded(item.kind, &item.text, &last_user));
             if extraction.items.is_empty() && extraction.summary.is_none() {
                 tracing::debug!(
                     conversation = %short_id(&conversation_id),
@@ -517,20 +532,104 @@ impl Memory {
         }
         let (dir, conversation_id) = (dir.clone(), conversation_id.to_owned());
         let pruned = self.pruned_over_limit.clone();
-        let (written, live) = blocking(move || {
-            let written =
-                write(&db, &dir, &extraction, &conversation_id, &pruned).map_err(db_error)?;
-            Ok((written, schema::summarized_conversations(&db)))
+        let extraction = Arc::new(extraction);
+        let (wrote, live) = {
+            let (db, dir, conversation_id, pruned, extraction) = (
+                db.clone(),
+                dir.clone(),
+                conversation_id.clone(),
+                pruned.clone(),
+                extraction.clone(),
+            );
+            blocking(move || {
+                let wrote =
+                    write(&db, &dir, &extraction, &conversation_id, &pruned).map_err(db_error)?;
+                // Si entró, qué conversaciones siguen con un resumen vivo: la
+                // poda pudo sacar alguno y `summarized` se reconcilia con eso.
+                let live = if wrote {
+                    schema::summarized_conversations(&db)
+                } else {
+                    HashSet::new()
+                };
+                Ok((wrote, live))
+            })
+            .await
+            .inspect_err(|error| tracing::warn!("no se pudo escribir en la memoria: {error}"))?
+        };
+        if wrote {
+            // Entró: la base está dentro del tope, el episodio de pasada terminó.
+            self.compacted_over_limit.store(false, Ordering::SeqCst);
+            // La escritura pudo podar resúmenes: esas conversaciones ya no
+            // tienen nada que borrar, salvo las pendientes, que se borran igual.
+            let pending = self.pending_deletes.lock();
+            self.summarized
+                .lock()
+                .retain(|id| live.contains(id) || pending.contains(id));
+            return Ok(true);
+        }
+        // No entró. `write` sólo devuelve `false` por espacio: podó y sigue
+        // pasada. `prune_tenth` no reescribe el archivo (sólo borra nodos y
+        // consolida el WAL), así que el espacio muerto no baja y la memoria se
+        // quedaría sin escribir para siempre. Se compacta —reescribir la base
+        // dejando sólo lo vivo ([`compact`])— una vez por episodio y se
+        // reintenta, todo bajo el candado (se reemplaza el handle del guard).
+        self.compact_and_retry(&dir, &mut guard, db, &conversation_id, &extraction, &pruned)
+            .await
+    }
+
+    /// Reescribe la base dejando sólo lo vivo y reintenta la escritura una vez,
+    /// bajo el candado. Se llama cuando [`write`] no escribió por espacio.
+    /// `Ok(false)` si ya se compactó en este episodio, si no hay llave para
+    /// reabrir la copia, o si tras compactar la base sigue pasada.
+    async fn compact_and_retry(
+        &self,
+        dir: &Path,
+        guard: &mut Option<Arc<GrafeoDB>>,
+        db: Arc<GrafeoDB>,
+        conversation_id: &str,
+        extraction: &Arc<Extraction>,
+        pruned: &Arc<AtomicBool>,
+    ) -> Result<bool, String> {
+        // Una sola compactación por episodio: si sigue pasada después, no se
+        // reescribe en cada intento.
+        if self.compacted_over_limit.swap(true, Ordering::SeqCst) {
+            return Ok(false);
+        }
+        // La llave para reabrir la copia (cifrada con la misma cadena de
+        // claves). Sin ella no se compacta ahora; se reintenta cuando haya.
+        let key = match self.secrets.memory_key().await {
+            Ok(MemoryKey::Found(key)) => key,
+            _ => {
+                self.compacted_over_limit.store(false, Ordering::SeqCst);
+                return Ok(false);
+            }
+        };
+        let (dir, conversation_id) = (dir.to_owned(), conversation_id.to_owned());
+        let extraction = extraction.clone();
+        let pruned = pruned.clone();
+        let result = blocking(move || {
+            let fresh = compact(&dir, &db, &key)?;
+            let wrote =
+                write(&fresh, &dir, &extraction, &conversation_id, &pruned).map_err(db_error)?;
+            Ok((wrote, Arc::new(fresh)))
         })
-        .await
-        .inspect_err(|error| tracing::warn!("no se pudo escribir en la memoria: {error}"))?;
-        // La escritura pudo podar resúmenes: sus conversaciones ya no tienen
-        // nada que borrar, salvo las pendientes, que se borran igual.
-        let pending = self.pending_deletes.lock();
-        self.summarized
-            .lock()
-            .retain(|id| live.contains(id) || pending.contains(id));
-        Ok(written)
+        .await;
+        match result {
+            Ok((wrote, fresh)) => {
+                *guard = Some(fresh);
+                if wrote {
+                    self.compacted_over_limit.store(false, Ordering::SeqCst);
+                }
+                Ok(wrote)
+            }
+            Err(error) => {
+                tracing::warn!("no se pudo compactar la memoria: {error}");
+                // La base vieja pudo quedar cerrada a mitad de la compactación:
+                // se fuerza la reapertura (el archivo en disco quedó usable).
+                *guard = None;
+                Ok(false)
+            }
+        }
     }
 
     /// Una conversación borrada (`DeleteConversation`): se descarta lo que
@@ -811,6 +910,86 @@ impl Memory {
         }
         tracing::info!(recreated, "memoria borrada");
         Ok(())
+    }
+
+    /// Los recuerdos guardados, para mostrárselos a la persona. Apagada, sin
+    /// base o no compartida con el remoto: lista vacía. Con el llavero
+    /// bloqueado, el mismo error que las demás: no se puede abrir la base.
+    pub async fn list_memories(&self) -> Result<Vec<MemoryRecord>, Error> {
+        let Some(dir) = &self.dir else {
+            return Ok(Vec::new());
+        };
+        if self.secrets.is_locked().await? {
+            return Err(locked());
+        }
+        // El candado se mantiene a través del `blocking`: `list_all` lee clase
+        // por clase, y sin el candado un borrado o un alta entre dos clases
+        // daría una lista con recuerdos que nunca coexistieron. Listar es local
+        // (la puerta del remoto no aplica, como en `forget_conversation`), así
+        // que va por `ensure_open`, no por `usable`.
+        let mut guard = self.db.lock().await;
+        if !is_file(&flag(dir)).await {
+            return Ok(Vec::new());
+        }
+        if self.ensure_open(dir, &mut guard).await.is_err() {
+            return Ok(Vec::new());
+        }
+        let Some(db) = guard.clone() else {
+            return Ok(Vec::new());
+        };
+        let records = blocking(move || Ok(schema::list_all(&db)))
+            .await
+            .map_err(Error::Unavailable)?;
+        Ok(records
+            .into_iter()
+            .map(|(id, found)| MemoryRecord {
+                id,
+                kind: found.kind.label().to_owned(),
+                text: found.text,
+                weight: found.weight,
+            })
+            .collect())
+    }
+
+    /// Borra un recuerdo por su `id`. Apagada o sin base: no hay nada que
+    /// borrar, `Ok`. Con el llavero bloqueado, el mismo error que `clear`.
+    ///
+    /// Idempotente a propósito: un `id` que no existe termina en `Ok`, como
+    /// apagar lo ya apagado, y así no es una carrera que la interfaz borre uno
+    /// que la poda acaba de sacar. Una baja puntual **no** sube la época: a
+    /// diferencia de `clear`, no invalida las extracciones en curso ni
+    /// reinicia las ventanas de aprendizaje; sólo saca ese nodo.
+    pub async fn delete_memory(&self, id: &str) -> Result<(), Error> {
+        let Some(dir) = &self.dir else {
+            return Ok(());
+        };
+        if self.secrets.is_locked().await? {
+            return Err(locked());
+        }
+        // El candado se toma acá y vive a través del `blocking`, como el resto
+        // de los escritores (`store_at`, `forget_conversation`, `clear`): el
+        // módulo serializa las escrituras con `self.db.lock()`. `database()` lo
+        // soltaría al retornar, y borrar (`delete` + `gc` + `wal_checkpoint`)
+        // en paralelo con una extracción que está guardando corrompería el
+        // almacén cifrado.
+        let mut guard = self.db.lock().await;
+        // Apagada: no hay nada que borrar. Borrar es local, así que la puerta
+        // del remoto no aplica (como en `forget_conversation`) y se va por
+        // `ensure_open`. Si la base no se puede abrir (llave ausente o dañada),
+        // el borrado no ocurrió: se informa, no se finge un `Ok`.
+        if !is_file(&flag(dir)).await {
+            return Ok(());
+        }
+        if let Err(reason) = self.ensure_open(dir, &mut guard).await {
+            return Err(Error::Unavailable(reason.to_owned()));
+        }
+        let Some(db) = guard.clone() else {
+            return Ok(());
+        };
+        let id = id.to_owned();
+        blocking(move || schema::delete_by_id(&db, &id).map(drop).map_err(db_error))
+            .await
+            .map_err(Error::Unavailable)
     }
 
     /// Abre la base si no lo está. Nunca crea ni borra nada.
@@ -1266,6 +1445,60 @@ fn write(
     }
     db.wal_checkpoint()?;
     Ok(true)
+}
+
+/// El archivo temporal donde [`compact`] escribe la copia antes de reemplazar
+/// `DB_FILE`. No termina en `.grafeo`, así que no lo confunden ni el WAL
+/// (`lince.grafeo.wal/`) ni los restos de migración ([`migration_leftover`]).
+const COMPACT_TMP: &str = "lince.compacting";
+
+/// Reescribe la base dejando sólo el estado vivo, sin WAL ni espacio muerto, y
+/// la devuelve abierta. [`schema::prune_tenth`] borra nodos pero no encoge el
+/// archivo (consolida el WAL con checkpoints incrementales, no reescribe la
+/// imagen), así que una base inflada sigue pasada del tope y la memoria se
+/// bloquea. [`GrafeoDB::save`] escribe una imagen completa de sólo lo vivo a un
+/// archivo nuevo, cifrada con la misma cadena de claves —reabre con la misma
+/// `key` (verificado en #13)—, se reemplaza `DB_FILE` por ella y se reabre.
+///
+/// Orden a prueba de cortes: la copia se escribe aparte, se cierra la base
+/// vieja, se saca su WAL (para que ningún reinicio lo aplique sobre la imagen
+/// nueva) y recién entonces el `rename` atómico pone la copia en su lugar. Si
+/// algo falla antes del `rename`, el archivo en disco sigue abriéndose y el
+/// temporal a medias se borra ahí mismo: dejarlo contaría en `dir_size` y, con
+/// el latch de una compactación por episodio ya puesto, bloquearía la escritura
+/// hasta reiniciar (un `save` sin espacio es el disparador probable).
+fn compact(dir: &Path, db: &GrafeoDB, key: &[u8; MEMORY_KEY_BYTES]) -> Result<GrafeoDB, String> {
+    let final_path = dir.join(DB_FILE);
+    let temp = dir.join(COMPACT_TMP);
+    let wal = final_path.with_extension("grafeo.wal");
+    // `save` falla si el destino existe: se limpia el de un corte anterior.
+    match std::fs::remove_file(&temp) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(io_error(&temp)(error)),
+    }
+    let replaced = (|| {
+        db.save(&temp).map_err(db_error)?;
+        // Cerrada la vieja, su WAL queda consolidado y la copia ya tiene todo lo
+        // vivo; a partir de acá el archivo nuevo no necesita WAL.
+        db.close().map_err(db_error)?;
+        remove_dir_if_exists(&wal).map_err(io_error(&wal))?;
+        std::fs::rename(&temp, &final_path).map_err(io_error(&temp))?;
+        // `save` sincroniza el temporal, pero el `rename` en sí no es durable
+        // sin un fsync del directorio: un corte de luz justo después podría
+        // revertir a la entrada vieja y perder la copia nueva.
+        std::fs::File::open(dir)
+            .and_then(|directory| directory.sync_all())
+            .map_err(io_error(dir))
+    })();
+    if let Err(error) = replaced {
+        // Antes del `rename` el temporal a medias sigue acá; borrarlo evita que
+        // infle `dir_size` y trabe el próximo intento. Tras un `rename` exitoso
+        // ya no existe y esto es un no-op.
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    open_existing(&final_path, key)
 }
 
 async fn close(db: Option<Arc<GrafeoDB>>) {
@@ -1745,6 +1978,79 @@ mod tests {
         // Desbloqueado, el recuerdo sigue ahí.
         *fixture.keys.locked.lock() = false;
         assert!(fixture.restarted().recall("mate", false).await.is_some());
+    }
+
+    #[tokio::test]
+    async fn listar_trae_los_recuerdos_con_el_nombre_de_su_clase_y_el_peso() {
+        let fixture = Fixture::enabled().await;
+        fixture
+            .memory
+            .store(preference("Prefiere el mate"), "c")
+            .await
+            .unwrap();
+
+        let all = fixture.memory.list_memories().await.unwrap();
+
+        assert_eq!(all.len(), 1);
+        assert!(!all[0].id.is_empty());
+        assert_eq!(all[0].kind, MemoryKind::Preference.label());
+        assert_eq!(all[0].text, "Prefiere el mate");
+        assert_eq!(all[0].weight, MemoryKind::Preference.initial_weight());
+    }
+
+    #[tokio::test]
+    async fn borrar_un_recuerdo_deja_los_otros_y_un_id_inexistente_da_ok() {
+        let fixture = Fixture::enabled().await;
+        for text in ["Prefiere el mate", "Prefiere respuestas cortas"] {
+            fixture.memory.store(preference(text), "c").await.unwrap();
+        }
+        let all = fixture.memory.list_memories().await.unwrap();
+        let gone = all.iter().find(|m| m.text == "Prefiere el mate").unwrap();
+
+        fixture.memory.delete_memory(&gone.id).await.unwrap();
+        fixture.memory.delete_memory("no-existe").await.unwrap();
+
+        let left = fixture.memory.list_memories().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].text, "Prefiere respuestas cortas");
+    }
+
+    #[tokio::test]
+    async fn borrar_un_recuerdo_con_la_memoria_encendida_y_la_base_borrada_da_no_disponible() {
+        let fixture = Fixture::enabled().await;
+        fixture.memory.close().await;
+        // Corrupción externa: el indicador y la llave siguen, la base no.
+        std::fs::remove_file(fixture.files().join(DB_FILE)).unwrap();
+        let restarted = fixture.restarted();
+
+        let result = restarted.delete_memory("x").await;
+
+        assert!(matches!(result, Err(Error::Unavailable(text)) if text == REASON_NOT_OPENED));
+        assert!(fixture.tmp.path().join("enabled").is_file());
+        assert!(fixture.key_is_stored());
+    }
+
+    #[tokio::test]
+    async fn listar_y_borrar_con_la_memoria_apagada_no_dan_nada_ni_fallan() {
+        let fixture = Fixture::new();
+
+        assert!(fixture.memory.list_memories().await.unwrap().is_empty());
+        fixture.memory.delete_memory("x").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn listar_y_borrar_con_el_llavero_bloqueado_fallan_como_borrar_todo() {
+        let fixture = Fixture::enabled().await;
+        *fixture.keys.locked.lock() = true;
+
+        assert!(matches!(
+            fixture.memory.list_memories().await,
+            Err(Error::Unavailable(text)) if text.contains("bloqueado")
+        ));
+        assert!(matches!(
+            fixture.memory.delete_memory("x").await,
+            Err(Error::Unavailable(text)) if text.contains("bloqueado")
+        ));
     }
 
     #[tokio::test]
@@ -2459,6 +2765,91 @@ mod review_tests {
             .await
             .unwrap();
         assert_eq!(preferences(&memory).await, 9);
+    }
+
+    /// Un corte en plena compactación deja `lince.compacting` entero junto a
+    /// la base: el directorio pasa el tope, la poda no lo toca (borra nodos, no
+    /// archivos) y antes la memoria quedaba sin escribir para siempre. Sólo la
+    /// compactación limpia ese temporal. No se pudo inflar la base misma con
+    /// espacio muerto que el checkpoint de Grafeo no devuelva: en esta versión
+    /// lo reclama siempre.
+    #[tokio::test]
+    async fn pasado_el_tope_por_un_temporal_de_compactacion_se_compacta_y_vuelve_a_escribir() {
+        let (tmp, memory) = enabled().await;
+        for n in 0..20 {
+            memory
+                .store(preference(&format!("Prefiere la cosa número {n}")), "c")
+                .await
+                .unwrap();
+        }
+        std::fs::write(
+            tmp.memory_dir().join(COMPACT_TMP),
+            vec![0u8; MAX_MEMORY_DISK_BYTES as usize + 1],
+        )
+        .unwrap();
+
+        let wrote = memory
+            .store(preference("Prefiere lo que entra tras compactar"), "c")
+            .await
+            .unwrap();
+
+        assert!(wrote, "la memoria quedó sin escribir pasada del tope");
+        assert!(dir_size(&tmp.memory_dir()) < MAX_MEMORY_DISK_BYTES);
+        // La poda del 10 % saca dos de veinte; la compactación no pierde nada más.
+        assert_eq!(preferences(&memory).await, 19);
+        assert_eq!(
+            memory
+                .recall("compactar", false)
+                .await
+                .unwrap()
+                .matches("Prefiere lo que entra tras compactar")
+                .count(),
+            1
+        );
+    }
+
+    /// Invariante estructural: con topes por clase (`max_nodes`) y por texto
+    /// (`max_text`), y el checkpoint que devuelve el espacio muerto, la base
+    /// llena en el peor caso queda muy por debajo de [`MAX_MEMORY_DISK_BYTES`].
+    /// Por eso `write` no puede quedar bloqueado por espacio en el uso normal.
+    /// Si alguien sube un tope de forma peligrosa, esta prueba salta.
+    #[test]
+    fn la_base_llena_a_los_topes_queda_muy_por_debajo_del_tope_de_espacio() {
+        let tmp = TempDir::new();
+        let dir = tmp.memory_dir();
+        let db = create_files(&dir, &[7u8; MEMORY_KEY_BYTES]).unwrap();
+        for kind in schema::MemoryKind::ALL {
+            for n in 0..kind.max_nodes() {
+                // Texto único del largo máximo: el peor caso de datos vivos.
+                let head = format!("{n:04} ");
+                let text = format!("{head}{}", "x".repeat(kind.max_text() - head.len()));
+                assert_eq!(text.len(), kind.max_text());
+                let (phrase, conversation) = match kind {
+                    schema::MemoryKind::Alias => (Some("f".repeat(kind.max_text())), None),
+                    schema::MemoryKind::ConversationSummary => (None, Some(format!("c{n}"))),
+                    _ => (None, None),
+                };
+                schema::upsert(
+                    &db,
+                    &schema::NewMemory {
+                        kind,
+                        text: &text,
+                        phrase: phrase.as_deref(),
+                        conversation: conversation.as_deref(),
+                    },
+                    1_800_000_000 + n as i64,
+                )
+                .unwrap();
+            }
+        }
+        db.wal_checkpoint().unwrap();
+
+        let size = dir_size(&dir);
+        eprintln!("base llena a topes: {size} bytes de {MAX_MEMORY_DISK_BYTES}");
+        assert!(
+            size < MAX_MEMORY_DISK_BYTES / 2,
+            "la base llena a sus topes ocupa {size} bytes: se acerca a {MAX_MEMORY_DISK_BYTES}"
+        );
     }
 }
 

@@ -2,26 +2,132 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.31
+
+Los borrados de resúmenes que quedan pendientes se afinan: sólo cuentan las
+conversaciones con resumen, el aviso es uno solo y el reintento siempre vuelca
+el borrado (#28).
+
+- **`daemon`** — sólo se anota en la lista de borrados pendientes una
+  conversación con un resumen guardado en esta ejecución: un cliente que no usa
+  la memoria (un confinado) ya no puede vaciar la lista borrando conversaciones
+  vacías. Después de cada escritura la lista de conversaciones con resumen se
+  reconcilia con lo que la poda dejó vivo.
+- **`daemon`** — un solo aviso (WARN) mientras haya borrados pendientes que
+  fallan; los reintentos siguientes van a DEBUG hasta que la lista se vacía. El
+  registro de un borrado que falla lleva sólo el código del error.
+- **`daemon`** — un borrado de resúmenes sólo cuenta como hecho cuando el
+  checkpoint de la base salió bien, aunque ya no queden nodos que borrar: si un
+  intento borró y falló al volcarlo, el reintento lo vuelca.
+
+## vasak-assistant 0.3.19
+
+La unidad de systemd corta sus propios reintentos de arranque en vez de
+reintentar sin fin.
+
+- **`packaging`** — cuando el demonio aborta el arranque porque otro proceso ya
+  tiene el nombre del bus (#47), `Restart=on-failure` lo reintenta cada
+  `RestartSec=3`. El tope de arranques de systemd cuenta en una ventana, y con
+  el default (10s) los cinco reintentos se reparten en 12s: no entran los cinco
+  en la ventana, el límite nunca se dispara y el demonio reintenta sin fin —el
+  default del host no alcanza—. Ahora la unidad fija en `[Unit]`
+  `StartLimitIntervalSec=20s` (≥ `StartLimitBurst * RestartSec`) y
+  `StartLimitBurst=5`, así que la ventana cubre los cinco intentos y systemd
+  deja la unidad en `failed`. No cambia ningún comportamiento visible.
+
+## vasak-assistant 0.3.18
+
+El demonio reclama el nombre del bus sin ofrecerse a reemplazo, así que un
+proceso posterior ya no puede quitarle el nombre a un demonio corriendo (#47).
+
+- **`daemon`** — el nombre `ar.net.vasak.os.Assistant` se pedía con
+  `request_name`, que en zbus usa las banderas por omisión
+  (`AllowReplacement | ReplaceExisting | DoNotQueue`): un impostor posterior con
+  `ReplaceExisting` desalojaba al demonio legítimo y pasaba a dueño, y los
+  clientes terminaban hablándole a él —incluida la clave del proveedor que manda
+  Configuración—. Ahora se reclama con sólo `DoNotQueue`: una vez que el demonio
+  es dueño nadie se lo quita, y si el nombre ya está tomado al arrancar aborta
+  con un log claro en vez de quedar en segundo plano. Es el cierre del
+  lado-demonio del squat del nombre (N8); la verificación del lado cliente (#5)
+  queda como respaldo para el caso «impostor antes del arranque». Sale de la
+  revisión de seguridad del #2.
+
+## vasak-assistant 0.3.17
+
+Una ayuda para que los clientes verifiquen que el dueño del nombre del bus es el
+demonio real antes de hablarle (#5).
+
+- **`protocol`** — `verify_service_owner` resuelve el dueño de
+  `ar.net.vasak.os.Assistant`, lee su pid (`GetConnectionUnixProcessID`) y
+  comprueba que su `/proc/<pid>/cgroup` corresponde a `vasak-assistant.service`;
+  falla cerrado (`AccessDenied`) ante cualquier duda. La lógica del cgroup es
+  una función pura (`cgroup_is_service`) para que también la reusen los clientes
+  en zbus 4. Es defensa en capas contra un impostor que reclame el nombre antes
+  de que arranque el servicio; todavía no la usa ningún cliente (adopción
+  aparte) y el cierre real es del lado del demonio. Sale de la revisión de
+  seguridad del #2 (N8).
+
+## vasak-assistant 0.3.16
+
+Las aplicaciones confinadas comparten un cupo chico y no pueden esquivar los
+topes abriendo varias conexiones (#32).
+
+- **`daemon` / `protocol`** — los topes de conversaciones y de chats en vuelo
+  se contaban por nombre único de bus, y cada conexión tiene el suyo: un
+  proceso que abría varias los multiplicaba y podía agotar el cupo global,
+  dejando sin lugar al chat de la persona. Ahora todos los llamadores
+  confinados por AppArmor comparten un cupo chico (`MAX_CONVERSATIONS_CONFINED`
+  = 3, `MAX_CHATS_IN_FLIGHT_CONFINED` = 1), cualquiera sea la cantidad de
+  conexiones. El confinamiento sale de la etiqueta que da el bus
+  (`LinuxSecurityLabel`) y falla cerrado. Se comparte el cupo, no la propiedad:
+  una aplicación confinada sigue sin ver ni tocar las conversaciones de otra.
+  Un proceso sin confinar conserva su cupo por dueño. Sale de la revisión de
+  seguridad del #3.
+
+## vasak-assistant 0.3.15
+
+La poda por espacio de la memoria compacta la base si borrar no alcanza, para
+no quedar bloqueada sin escribir (#13).
+
+- **`daemon`** — si la base pasa `MAX_MEMORY_DISK_BYTES` (4 MiB) y `prune_tenth`
+  no la baja (borrar en Grafeo no encoge el archivo), `store_at` compacta: copia
+  el estado vivo con `GrafeoDB::save` (cifrada con la misma llave, sin WAL),
+  reemplaza el archivo con un `rename` atómico y la reabre, y reintenta la
+  escritura; una compactación por episodio. Antes devolvía `Ok(false)` y la
+  memoria dejaba de escribir sin avisar. Es defensa en profundidad: los topes
+  por clase y por texto más el checkpoint que recupera el espacio muerto mantienen
+  la base muy por debajo del tope (una prueba fija que llena a topes queda en
+  ~356 KiB), así que el camino no se dispara por uso normal.
+
+## vasak-assistant 0.3.14
+
+El borrado de una conversación ya no se olvida en silencio si la memoria está
+apagada o el llavero bloqueado: queda pendiente y se aplica al volver a abrir la
+memoria (#28).
+
+- **`daemon`** — `forget_conversation`, cuando no puede borrar los resúmenes
+  porque la memoria está apagada o la base no se puede abrir (llavero bloqueado
+  o llave ausente), anota la conversación en una cola en RAM de borrados
+  pendientes (`pending_deletes`, sin duplicados) en vez de responder como si
+  hubiera borrado y olvidarlo. La cola admite 256 borrados distintos; si se
+  agrega otro estando llena, descarta el más viejo. `flush_pending_deletes`
+  intenta vaciarla en cada apertura de la base y con la base ya abierta (al
+  desbloquear el llavero, al volver a encender la memoria, o en la próxima
+  operación); si un borrado falla, queda pendiente junto con los siguientes y se
+  reintenta después. Apagada no escribe nada, sólo acumula en RAM (decisión 10);
+  la cola vive mientras el demonio corre. Antes el resumen quedaba guardado y no
+  se reintentaba.
+
 ## vasak-assistant 0.3.11
 
-Borrar una conversación con la memoria apagada o sin abrir ya no deja su
-resumen para siempre (#28).
+La memoria no guarda datos de categoría especial ni domicilios (#11).
 
-- **`daemon`** — si `DeleteConversation` no puede borrar el resumen en el
-  momento (memoria apagada, llavero bloqueado, llave que falta o un fallo al
-  escribir), anota el id de la conversación en una lista en RAM y lo borra la
-  próxima vez que se abre la memoria. Con la memoria apagada no se escribe
-  nada (decisión 10). Lo que falle al aplicarse queda en la lista y se
-  reintenta en cada uso de la memoria abierta (estado, notas, aprendizaje),
-  con un solo aviso hasta que la lista se vacíe; `ClearMemory` la vacía. Tope: 256 ids; lleno, se olvida el más viejo con un aviso. Si el
-  servicio se reinicia, la lista se pierde.
-- **`daemon`** — sólo se anota una conversación con un resumen guardado en esta
-  ejecución: un cliente que no usa la memoria ya no puede vaciar la lista
-  borrando conversaciones vacías. El registro de un borrado pendiente que
-  falla lleva sólo el código del error.
-- **`daemon`** — un borrado de resúmenes sólo cuenta como hecho cuando el
-  checkpoint de la base salió bien, aunque ya no queden nodos que borrar: si
-  un intento borró y falló al volcarlo, el reintento lo vuelca.
+- **`daemon`** — `filter::mentions_sensitive` descarta los recuerdos que nombran
+  salud, religión, orientación sexual o afiliación política, o un domicilio
+  (tipo de vía + nombre + altura). Se aplica como `is_user_data`: en la puerta
+  de la nota (`is_clean_note`) y antes de extraer (`extraction_window`), con el
+  mismo plegado NFKC / sin tildes / homoglifos cirílicos que el resto de los
+  filtros. Ante la duda se descarta.
 
 ## vasak-assistant 0.3.10
 

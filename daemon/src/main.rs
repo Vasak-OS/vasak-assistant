@@ -14,15 +14,14 @@
 //! de Tauri.
 
 mod backend;
+mod broker_client;
 mod config;
 mod conversations;
-mod http;
 mod keyring;
 mod logging;
 mod memory;
-mod ollama;
-mod openai;
 mod service;
+mod skills;
 #[cfg(test)]
 mod test_support;
 
@@ -31,43 +30,76 @@ use std::sync::Arc;
 use futures_util::StreamExt;
 use parking_lot::Mutex;
 use tokio::signal::unix::{signal, SignalKind};
-use tracing::{info, warn};
+use tracing::{error, info, warn};
+use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::names::BusName;
 use zbus::{connection, Connection};
 
 use backend::{Limited, ModelBackend, RejectedBackend};
-use config::BackendKind;
+use broker_client::BrokerClient;
 use conversations::Conversations;
 use keyring::SecretService;
 use memory::Memory;
-use ollama::OllamaBackend;
-use openai::OpenAiBackend;
 use service::AssistantService;
+use vasak_assistant_ipc::socket_path;
 use vasak_assistant_protocol::{SERVICE_NAME, SERVICE_PATH};
+
+/// El nombre tiene que quedar en nuestras manos. Con `DO_NOT_QUEUE` sólo somos
+/// dueños si la respuesta es `PrimaryOwner` (o `AlreadyOwner`, que también somos
+/// nosotros); `Exists` o `InQueue` significan que otro proceso lo tiene, y
+/// seguir deja a un impostor recibiendo a los clientes —sobre todo la clave del
+/// proveedor que manda Configuración—, así que se aborta el arranque (#47).
+fn primary_owner_or_abort(reply: RequestNameReply) -> Result<(), String> {
+    match reply {
+        RequestNameReply::PrimaryOwner | RequestNameReply::AlreadyOwner => Ok(()),
+        other => Err(format!(
+            "el nombre {SERVICE_NAME} ya lo tiene otro proceso (respuesta {other}): \
+             no se arranca para no dejar que un impostor reciba a los clientes"
+        )),
+    }
+}
+
+/// Sin cola, sin ofrecerse a reemplazo y sin reemplazar a nadie: las banderas
+/// por omisión de zbus (`AllowReplacement | ReplaceExisting | DoNotQueue`)
+/// dejan que un proceso posterior nos eche del nombre.
+fn name_flags() -> zbus::fdo::RequestNameFlags {
+    RequestNameFlags::DoNotQueue
+}
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init();
 
     let settings = config::read_settings();
-    let client = http::client()?;
-    // El llavero lo usan el backend (para leer la clave) y el servicio (para
-    // guardarla desde Configuración).
+    // El llavero lo usan el cliente del broker (para leer la clave del proveedor
+    // y pasarla en el sobre del IPC) y el servicio (para guardarla desde
+    // Configuración).
     let secrets = Arc::new(SecretService {
         connection: Connection::session().await?,
     });
+    // El demonio ya no habla con el modelo por TCP: le pide al broker por el
+    // socket. Lee la configuración sólo para `info()` (local según config) y para
+    // saber por qué dirección leer la clave; el destino real lo arma el broker.
+    // El mismo cliente del broker sirve a la habilidad web (`web_fetch`), así que se
+    // guarda un `Arc` aparte cuando hay con quién hablar; sin broker no hay web.
+    let mut web_broker: Option<Arc<BrokerClient>> = None;
     let backend: Arc<dyn ModelBackend> = match config::select_backend(&settings) {
         Ok(selection) => {
-            info!("{}", logging::backend_summary(&selection));
-            let backend: Arc<dyn ModelBackend> = match selection.kind {
-                BackendKind::Ollama => {
-                    Arc::new(OllamaBackend::new(client, selection, settings.allow_remote))
+            match socket_path() {
+                Some(socket) => {
+                    info!("{}", logging::backend_summary(&selection));
+                    let client = Arc::new(BrokerClient::new(selection, secrets.clone(), socket));
+                    web_broker = Some(client.clone());
+                    Arc::new(Limited::new(client))
                 }
-                BackendKind::OpenAi => {
-                    Arc::new(OpenAiBackend::new(client, selection, secrets.clone()))
+                None => {
+                    warn!("sin XDG_RUNTIME_DIR: no se puede contactar al broker de red");
+                    Arc::new(RejectedBackend {
+                    info: selection.info(),
+                    reason: "El puente de red del asistente no está disponible (sin XDG_RUNTIME_DIR).".into(),
+                })
                 }
-            };
-            Arc::new(Limited::new(backend))
+            }
         }
         Err(rejection) => {
             warn!(
@@ -96,6 +128,42 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "{}",
         logging::startup_summary(&settings, &backend.info(), memory.is_enabled().await)
     );
+    // Las habilidades le hablan al servicio de cuentas y a vasak-permissions por
+    // su propia conexión al bus de sesión (la de servir se mueve al object
+    // server más abajo). Correo y calendario comparten la conexión.
+    let skills_bus = Connection::session().await?;
+    // El almacén de cuentas vive en el bus de **sesión** (es un servicio del
+    // usuario); `vasak-permissions`, en el del **sistema** en producción. El
+    // verificador de permisos necesita ese otro bus: por el de sesión el nombre
+    // no está y toda consulta de permiso fallaría.
+    let permissions_bus = skills::dbus::permission_bus().await?;
+    let mut skill_list: Vec<Arc<dyn skills::Skill>> = vec![
+        Arc::new(skills::mail::MailSkill::new(skills_bus.clone())),
+        Arc::new(skills::calendar::CalendarSkill::new(skills_bus.clone())),
+        Arc::new(skills::contacts::ContactsSkill::new(skills_bus)),
+        // Los archivos no van por un servicio: se leen del filesystem directo
+        // dentro de las raíces que la persona configuró (ninguna por omisión).
+        Arc::new(skills::files::FilesSkill::new(
+            settings.lince_files_roots.clone(),
+        )),
+    ];
+    // La web va por el broker (el único con red); sin broker (socket caído o
+    // backend rechazado) no se registra, y la capacidad se ve no disponible.
+    if let Some(broker) = web_broker {
+        skill_list.push(Arc::new(skills::web::WebSkill::new(
+            broker,
+            settings.web_allowed_hosts.clone(),
+        )));
+    }
+    let mail = Arc::new(skills::MailChat {
+        skills: skills::SkillRegistry::new(skill_list),
+        permission: Arc::new(skills::mail::DbusPermission::new(permissions_bus)),
+        pending: parking_lot::Mutex::new(skills::PendingActions::default()),
+        share_mail_with_remote: settings.share_mail_with_remote,
+        share_calendar_with_remote: settings.share_calendar_with_remote,
+        share_contacts_with_remote: settings.share_contacts_with_remote,
+        share_files_with_remote: settings.share_files_with_remote,
+    });
     let service = AssistantService {
         backend,
         conversations: conversations.clone(),
@@ -103,6 +171,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         secrets,
         memory,
         labels: Arc::new(service::BusLabels),
+        mail,
     };
 
     let connection = connection::Builder::session()?
@@ -115,7 +184,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .await?
         .receive_name_owner_changed()
         .await?;
-    connection.request_name(SERVICE_NAME).await?;
+    // `DO_NOT_QUEUE` y sin `AllowReplacement`: si otro proceso de la sesión ya
+    // tiene el nombre no nos encolamos, y una vez que es nuestro nadie nos lo
+    // puede quitar con `ReplaceExisting`. zbus devuelve el `Exists` del bus
+    // (nombre ya tomado) como `NameTaken`; lo encaminamos al mismo chequeo para
+    // abortar en un solo lugar y con un log claro.
+    let reply = match connection
+        .request_name_with_flags(SERVICE_NAME, name_flags().into())
+        .await
+    {
+        Ok(reply) => reply,
+        Err(zbus::Error::NameTaken) => RequestNameReply::Exists,
+        Err(error) => return Err(error.into()),
+    };
+    if let Err(message) = primary_owner_or_abort(reply) {
+        error!("{message}");
+        return Err(message.into());
+    }
     info!(name = SERVICE_NAME, "servicio en el bus de sesión");
 
     let mut sigterm = signal(SignalKind::terminate())?;
@@ -142,4 +227,70 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     info!("saliendo");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::PrivateBus;
+
+    #[test]
+    fn dueno_primario_o_ya_dueno_dejan_arrancar() {
+        assert_eq!(
+            primary_owner_or_abort(RequestNameReply::PrimaryOwner),
+            Ok(())
+        );
+        assert_eq!(
+            primary_owner_or_abort(RequestNameReply::AlreadyOwner),
+            Ok(())
+        );
+    }
+
+    #[test]
+    fn nombre_ocupado_o_en_cola_abortan_nombrando_el_servicio() {
+        for reply in [RequestNameReply::Exists, RequestNameReply::InQueue] {
+            let message = primary_owner_or_abort(reply).unwrap_err();
+            assert!(message.contains(SERVICE_NAME), "{message}");
+        }
+    }
+
+    /// Lo que cierra el squat: con las banderas del demonio, otro proceso no
+    /// puede echarlo del nombre pidiéndolo con `ReplaceExisting`, y quien llega
+    /// segundo no se encola.
+    #[tokio::test]
+    async fn por_un_bus_real_nadie_le_quita_el_nombre_al_demonio_ni_se_encola() {
+        let Some(bus) = PrivateBus::start_or_skip() else {
+            return;
+        };
+        let daemon = bus.connect().await;
+        let first = daemon
+            .request_name_with_flags(SERVICE_NAME, name_flags().into())
+            .await
+            .unwrap();
+        assert_eq!(primary_owner_or_abort(first), Ok(()));
+
+        // Con `ReplaceExisting` y sin `DoNotQueue` el que llega queda en la cola
+        // (no es dueño); con `DoNotQueue` zbus traduce `Exists` en `NameTaken`.
+        let squatter = bus.connect().await;
+        let replace = squatter
+            .request_name_with_flags(SERVICE_NAME, RequestNameFlags::ReplaceExisting.into())
+            .await;
+        assert!(
+            matches!(replace, Ok(RequestNameReply::InQueue)),
+            "{replace:?}"
+        );
+        let second = bus
+            .connect()
+            .await
+            .request_name_with_flags(SERVICE_NAME, name_flags().into())
+            .await;
+        assert!(matches!(second, Err(zbus::Error::NameTaken)), "{second:?}");
+
+        let dbus = zbus::fdo::DBusProxy::new(&squatter).await.unwrap();
+        let owner = dbus
+            .get_name_owner(SERVICE_NAME.try_into().unwrap())
+            .await
+            .unwrap();
+        assert_eq!(owner.as_str(), daemon.unique_name().unwrap().as_str());
+    }
 }
