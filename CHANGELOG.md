@@ -2,6 +2,24 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.31
+
+Los borrados de resúmenes que quedan pendientes se afinan: sólo cuentan las
+conversaciones con resumen, el aviso es uno solo y el reintento siempre vuelca
+el borrado (#28).
+
+- **`daemon`** — sólo se anota en la lista de borrados pendientes una
+  conversación con un resumen guardado en esta ejecución: un cliente que no usa
+  la memoria (un confinado) ya no puede vaciar la lista borrando conversaciones
+  vacías. Después de cada escritura la lista de conversaciones con resumen se
+  reconcilia con lo que la poda dejó vivo.
+- **`daemon`** — un solo aviso (WARN) mientras haya borrados pendientes que
+  fallan; los reintentos siguientes van a DEBUG hasta que la lista se vacía. El
+  registro de un borrado que falla lleva sólo el código del error.
+- **`daemon`** — un borrado de resúmenes sólo cuenta como hecho cuando el
+  checkpoint de la base salió bien, aunque ya no queden nodos que borrar: si un
+  intento borró y falló al volcarlo, el reintento lo vuelca.
+
 ## vasak-assistant 0.3.19
 
 La unidad de systemd corta sus propios reintentos de arranque en vez de
