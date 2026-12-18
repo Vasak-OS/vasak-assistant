@@ -110,6 +110,9 @@ pub const PROVIDER_OLLAMA: &str = "ollama";
 /// `/models`): el de OpenAI y la mayoría de los proveedores, pero también
 /// llama.cpp server o LM Studio en la máquina.
 pub const PROVIDER_OPENAI: &str = "openai";
+/// Anthropic (Claude), con su Messages API propia (`/messages`, `/models`): la
+/// clave en `x-api-key`, el `system` aparte y las herramientas nativas.
+pub const PROVIDER_ANTHROPIC: &str = "anthropic";
 
 // ── Dominios ──────────────────────────────────────────────────────────────────
 

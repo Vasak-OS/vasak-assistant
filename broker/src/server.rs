@@ -10,6 +10,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
+use crate::anthropic::AnthropicBackend;
 use crate::config::{BackendKind, Rejection, Selection, Settings};
 use crate::keyring::RequestKey;
 use crate::ollama::OllamaBackend;
@@ -144,6 +145,19 @@ impl State {
                     _ => None,
                 };
                 Arc::new(OpenAiBackend::new(
+                    self.client.clone(),
+                    selection.clone(),
+                    Arc::new(RequestKey::new(key)),
+                ))
+            }
+            BackendKind::Anthropic => {
+                let key = match key_base_url {
+                    Some(url) if url == selection.url.as_str() => api_key,
+                    // Sin dirección, o para otra: la clave no se usa (pedido sin
+                    // clave). No se manda nada hacia la URL de `key_base_url`.
+                    _ => None,
+                };
+                Arc::new(AnthropicBackend::new(
                     self.client.clone(),
                     selection.clone(),
                     Arc::new(RequestKey::new(key)),

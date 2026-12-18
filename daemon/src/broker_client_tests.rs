@@ -247,6 +247,43 @@ async fn la_clave_viaja_en_el_sobre_solo_con_openai() {
     assert_eq!(keys, vec![Some("sk-secreta".to_owned()), None]);
 }
 
+#[tokio::test]
+async fn la_clave_de_anthropic_viaja_en_el_sobre_con_la_direccion_base_normalizada() {
+    let broker = well_behaved().await;
+    broker
+        .client("anthropic", Some("sk-ant-secreta"))
+        .models()
+        .await
+        .unwrap();
+    // Sin clave en el llavero no viaja ni la dirección.
+    broker.client("anthropic", None).models().await.unwrap();
+    let sent: Vec<(Option<String>, Option<String>)> = broker
+        .seen
+        .lock()
+        .iter()
+        .map(|e| (e.api_key.clone(), e.key_base_url.clone()))
+        .collect();
+    assert_eq!(
+        sent,
+        vec![
+            (
+                Some("sk-ant-secreta".to_owned()),
+                Some("http://127.0.0.1:9/v1/".to_owned())
+            ),
+            (None, None)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_declara_soporte_de_herramientas_sin_ir_al_broker() {
+    let broker = well_behaved().await;
+    let client = broker.client("anthropic", None);
+    assert_eq!(client.info().provider, "anthropic");
+    assert!(client.supports_tools());
+    assert!(broker.requests().is_empty(), "no debió conectarse");
+}
+
 // ── Puente caído: Unavailable, nunca pánico ──────────────────────────────────
 
 /// Todos los métodos asíncronos del rasgo contra `client`: cada uno tiene que
