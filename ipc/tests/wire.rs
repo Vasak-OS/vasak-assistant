@@ -140,6 +140,7 @@ fn el_sobre_solo_agrega_la_clave_y_ningun_destino() {
     let envelope = BrokerEnvelope {
         api_key: Some("sk-x".into()),
         key_base_url: None,
+        provider: None,
         request: BrokerRequest::Models,
     };
     let json = serde_json::to_value(&envelope).unwrap();
@@ -153,6 +154,7 @@ fn el_debug_del_sobre_no_imprime_la_clave() {
     let envelope = BrokerEnvelope {
         api_key: Some("sk-ultra-secreta-123".into()),
         key_base_url: None,
+        provider: None,
         request: BrokerRequest::Chat {
             messages: messages(),
         },
@@ -174,6 +176,7 @@ fn el_debug_del_sobre_sin_clave_no_dice_oculta() {
     let envelope = BrokerEnvelope {
         api_key: None,
         key_base_url: None,
+        provider: None,
         request: BrokerRequest::Models,
     };
     assert!(!format!("{envelope:?}").contains("<oculta>"));
@@ -184,6 +187,7 @@ fn el_sobre_con_clave_lleva_la_direccion_de_la_clave_y_ninguna_otra_cosa_de_dest
     let envelope = BrokerEnvelope {
         api_key: Some("sk-x".into()),
         key_base_url: Some("https://api.openai.com/v1/".into()),
+        provider: None,
         request: BrokerRequest::Models,
     };
     let json = serde_json::to_value(&envelope).unwrap();
@@ -204,9 +208,38 @@ fn el_debug_del_sobre_oculta_la_clave_aunque_lleve_su_direccion() {
     let envelope = BrokerEnvelope {
         api_key: Some("sk-ultra-secreta-123".into()),
         key_base_url: Some("https://api.openai.com/v1/".into()),
+        provider: None,
         request: BrokerRequest::Models,
     };
     let text = format!("{envelope:?}");
     assert!(!text.contains("sk-ultra-secreta-123"), "{text}");
     assert!(text.contains("<oculta>"));
+}
+
+#[test]
+fn el_sobre_con_proveedor_lo_lleva_y_sin_proveedor_no_lo_serializa() {
+    let mut envelope = BrokerEnvelope {
+        api_key: None,
+        key_base_url: None,
+        provider: Some("anthropic".into()),
+        request: BrokerRequest::Models,
+    };
+    let json = serde_json::to_value(&envelope).unwrap();
+    assert_eq!(json["provider"], "anthropic");
+    assert!(format!("{envelope:?}").contains("anthropic"));
+    assert_eq!(
+        serde_json::from_value::<BrokerEnvelope>(json).unwrap(),
+        envelope
+    );
+
+    envelope.provider = None;
+    assert!(serde_json::to_value(&envelope)
+        .unwrap()
+        .get("provider")
+        .is_none());
+
+    // Un demonio viejo no lo manda: se lee como `None`.
+    let sin: BrokerEnvelope =
+        serde_json::from_value(serde_json::to_value(&envelope).unwrap()).unwrap();
+    assert_eq!(sin.provider, None);
 }

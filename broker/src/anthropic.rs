@@ -92,6 +92,12 @@ impl Provider for AnthropicProvider {
     fn parse_chat_tools(&self, body: &[u8]) -> Result<ModelTurn, BackendError> {
         parse_chat_tools(body)
     }
+
+    /// `/models` pagina de a 20 por omisión; se pide el máximo (1000) para traer
+    /// todos los modelos en una sola página (hoy hay bastante menos de 20).
+    fn models_path(&self) -> &'static str {
+        "models?limit=1000"
+    }
 }
 
 // ── Lo que va ─────────────────────────────────────────────────────────────────
@@ -170,10 +176,22 @@ fn split_chat_messages(messages: &[ChatMessage]) -> (Option<String>, Vec<serde_j
                 }
                 turns.push(json!({"role": "assistant", "content": content}));
             }
-            ChatMessage::Tool { id, content } => turns.push(json!({
-                "role": "user",
-                "content": [{"type": "tool_result", "tool_use_id": id, "content": content}],
-            })),
+            ChatMessage::Tool { id, content } => {
+                let block = json!({"type": "tool_result", "tool_use_id": id, "content": content});
+                // Resultados de herramientas consecutivos (el modelo llamó varias en
+                // paralelo) van como bloques `tool_result` en UN turno `user`, no uno
+                // por turno: `api.anthropic.com` los fusionaría igual, pero una
+                // pasarela propia podría no hacerlo. Un turno `user` de un resultado
+                // tiene `content` de tipo arreglo; el de un mensaje `User` es texto.
+                match turns.last_mut() {
+                    Some(last) if last["role"] == "user" && last["content"].is_array() => {
+                        if let Some(blocks) = last["content"].as_array_mut() {
+                            blocks.push(block);
+                        }
+                    }
+                    _ => turns.push(json!({"role": "user", "content": [block]})),
+                }
+            }
         }
     }
     (join_system(system), turns)
@@ -188,6 +206,21 @@ fn join_system(system: Vec<String>) -> Option<String> {
 #[derive(Deserialize)]
 struct MessagesResponse {
     content: Vec<ContentBlock>,
+    /// Por qué terminó: `end_turn`, `tool_use`, `max_tokens`… Un `max_tokens` es un
+    /// corte: la respuesta quedó incompleta y no se devuelve como si estuviera entera.
+    #[serde(default)]
+    stop_reason: Option<String>,
+}
+
+/// La respuesta se cortó por el tope de tokens (`stop_reason: "max_tokens"`): el
+/// texto o las llamadas quedaron a medias. Se trata como fallo en vez de devolver
+/// algo incompleto como si fuera la respuesta final.
+fn cut_by_max_tokens(response: &MessagesResponse) -> Option<BackendError> {
+    (response.stop_reason.as_deref() == Some("max_tokens")).then(|| {
+        BackendError::Failed(
+            "la respuesta del modelo se cortó por el límite de tokens y quedó incompleta".into(),
+        )
+    })
 }
 
 /// Un bloque de la respuesta. `Other` traga los que no interesan (por ejemplo
@@ -212,6 +245,9 @@ enum ContentBlock {
 pub fn parse_chat(body: &[u8]) -> Result<String, BackendError> {
     let response = serde_json::from_slice::<MessagesResponse>(body)
         .map_err(|_| BackendError::Failed("respuesta del modelo ilegible".into()))?;
+    if let Some(error) = cut_by_max_tokens(&response) {
+        return Err(error);
+    }
     let text = response
         .content
         .iter()
@@ -231,6 +267,9 @@ pub fn parse_chat(body: &[u8]) -> Result<String, BackendError> {
 pub fn parse_chat_tools(body: &[u8]) -> Result<ModelTurn, BackendError> {
     let response = serde_json::from_slice::<MessagesResponse>(body)
         .map_err(|_| BackendError::Failed("respuesta del modelo ilegible".into()))?;
+    if let Some(error) = cut_by_max_tokens(&response) {
+        return Err(error);
+    }
     let mut text = String::new();
     let mut calls = Vec::new();
     for block in response.content {

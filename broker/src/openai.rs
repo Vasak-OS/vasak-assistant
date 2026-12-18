@@ -250,6 +250,16 @@ mod tests {
         api_server("/v1/chat/completions", MODELS, chat).await
     }
 
+    #[tokio::test]
+    async fn al_listar_modelos_pide_models_sin_parametros_de_pagina() {
+        let server = openai(|| Reply::status(500)).await;
+        let (backend, _) = backend(&server, None, None);
+
+        backend.models().await.unwrap();
+
+        assert_eq!(server.captured()[0].path, "/v1/models");
+    }
+
     #[test]
     fn parse_chat_toma_el_texto_de_la_primera_opcion() {
         let body = r#"{"choices":[{"message":{"content":"uno"}},{"message":{"content":"dos"}}]}"#;

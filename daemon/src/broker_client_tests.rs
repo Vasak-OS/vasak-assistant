@@ -276,6 +276,24 @@ async fn la_clave_de_anthropic_viaja_en_el_sobre_con_la_direccion_base_normaliza
 }
 
 #[tokio::test]
+async fn el_sobre_lleva_el_proveedor_que_el_demonio_resolvio() {
+    let broker = well_behaved().await;
+    for name in ["openai", "anthropic", "ollama"] {
+        broker.client(name, None).models().await.unwrap();
+    }
+    let providers: Vec<Option<String>> = broker
+        .seen
+        .lock()
+        .iter()
+        .map(|e| e.provider.clone())
+        .collect();
+    assert_eq!(
+        providers,
+        ["openai", "anthropic", "ollama"].map(|p| Some(p.to_owned()))
+    );
+}
+
+#[tokio::test]
 async fn anthropic_declara_soporte_de_herramientas_sin_ir_al_broker() {
     let broker = well_behaved().await;
     let client = broker.client("anthropic", None);

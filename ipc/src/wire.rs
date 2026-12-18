@@ -88,6 +88,14 @@ pub struct BrokerEnvelope {
     /// compara con la suya; nunca encamina por ella.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_base_url: Option<String>,
+    /// El proveedor que el demonio resolvió de su config
+    /// ([`crate::config::provider_name`]). El broker lo **compara** con el suyo y
+    /// rechaza el pedido de modelo si no coinciden —la config cambió y se reinició
+    /// uno solo de los dos procesos—, para que la conversación no salga hacia el
+    /// destino del proveedor viejo. Como `key_base_url`, nunca encamina por él.
+    /// `None` desde un demonio viejo: el broker no chequea (comportamiento previo).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub request: BrokerRequest,
 }
 
@@ -99,6 +107,7 @@ impl std::fmt::Debug for BrokerEnvelope {
         f.debug_struct("BrokerEnvelope")
             .field("api_key", &self.api_key.as_ref().map(|_| "<oculta>"))
             .field("key_base_url", &self.key_base_url)
+            .field("provider", &self.provider)
             .field("request", &self.request)
             .finish()
     }

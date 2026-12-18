@@ -142,6 +142,7 @@ impl Broker {
             // La clave se resolvió para la dirección de la config, igual que en
             // el demonio: el broker la usa sólo si coincide con la suya.
             key_base_url: key.map(|_| self.base_url.clone()),
+            provider: None,
             request,
         };
         write_frame(&mut stream, &envelope).await?;

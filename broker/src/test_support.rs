@@ -372,11 +372,14 @@ pub async fn api_server(
     models: &'static str,
     chat: impl Fn() -> Reply + Send + Sync + 'static,
 ) -> FakeServer {
-    FakeServer::start(move |pedido| match pedido.path.as_str() {
-        "/v1/models" => Reply::json(models),
-        path if path == chat_path => chat(),
-        _ => Reply::status(404),
-    })
+    // Sin la query: Anthropic pide `/v1/models?limit=1000`; `captured()` la conserva.
+    FakeServer::start(
+        move |pedido| match pedido.path.split('?').next().unwrap_or_default() {
+            "/v1/models" => Reply::json(models),
+            path if path == chat_path => chat(),
+            _ => Reply::status(404),
+        },
+    )
     .await
 }
 

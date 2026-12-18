@@ -25,7 +25,7 @@ use vasak_assistant_ipc::{
 use vasak_assistant_protocol::{Message, ModelInfo};
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolDef};
-use crate::config::{BackendKind, Selection};
+use crate::config::{provider_name, BackendKind, Selection};
 use crate::keyring::SecretSource;
 use crate::skills::web::WebFetcher;
 
@@ -89,6 +89,7 @@ impl BrokerClient {
         let envelope = BrokerEnvelope {
             api_key,
             key_base_url,
+            provider: Some(provider_name(self.selection.kind).to_string()),
             request,
         };
         let exchange = async {

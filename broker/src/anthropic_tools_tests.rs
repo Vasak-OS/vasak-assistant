@@ -182,3 +182,103 @@ fn sin_texto_ni_llamadas_o_ilegible_da_fallo_sin_citar_al_servidor() {
         }
     }
 }
+
+// ── corte por max_tokens ──────────────────────────────────────────────────────
+
+#[test]
+fn una_respuesta_cortada_por_max_tokens_es_un_fallo_y_no_texto_a_medias() {
+    let cortada = br#"{"content":[{"type":"text","text":"a medias"}],"stop_reason":"max_tokens"}"#;
+    assert!(
+        matches!(parse_chat(cortada), Err(BackendError::Failed(m)) if m.contains("límite de tokens"))
+    );
+    assert!(matches!(
+        parse_chat_tools(cortada),
+        Err(BackendError::Failed(_))
+    ));
+
+    // También con llamadas: no se devuelven llamadas incompletas.
+    let con_llamada = br#"{"content":[{"type":"tool_use","id":"a","name":"n","input":{}}],"stop_reason":"max_tokens"}"#;
+    assert!(matches!(
+        parse_chat_tools(con_llamada),
+        Err(BackendError::Failed(_))
+    ));
+}
+
+#[test]
+fn una_respuesta_con_otro_motivo_de_fin_se_lee_como_siempre() {
+    for reason in ["end_turn", "stop_sequence"] {
+        let body =
+            format!(r#"{{"content":[{{"type":"text","text":"ok"}}],"stop_reason":"{reason}"}}"#);
+        assert_eq!(parse_chat(body.as_bytes()).unwrap(), "ok");
+        assert_eq!(
+            parse_chat_tools(body.as_bytes()).unwrap(),
+            ModelTurn::Text("ok".into())
+        );
+    }
+    let llamada = br#"{"content":[{"type":"tool_use","id":"a","name":"n","input":{}}],"stop_reason":"tool_use"}"#;
+    assert!(matches!(
+        parse_chat_tools(llamada).unwrap(),
+        ModelTurn::Calls(_)
+    ));
+}
+
+// ── paginación de /models ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn al_listar_modelos_pide_la_pagina_maxima() {
+    let server = server(|| Reply::status(500)).await;
+
+    let models = backend(&server).models().await.unwrap();
+
+    assert_eq!(models, ["claude-a"]);
+    assert_eq!(server.captured()[0].path, "/v1/models?limit=1000");
+}
+
+// ── tool_result en paralelo ───────────────────────────────────────────────────
+
+fn tool_result(id: &str) -> ChatMessage {
+    ChatMessage::Tool {
+        id: id.into(),
+        content: format!("resultado de {id}"),
+    }
+}
+
+#[test]
+fn los_resultados_consecutivos_van_en_un_solo_turno_user_apareados_por_id() {
+    let (_, turns) = split_chat_messages(&[
+        ChatMessage::User("buscá".into()),
+        tool_result("toolu_1"),
+        tool_result("toolu_2"),
+    ]);
+
+    assert_eq!(
+        turns,
+        [
+            json!({"role": "user", "content": "buscá"}),
+            json!({"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "toolu_1", "content": "resultado de toolu_1"},
+                {"type": "tool_result", "tool_use_id": "toolu_2", "content": "resultado de toolu_2"},
+            ]}),
+        ]
+    );
+}
+
+#[test]
+fn un_solo_resultado_sigue_siendo_un_turno_user_con_un_bloque() {
+    let (_, turns) = split_chat_messages(&[tool_result("toolu_1")]);
+
+    assert_eq!(
+        turns,
+        [json!({"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "toolu_1", "content": "resultado de toolu_1"},
+        ]})]
+    );
+}
+
+#[test]
+fn un_resultado_tras_un_mensaje_de_texto_del_usuario_no_se_le_pega() {
+    let (_, turns) = split_chat_messages(&[ChatMessage::User("hola".into()), tool_result("t")]);
+
+    assert_eq!(turns.len(), 2);
+    assert_eq!(turns[0]["content"], "hola");
+}

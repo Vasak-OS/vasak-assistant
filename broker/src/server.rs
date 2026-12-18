@@ -11,7 +11,7 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::anthropic::AnthropicBackend;
-use crate::config::{BackendKind, Rejection, Selection, Settings};
+use crate::config::{provider_name, BackendKind, Rejection, Selection, Settings};
 use crate::keyring::RequestKey;
 use crate::ollama::OllamaBackend;
 use crate::openai::OpenAiBackend;
@@ -171,6 +171,7 @@ impl State {
         request: BrokerRequest,
         api_key: Option<String>,
         key_base_url: Option<String>,
+        provider: Option<String>,
     ) -> BrokerResponse {
         // La habilidad web no pasa por ningún `ModelBackend`: sale por el cliente
         // HTTP del broker con su propia defensa (allowlist + SSRF). Se atiende acá,
@@ -178,6 +179,26 @@ impl State {
         // usable: se puede leer la web aunque el backend del modelo esté rechazado.
         if let BrokerRequest::WebFetch { url } = request {
             return BrokerResponse::Web(crate::web::fetch(&self.web_allowed, &url).await);
+        }
+        // Si el demonio resolvió un proveedor y no es el que sirve el broker, la
+        // config cambió y se reinició uno solo de los dos procesos: se rechaza el
+        // pedido en vez de mandarlo, para que la conversación no salga hacia el
+        // destino del proveedor viejo. El destino lo decide la config del broker;
+        // esto sólo compara identidad, igual que `key_base_url`, nunca encamina por
+        // ella. Un demonio viejo no manda proveedor (`None`): no se chequea.
+        if let Resolved::Ready { selection, .. } = &self.resolved {
+            if let Some(wanted) = provider.as_deref() {
+                let mine = provider_name(selection.kind);
+                if wanted != mine {
+                    let rejection = Rejection {
+                        info: selection.info(),
+                        reason: format!(
+                            "el asistente quedó configurado con «{wanted}» pero el broker sigue sirviendo «{mine}»: reiniciá el servicio vasak-assistant-broker para que tome la configuración nueva."
+                        ),
+                    };
+                    return rejected_response(&request, &rejection);
+                }
+            }
         }
         match self.backend(api_key, key_base_url) {
             Some(backend) => dispatch(backend.as_ref(), request).await,
@@ -253,7 +274,12 @@ pub async fn serve(mut stream: UnixStream, state: &State) -> std::io::Result<()>
             Err(_elapsed) => return Ok(()),
         };
     let response = state
-        .handle(envelope.request, envelope.api_key, envelope.key_base_url)
+        .handle(
+            envelope.request,
+            envelope.api_key,
+            envelope.key_base_url,
+            envelope.provider,
+        )
         .await;
     // Un cliente que mandó el pedido y no lee la respuesta no retiene el permiso
     // de conexión: la escritura tiene su propio plazo, como la lectura de arriba.

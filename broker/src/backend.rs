@@ -52,6 +52,13 @@ pub trait Provider: Default + Send + Sync + 'static {
 
     /// Lee la respuesta del chat con herramientas: texto o llamadas.
     fn parse_chat_tools(&self, body: &[u8]) -> Result<ModelTurn, BackendError>;
+
+    /// La ruta de la lista de modelos relativa a la base, con sus parámetros. Por
+    /// omisión `models`; un proveedor que pagina (Anthropic) pide una página grande
+    /// para traerlos todos de una.
+    fn models_path(&self) -> &'static str {
+        "models"
+    }
 }
 
 /// Un backend de modelo que habla HTTP con un [`Provider`]. El cliente, la
@@ -122,7 +129,7 @@ impl<P: Provider> HttpBackend<P> {
     async fn list_models(&self) -> Result<Vec<String>, BackendError> {
         let request = self
             .client
-            .get(http::endpoint(self.base(), "models")?)
+            .get(http::endpoint(self.base(), self.provider.models_path())?)
             .timeout(LIST_TIMEOUT);
         let response = self.send(request, "models").await?;
         parse_models(&http::read_capped(self.base(), response).await?)
