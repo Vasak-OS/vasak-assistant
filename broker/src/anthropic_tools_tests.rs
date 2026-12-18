@@ -255,25 +255,76 @@ async fn al_listar_modelos_sigue_las_paginas_con_after_id_hasta_que_no_hay_mas()
     );
 }
 
+/// Una página de ~180 KiB de ids (cada una bajo el tope de lectura de 256 KiB).
+fn big_page(tag: &str, more: Option<&str>) -> String {
+    let ids: Vec<String> = (0..1800)
+        .map(|n| format!(r#"{{"id":"{tag}-{n}-{}"}}"#, "x".repeat(90)))
+        .collect();
+    let cursor = more.map_or(String::new(), |c| format!(r#","last_id":"{c}""#));
+    format!(
+        r#"{{"data":[{}],"has_more":{}{cursor}}}"#,
+        ids.join(","),
+        more.is_some()
+    )
+}
+
 #[tokio::test]
-async fn un_servidor_que_siempre_dice_has_more_no_cuelga_el_listado() {
+async fn una_lista_de_modelos_que_no_entra_en_un_marco_es_un_fallo_y_no_una_lista_enorme() {
+    let pages = [
+        big_page("p1", Some("c1")),
+        big_page("p2", Some("c2")),
+        big_page("p3", None),
+    ];
+    let server = FakeServer::start(move |pedido| {
+        let page = if pedido.path.contains("after_id=c2") {
+            &pages[2]
+        } else if pedido.path.contains("after_id=c1") {
+            &pages[1]
+        } else {
+            &pages[0]
+        };
+        Reply::json(page)
+    })
+    .await;
+
+    let result = backend(&server).models().await;
+
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m)) if m.contains("demasiado grande")),
+        "se esperaba un fallo por tamaño, llegó {:?}",
+        result.map(|ids| ids.len())
+    );
+}
+
+fn es_lista_incompleta(result: &Result<Vec<String>, BackendError>) -> bool {
+    matches!(result, Err(BackendError::Failed(m)) if m.contains("incompleta"))
+}
+
+#[tokio::test]
+async fn un_servidor_que_siempre_dice_has_more_corta_en_el_tope_con_fallo() {
     let server = FakeServer::start(|_| {
         Reply::json(r#"{"data":[{"id":"x"}],"has_more":true,"last_id":"x"}"#)
     })
     .await;
 
-    let models = backend(&server).models().await.unwrap();
+    let result = backend(&server).models().await;
 
-    assert_eq!(models.len(), server.captured().len());
-    assert!(server.captured().len() <= 50, "no hay tope de páginas");
+    assert!(es_lista_incompleta(&result), "{result:?}");
+    assert_eq!(
+        server.captured().len(),
+        50,
+        "no corta en el tope de páginas"
+    );
 }
 
 #[tokio::test]
-async fn has_more_sin_cursor_corta_el_listado_en_esa_pagina() {
+async fn has_more_sin_cursor_es_un_fallo_de_lista_incompleta() {
     let server =
         FakeServer::start(|_| Reply::json(r#"{"data":[{"id":"a"}],"has_more":true}"#)).await;
 
-    assert_eq!(backend(&server).models().await.unwrap(), ["a"]);
+    let result = backend(&server).models().await;
+
+    assert!(es_lista_incompleta(&result), "{result:?}");
     assert_eq!(server.captured().len(), 1);
 }
 

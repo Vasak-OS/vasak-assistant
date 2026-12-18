@@ -46,7 +46,12 @@ arrancar **los dos** servicios (el demonio y el broker), así que después de
 cambiarla hay que reiniciar ambos:
 `systemctl --user restart vasak-assistant vasak-assistant-broker`. Reiniciar uno
 solo deja al broker con la config vieja; para que la conversación no salga hacia
-el proveedor anterior, rechaza los pedidos hasta que las dos coincidan.
+el proveedor anterior, rechaza los pedidos hasta que las dos coincidan. El chequeo
+es por **proveedor** y no lo cubre todo: cambiar sólo la URL de un mismo proveedor
+(y reiniciar un proceso solo) no se rechaza —el broker retiene la clave nueva pero
+puede postear el cuerpo a la URL vieja—, y un demonio viejo que no manda el
+proveedor se saltea el chequeo. Por eso, reiniciá siempre los dos con la versión
+nueva.
 
 ```json
 {

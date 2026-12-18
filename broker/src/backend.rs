@@ -25,6 +25,14 @@ use crate::keyring::{SecretSource, ITEM_SERVICE};
 /// servidor que devuelva `has_more` siempre `true`.
 const MAX_MODEL_PAGES: usize = 50;
 
+/// Tope de la lista de modelos **acumulada** (todas las páginas juntas), en bytes
+/// de los ids. Cada página pasa el tope HTTP por separado, pero la respuesta
+/// `Models` que vuelve por el IPC es una sola: sin este límite, varias páginas
+/// podrían pasar [`vasak_assistant_ipc::MAX_FRAME_BYTES`] y `write_frame`
+/// rechazaría el marco entero (el demonio lo vería como «no disponible» pese a una
+/// respuesta buena). Se deja margen para el envoltorio JSON de la respuesta.
+const MAX_MODELS_BYTES: usize = vasak_assistant_ipc::MAX_FRAME_BYTES - 1024;
+
 /// Lo propio de cada proveedor HTTP: su nombre para el registro, cómo autoriza el
 /// pedido, la ruta y el cuerpo del chat (con y sin herramientas) y cómo lee cada
 /// respuesta. El resto lo pone [`HttpBackend`].
@@ -131,12 +139,24 @@ impl<P: Provider> HttpBackend<P> {
         ))
     }
 
+    /// La lista de modelos quedó cortada antes de terminar (`has_more` sin cursor,
+    /// o se llegó al tope de páginas): se devuelve un error en vez de una lista
+    /// incompleta que se vería como la lista entera.
+    fn incomplete_models(&self) -> BackendError {
+        BackendError::Failed(format!(
+            "{} no terminó de listar los modelos: la lista quedaría incompleta",
+            http::origin(self.base())
+        ))
+    }
+
     async fn list_models(&self) -> Result<Vec<String>, BackendError> {
         let mut ids = Vec::new();
+        let mut bytes = 0usize;
         let mut after: Option<String> = None;
         // Se siguen las páginas con `after_id` hasta que `has_more` sea `false`
-        // (Anthropic pagina; OpenAI manda todo en una). El tope es una red de
-        // seguridad contra un servidor que devuelva `has_more` siempre `true`.
+        // (Anthropic pagina; OpenAI manda todo en una). El tope de páginas es una
+        // red de seguridad contra un servidor que devuelva `has_more` siempre
+        // `true`; el de bytes, contra una lista que no entre en un marco IPC.
         for _ in 0..MAX_MODEL_PAGES {
             let mut url = http::endpoint(self.base(), self.provider.models_path())?;
             if let Some(cursor) = &after {
@@ -147,14 +167,29 @@ impl<P: Provider> HttpBackend<P> {
                 .send(self.client.get(url).timeout(LIST_TIMEOUT), "models")
                 .await?;
             let page = parse_models_response(&http::read_capped(self.base(), response).await?)?;
-            ids.extend(page.data.into_iter().map(|model| model.id));
+            for model in page.data {
+                // +3 por las comillas y la coma que cada id suma al JSON de la lista.
+                bytes = bytes.saturating_add(model.id.len() + 3);
+                if bytes > MAX_MODELS_BYTES {
+                    return Err(BackendError::Failed(format!(
+                        "{} devolvió una lista de modelos demasiado grande para el puente",
+                        http::origin(self.base())
+                    )));
+                }
+                ids.push(model.id);
+            }
+            if !page.has_more {
+                return Ok(ids);
+            }
             match page.last_id {
-                Some(cursor) if page.has_more => after = Some(cursor),
-                // Sin más páginas, o `has_more` sin cursor: se corta acá.
-                _ => break,
+                Some(cursor) => after = Some(cursor),
+                // `has_more` sin cursor: el servidor dice que faltan páginas pero no
+                // da con qué pedirlas; la lista quedaría incompleta.
+                None => return Err(self.incomplete_models()),
             }
         }
-        Ok(ids)
+        // Se agotó el tope de páginas y la última dijo `has_more`: incompleta.
+        Err(self.incomplete_models())
     }
 
     /// El modelo configurado tal cual (un proveedor no siempre lista todos los
