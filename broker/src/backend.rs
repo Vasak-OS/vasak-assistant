@@ -168,8 +168,14 @@ impl<P: Provider> HttpBackend<P> {
                 .await?;
             let page = parse_models_response(&http::read_capped(self.base(), response).await?)?;
             for model in page.data {
-                // +3 por las comillas y la coma que cada id suma al JSON de la lista.
-                bytes = bytes.saturating_add(model.id.len() + 3);
+                // El tamaño del id YA serializado a JSON (comillas y escapes
+                // incluidos) más la coma: un id con barras o comillas ocupa más que
+                // su largo decodificado. `to_string` de un String no falla; el
+                // fallback sólo existe para no entrar en pánico nunca.
+                let encoded = serde_json::to_string(&model.id)
+                    .map(|json| json.len())
+                    .unwrap_or(model.id.len() * 2 + 2);
+                bytes = bytes.saturating_add(encoded + 1);
                 if bytes > MAX_MODELS_BYTES {
                     return Err(BackendError::Failed(format!(
                         "{} devolvió una lista de modelos demasiado grande para el puente",

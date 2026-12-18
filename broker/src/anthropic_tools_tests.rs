@@ -296,6 +296,39 @@ async fn una_lista_de_modelos_que_no_entra_en_un_marco_es_un_fallo_y_no_una_list
     );
 }
 
+#[tokio::test]
+async fn el_tope_de_bytes_cuenta_el_id_serializado_y_no_su_largo_decodificado() {
+    // Cada id decodificado son 100 barras invertidas; en JSON cada una se
+    // escribe `\\`. 3 × 1000 ids = ~309 KB contados por largo, pero ~609 KB al
+    // serializar la lista: pasa el tope del marco aunque el largo crudo no.
+    let id = format!(r#"{{"id":"{}"}}"#, r"\\".repeat(100));
+    let page = |more: Option<&str>| {
+        let cursor = more.map_or(String::new(), |c| format!(r#","last_id":"{c}""#));
+        format!(
+            r#"{{"data":[{}],"has_more":{}{cursor}}}"#,
+            vec![id.as_str(); 1000].join(","),
+            more.is_some()
+        )
+    };
+    let pages = [page(Some("c1")), page(Some("c2")), page(None)];
+    let server = FakeServer::start(move |pedido| {
+        let n = ["after_id=c1", "after_id=c2"]
+            .iter()
+            .position(|q| pedido.path.contains(q))
+            .map_or(0, |i| i + 1);
+        Reply::json(&pages[n])
+    })
+    .await;
+
+    let result = backend(&server).models().await;
+
+    assert!(
+        matches!(&result, Err(BackendError::Failed(m)) if m.contains("demasiado grande")),
+        "se esperaba un fallo por tamaño, llegó {:?}",
+        result.map(|ids| ids.len())
+    );
+}
+
 fn es_lista_incompleta(result: &Result<Vec<String>, BackendError>) -> bool {
     matches!(result, Err(BackendError::Failed(m)) if m.contains("incompleta"))
 }
