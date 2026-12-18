@@ -20,6 +20,11 @@ use crate::config::Selection;
 use crate::http::{self, CHAT_TIMEOUT, LIST_TIMEOUT};
 use crate::keyring::{SecretSource, ITEM_SERVICE};
 
+/// Tope de páginas al listar modelos: con la página máxima (1000) alcanza de
+/// sobra para cualquier proveedor real; es sólo una red de seguridad contra un
+/// servidor que devuelva `has_more` siempre `true`.
+const MAX_MODEL_PAGES: usize = 50;
+
 /// Lo propio de cada proveedor HTTP: su nombre para el registro, cómo autoriza el
 /// pedido, la ruta y el cuerpo del chat (con y sin herramientas) y cómo lee cada
 /// respuesta. El resto lo pone [`HttpBackend`].
@@ -127,12 +132,29 @@ impl<P: Provider> HttpBackend<P> {
     }
 
     async fn list_models(&self) -> Result<Vec<String>, BackendError> {
-        let request = self
-            .client
-            .get(http::endpoint(self.base(), self.provider.models_path())?)
-            .timeout(LIST_TIMEOUT);
-        let response = self.send(request, "models").await?;
-        parse_models(&http::read_capped(self.base(), response).await?)
+        let mut ids = Vec::new();
+        let mut after: Option<String> = None;
+        // Se siguen las páginas con `after_id` hasta que `has_more` sea `false`
+        // (Anthropic pagina; OpenAI manda todo en una). El tope es una red de
+        // seguridad contra un servidor que devuelva `has_more` siempre `true`.
+        for _ in 0..MAX_MODEL_PAGES {
+            let mut url = http::endpoint(self.base(), self.provider.models_path())?;
+            if let Some(cursor) = &after {
+                // `append_pair` codifica el cursor: no se arma la query a mano.
+                url.query_pairs_mut().append_pair("after_id", cursor);
+            }
+            let response = self
+                .send(self.client.get(url).timeout(LIST_TIMEOUT), "models")
+                .await?;
+            let page = parse_models_response(&http::read_capped(self.base(), response).await?)?;
+            ids.extend(page.data.into_iter().map(|model| model.id));
+            match page.last_id {
+                Some(cursor) if page.has_more => after = Some(cursor),
+                // Sin más páginas, o `has_more` sin cursor: se corta acá.
+                _ => break,
+            }
+        }
+        Ok(ids)
     }
 
     /// El modelo configurado tal cual (un proveedor no siempre lista todos los
@@ -234,6 +256,13 @@ impl<P: Provider> ModelBackend for HttpBackend<P> {
 #[derive(Deserialize)]
 struct ModelsResponse {
     data: Vec<ModelEntry>,
+    /// Anthropic pagina: `has_more` dice si faltan páginas y `last_id` es el cursor
+    /// para la siguiente (`after_id`). OpenAI no los manda: `has_more` queda en
+    /// `false` y la lista sale en una sola página.
+    #[serde(default)]
+    has_more: bool,
+    #[serde(default)]
+    last_id: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -241,11 +270,18 @@ struct ModelEntry {
     id: String,
 }
 
-/// La respuesta de `/models`: los ids de los modelos.
-pub fn parse_models(body: &[u8]) -> Result<Vec<String>, BackendError> {
+fn parse_models_response(body: &[u8]) -> Result<ModelsResponse, BackendError> {
     serde_json::from_slice::<ModelsResponse>(body)
-        .map(|models| models.data.into_iter().map(|model| model.id).collect())
         .map_err(|_| BackendError::Failed("lista de modelos ilegible".into()))
+}
+
+/// La respuesta de `/models`: los ids de los modelos (de una sola página).
+pub fn parse_models(body: &[u8]) -> Result<Vec<String>, BackendError> {
+    Ok(parse_models_response(body)?
+        .data
+        .into_iter()
+        .map(|model| model.id)
+        .collect())
 }
 
 /// Los escenarios comunes a todos los backends HTTP, una sola vez: se ejercitan

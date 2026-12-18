@@ -234,6 +234,49 @@ async fn al_listar_modelos_pide_la_pagina_maxima() {
     assert_eq!(server.captured()[0].path, "/v1/models?limit=1000");
 }
 
+#[tokio::test]
+async fn al_listar_modelos_sigue_las_paginas_con_after_id_hasta_que_no_hay_mas() {
+    let server = FakeServer::start(|pedido| {
+        if pedido.path.contains("after_id=b") {
+            Reply::json(r#"{"data":[{"id":"c"}],"has_more":false}"#)
+        } else {
+            Reply::json(r#"{"data":[{"id":"a"},{"id":"b"}],"has_more":true,"last_id":"b"}"#)
+        }
+    })
+    .await;
+
+    let models = backend(&server).models().await.unwrap();
+
+    assert_eq!(models, ["a", "b", "c"]);
+    let paths: Vec<_> = server.captured().into_iter().map(|p| p.path).collect();
+    assert_eq!(
+        paths,
+        ["/v1/models?limit=1000", "/v1/models?limit=1000&after_id=b"]
+    );
+}
+
+#[tokio::test]
+async fn un_servidor_que_siempre_dice_has_more_no_cuelga_el_listado() {
+    let server = FakeServer::start(|_| {
+        Reply::json(r#"{"data":[{"id":"x"}],"has_more":true,"last_id":"x"}"#)
+    })
+    .await;
+
+    let models = backend(&server).models().await.unwrap();
+
+    assert_eq!(models.len(), server.captured().len());
+    assert!(server.captured().len() <= 50, "no hay tope de páginas");
+}
+
+#[tokio::test]
+async fn has_more_sin_cursor_corta_el_listado_en_esa_pagina() {
+    let server =
+        FakeServer::start(|_| Reply::json(r#"{"data":[{"id":"a"}],"has_more":true}"#)).await;
+
+    assert_eq!(backend(&server).models().await.unwrap(), ["a"]);
+    assert_eq!(server.captured().len(), 1);
+}
+
 // ── tool_result en paralelo ───────────────────────────────────────────────────
 
 fn tool_result(id: &str) -> ChatMessage {

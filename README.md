@@ -41,8 +41,12 @@ con un motivo legible y `Chat` devuelve el error
 ## Configuración
 
 En la sección `assistant` de `~/.config/vasak/vasak.conf` (o la ruta de
-`VASAK_CONFIG_PATH`). Todo es opcional; sin la sección, Ollama local. Se lee al
-arrancar: después de cambiarla, `systemctl --user restart vasak-assistant`.
+`VASAK_CONFIG_PATH`). Todo es opcional; sin la sección, Ollama local. La leen al
+arrancar **los dos** servicios (el demonio y el broker), así que después de
+cambiarla hay que reiniciar ambos:
+`systemctl --user restart vasak-assistant vasak-assistant-broker`. Reiniciar uno
+solo deja al broker con la config vieja; para que la conversación no salga hacia
+el proveedor anterior, rechaza los pedidos hasta que las dos coincidan.
 
 ```json
 {
