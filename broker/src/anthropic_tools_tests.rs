@@ -5,29 +5,15 @@
 use serde_json::json;
 
 use super::*;
-use crate::test_support::{client, local_selection, FakeServer, FixedKey, Reply};
+use crate::test_support::{
+    api_server, client, local_selection, search_tool, tool_roundtrip_thread, user_thread,
+    FakeServer, FixedKey, Reply,
+};
 
 const MODELS: &str = r#"{"data":[{"id":"claude-a"}]}"#;
 
-fn search_tool() -> ToolDef {
-    ToolDef {
-        name: "search_mail".into(),
-        description: "busca".into(),
-        parameters: json!({"type": "object", "properties": {"query": {"type": "string"}}}),
-    }
-}
-
-fn user_thread() -> Vec<ChatMessage> {
-    vec![ChatMessage::User("hola".into())]
-}
-
 async fn server(chat: impl Fn() -> Reply + Send + Sync + 'static) -> FakeServer {
-    FakeServer::start(move |pedido| match pedido.path.as_str() {
-        "/v1/models" => Reply::json(MODELS),
-        "/v1/messages" => chat(),
-        _ => Reply::status(404),
-    })
-    .await
+    api_server("/v1/messages", MODELS, chat).await
 }
 
 fn backend_with(server: &FakeServer, key: Option<&str>) -> AnthropicBackend {
@@ -51,35 +37,10 @@ fn messages_request(server: &FakeServer) -> serde_json::Value {
         .json()
 }
 
-#[test]
-fn anthropic_declara_soporte_de_herramientas() {
-    let selection = local_selection("anthropic", "http://127.0.0.1:8080/v1", None);
-    assert!(AnthropicBackend::new(client(), selection, FixedKey::new(None)).supports_tools());
-}
-
 #[tokio::test]
 async fn chat_tools_manda_tools_con_input_schema_y_el_hilo_en_bloques_nativos() {
     let server = server(|| Reply::json(r#"{"content":[{"type":"text","text":"ok"}]}"#)).await;
-    let thread = vec![
-        ChatMessage::System("sistema".into()),
-        ChatMessage::User("buscá facturas".into()),
-        ChatMessage::Assistant {
-            text: String::new(),
-            calls: vec![ToolCall {
-                id: "toolu_1".into(),
-                name: "search_mail".into(),
-                arguments: json!({"query": "factura"}),
-            }],
-        },
-        ChatMessage::Tool {
-            id: "toolu_1".into(),
-            content: "2 resultados".into(),
-        },
-        ChatMessage::Assistant {
-            text: "listo".into(),
-            calls: vec![],
-        },
-    ];
+    let thread = tool_roundtrip_thread("toolu_1");
     backend(&server)
         .chat_tools(&thread, &[search_tool()])
         .await
@@ -218,25 +179,6 @@ fn sin_texto_ni_llamadas_o_ilegible_da_fallo_sin_citar_al_servidor() {
         match parse_chat_tools(body) {
             Err(BackendError::Failed(text)) => assert!(!text.contains("CANARIO"), "{text}"),
             other => panic!("se esperaba Failed, dio {other:?}"),
-        }
-    }
-    assert_eq!(
-        parse_chat_tools(b"no es json").unwrap_err(),
-        BackendError::Failed("respuesta del modelo ilegible".into())
-    );
-}
-
-#[tokio::test]
-async fn un_401_o_un_403_en_chat_tools_dan_no_disponible_sin_la_clave() {
-    for status in [401, 403] {
-        let server = FakeServer::start(move |_| Reply::status(status)).await;
-        let backend = backend_with(&server, Some("sk-ant-prueba"));
-        match backend.chat_tools(&user_thread(), &[search_tool()]).await {
-            Err(BackendError::Unavailable(text)) => {
-                assert!(text.contains("pide una clave"), "{status}: {text}");
-                assert!(!text.contains("sk-ant-prueba"));
-            }
-            other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
         }
     }
 }

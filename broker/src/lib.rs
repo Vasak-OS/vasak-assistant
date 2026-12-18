@@ -10,6 +10,7 @@
 //! binario ([`crate::main`] en `main.rs`) es sólo el servidor IPC.
 
 pub mod anthropic;
+pub mod backend;
 pub mod config;
 pub mod http;
 pub mod keyring;

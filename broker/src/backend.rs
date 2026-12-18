@@ -1,0 +1,472 @@
+//! El andamiaje común de los backends HTTP de modelo (OpenAI y Anthropic).
+//!
+//! Los dos hablan `GET {base}/models` y un `POST` de chat sin streaming, con la
+//! clave del llavero en cada pedido y las mismas defensas de [`crate::http`]
+//! (tiempos, tope, sin redirecciones ni proxy). Lo único que cambia entre ellos
+//! —el nombre para el registro, las cabeceras de autorización, la ruta y el
+//! cuerpo del chat, y cómo se lee cada respuesta— lo aporta un [`Provider`]; todo
+//! lo demás (envío, manejo de estado, lista de modelos, resolución del modelo y
+//! la delegación del rasgo) vive acá una sola vez.
+
+use std::sync::Arc;
+
+use reqwest::{Client, RequestBuilder, Response, StatusCode, Url};
+use serde::Deserialize;
+use vasak_assistant_protocol::{Message, ModelInfo};
+
+use vasak_assistant_ipc::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolDef};
+
+use crate::config::Selection;
+use crate::http::{self, CHAT_TIMEOUT, LIST_TIMEOUT};
+use crate::keyring::{SecretSource, ITEM_SERVICE};
+
+/// Lo propio de cada proveedor HTTP: su nombre para el registro, cómo autoriza el
+/// pedido, la ruta y el cuerpo del chat (con y sin herramientas) y cómo lee cada
+/// respuesta. El resto lo pone [`HttpBackend`].
+pub trait Provider: Default + Send + Sync + 'static {
+    /// Nombre del backend para el registro (`backend = …`).
+    fn name(&self) -> &'static str;
+
+    /// La ruta del endpoint de chat relativa a la base (`chat/completions`,
+    /// `messages`). Es también el nombre que va al registro de ese pedido.
+    fn chat_endpoint(&self) -> &'static str;
+
+    /// Le agrega al pedido las cabeceras de autorización. `key` es la clave del
+    /// llavero ya expuesta, o `None` si no hay; marcarla como sensible para que no
+    /// aparezca en ningún `Debug` es cosa del proveedor.
+    fn authorize(&self, request: RequestBuilder, key: Option<&str>) -> RequestBuilder;
+
+    /// El cuerpo del `POST` de chat sin herramientas.
+    fn chat_body(&self, model: &str, messages: &[Message]) -> serde_json::Value;
+
+    /// Lee la respuesta del chat sin herramientas: el texto.
+    fn parse_chat(&self, body: &[u8]) -> Result<String, BackendError>;
+
+    /// El cuerpo del `POST` de chat con herramientas.
+    fn tools_body(
+        &self,
+        model: &str,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+    ) -> serde_json::Value;
+
+    /// Lee la respuesta del chat con herramientas: texto o llamadas.
+    fn parse_chat_tools(&self, body: &[u8]) -> Result<ModelTurn, BackendError>;
+}
+
+/// Un backend de modelo que habla HTTP con un [`Provider`]. El cliente, la
+/// selección y el llavero son comunes; el proveedor decide lo que cambia.
+pub struct HttpBackend<P: Provider> {
+    client: Client,
+    selection: Selection,
+    secrets: Arc<dyn SecretSource>,
+    provider: P,
+}
+
+impl<P: Provider> HttpBackend<P> {
+    pub fn new(client: Client, selection: Selection, secrets: Arc<dyn SecretSource>) -> Self {
+        Self {
+            client,
+            selection,
+            secrets,
+            provider: P::default(),
+        }
+    }
+
+    fn base(&self) -> &Url {
+        &self.selection.url
+    }
+
+    /// `operation` es el nombre de lo que se pide (`models`, el endpoint de chat):
+    /// es lo que va al registro, y no la ruta, que en una pasarela puede llevar un
+    /// id de cuenta o un token. La clave sale del llavero en cada pedido, así una
+    /// clave nueva sirve sin reiniciar; si no hay, el pedido va sin autorización y
+    /// un servidor que la exige contesta 401, que se informa como «no disponible».
+    async fn send(
+        &self,
+        request: RequestBuilder,
+        operation: &'static str,
+    ) -> Result<Response, BackendError> {
+        let key = self.secrets.api_key(self.base().as_str()).await;
+        let response = self
+            .provider
+            .authorize(request, key.as_ref().map(|key| key.expose()))
+            .send()
+            .await
+            .map_err(|error| http::map_error(self.base(), error))?;
+        tracing::debug!(
+            backend = self.provider.name(),
+            operation,
+            status = response.status().as_u16(),
+            "respuesta HTTP"
+        );
+        match response.status() {
+            status if status.is_success() => Ok(response),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(self.key_missing()),
+            status => Err(BackendError::Failed(format!(
+                "{} respondió {status}",
+                http::origin(self.base())
+            ))),
+        }
+    }
+
+    fn key_missing(&self) -> BackendError {
+        // Sólo el origen: la ruta de una pasarela puede llevar un id de cuenta
+        // o un token, y este texto se registra.
+        BackendError::Unavailable(format!(
+            "{} pide una clave y en el llavero no hay ninguna válida para esa dirección: guardala desde Configuración → Asistente (llavero de {ITEM_SERVICE}).",
+            http::origin(self.base()),
+        ))
+    }
+
+    async fn list_models(&self) -> Result<Vec<String>, BackendError> {
+        let request = self
+            .client
+            .get(http::endpoint(self.base(), "models")?)
+            .timeout(LIST_TIMEOUT);
+        let response = self.send(request, "models").await?;
+        parse_models(&http::read_capped(self.base(), response).await?)
+    }
+
+    /// El modelo configurado tal cual (un proveedor no siempre lista todos los
+    /// que acepta), o el primero de la lista si no hay. Un remoto sin modelo ya
+    /// lo rechazó `config::select_backend`.
+    async fn resolve_model(&self) -> Result<String, BackendError> {
+        if let Some(model) = &self.selection.model {
+            return Ok(model.clone());
+        }
+        self.list_models().await?.into_iter().next().ok_or_else(|| {
+            BackendError::Unavailable(format!(
+                "{} no ofrece ningún modelo.",
+                http::origin(self.base())
+            ))
+        })
+    }
+
+    async fn send_chat(&self, messages: &[Message]) -> Result<String, BackendError> {
+        let model = self.resolve_model().await?;
+        let request = self
+            .client
+            .post(http::endpoint(self.base(), self.provider.chat_endpoint())?)
+            .timeout(CHAT_TIMEOUT)
+            .json(&self.provider.chat_body(&model, messages));
+        let response = self.send(request, self.provider.chat_endpoint()).await?;
+        self.provider
+            .parse_chat(&http::read_capped(self.base(), response).await?)
+    }
+
+    async fn send_chat_tools(
+        &self,
+        messages: &[ChatMessage],
+        tools: &[ToolDef],
+    ) -> Result<ModelTurn, BackendError> {
+        let model = self.resolve_model().await?;
+        let request = self
+            .client
+            .post(http::endpoint(self.base(), self.provider.chat_endpoint())?)
+            .timeout(CHAT_TIMEOUT)
+            .json(&self.provider.tools_body(&model, messages, tools));
+        let response = self.send(request, self.provider.chat_endpoint()).await?;
+        self.provider
+            .parse_chat_tools(&http::read_capped(self.base(), response).await?)
+    }
+}
+
+impl<P: Provider> ModelBackend for HttpBackend<P> {
+    fn info(&self) -> ModelInfo {
+        self.selection.info()
+    }
+
+    fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+        Box::pin(self.list_models())
+    }
+
+    /// Pregunta la lista aunque el modelo esté configurado: es lo que dice si
+    /// el servidor responde y si acepta la clave.
+    fn active_model(&self) -> BoxFuture<'_, Result<ModelInfo, BackendError>> {
+        Box::pin(async move {
+            let listed = self.list_models().await?;
+            let name = match &self.selection.model {
+                Some(model) => model.clone(),
+                None => listed.into_iter().next().ok_or_else(|| {
+                    BackendError::Unavailable(format!(
+                        "{} no ofrece ningún modelo.",
+                        http::origin(self.base())
+                    ))
+                })?,
+            };
+            Ok(ModelInfo {
+                name,
+                ..self.info()
+            })
+        })
+    }
+
+    fn chat<'a>(&'a self, messages: &'a [Message]) -> BoxFuture<'a, Result<String, BackendError>> {
+        Box::pin(self.send_chat(messages))
+    }
+
+    fn supports_tools(&self) -> bool {
+        // Tanto la API de OpenAI como la Messages API de Anthropic aceptan `tools`
+        // siempre. No hay un endpoint estándar para saber si el modelo concreto
+        // las admite: se le ofrecen igual, y si no sabe usarlas responde texto —o,
+        // si las rechaza, el pedido queda «no disponible», nunca roto (decisión 2).
+        true
+    }
+
+    fn chat_tools<'a>(
+        &'a self,
+        messages: &'a [ChatMessage],
+        tools: &'a [ToolDef],
+    ) -> BoxFuture<'a, Result<ModelTurn, BackendError>> {
+        Box::pin(self.send_chat_tools(messages, tools))
+    }
+}
+
+/// La lista de modelos: los dos proveedores devuelven `{"data":[{"id":…}]}`.
+#[derive(Deserialize)]
+struct ModelsResponse {
+    data: Vec<ModelEntry>,
+}
+
+#[derive(Deserialize)]
+struct ModelEntry {
+    id: String,
+}
+
+/// La respuesta de `/models`: los ids de los modelos.
+pub fn parse_models(body: &[u8]) -> Result<Vec<String>, BackendError> {
+    serde_json::from_slice::<ModelsResponse>(body)
+        .map(|models| models.data.into_iter().map(|model| model.id).collect())
+        .map_err(|_| BackendError::Failed("lista de modelos ilegible".into()))
+}
+
+/// Los escenarios comunes a todos los backends HTTP, una sola vez: se ejercitan
+/// a través de [`crate::openai::OpenAiBackend`], porque el andamiaje es el mismo
+/// para cualquier [`Provider`]. Lo propio de cada proveedor (cabeceras, cuerpos,
+/// parsers) se prueba en su módulo.
+#[cfg(test)]
+mod tests {
+    /// El tope del contrato, escrito a mano: si alguien lo sube, estas pruebas lo notan.
+    const TOPE: usize = 256 * 1024;
+
+    use super::*;
+    use crate::openai::OpenAiBackend;
+    use crate::test_support::{
+        api_server, client, closed_port_url, local_selection, search_tool, user_message,
+        user_thread, FakeServer, FixedKey, Reply,
+    };
+
+    const MODELS: &str = r#"{"data":[{"id":"modelo-a"},{"id":"modelo-b"}]}"#;
+    const COMPLETION: &str = r#"{"choices":[{"message":{"content":"Hola, soy Lince."}}]}"#;
+
+    fn backend(server: &FakeServer, model: Option<&str>, key: Option<&str>) -> OpenAiBackend {
+        OpenAiBackend::new(
+            client(),
+            local_selection("openai", &server.url("/v1"), model),
+            FixedKey::new(key),
+        )
+    }
+
+    async fn server(chat: impl Fn() -> Reply + Send + Sync + 'static) -> FakeServer {
+        api_server("/v1/chat/completions", MODELS, chat).await
+    }
+
+    #[test]
+    fn parse_models_lee_los_ids_y_rechaza_lo_ilegible() {
+        assert_eq!(
+            parse_models(MODELS.as_bytes()).unwrap(),
+            ["modelo-a", "modelo-b"]
+        );
+        assert!(matches!(parse_models(b"[]"), Err(BackendError::Failed(_))));
+    }
+
+    #[test]
+    fn el_error_de_la_lista_no_repite_lo_que_mando_el_servidor() {
+        assert_eq!(
+            parse_models(br#"{"data":"SECRETO-DEL-SERVIDOR"}"#).unwrap_err(),
+            BackendError::Failed("lista de modelos ilegible".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn models_lista_los_ids_del_servidor() {
+        let server = server(|| Reply::json(COMPLETION)).await;
+        let backend = backend(&server, None, None);
+        assert_eq!(backend.models().await.unwrap(), ["modelo-a", "modelo-b"]);
+        assert_eq!(server.captured()[0].path, "/v1/models");
+        assert_eq!(server.captured()[0].method, "GET");
+    }
+
+    #[tokio::test]
+    async fn sin_modelo_configurado_el_chat_usa_el_primero_de_la_lista() {
+        let server = server(|| Reply::json(COMPLETION)).await;
+        backend(&server, None, None)
+            .chat(&[user_message("hola")])
+            .await
+            .unwrap();
+        let chat = server
+            .captured()
+            .into_iter()
+            .find(|p| p.method == "POST")
+            .unwrap();
+        assert_eq!(chat.json()["model"], "modelo-a");
+    }
+
+    #[tokio::test]
+    async fn con_modelo_configurado_el_chat_no_pide_la_lista() {
+        let server = server(|| Reply::json(COMPLETION)).await;
+        backend(&server, Some("fijo"), None)
+            .chat(&[user_message("hola")])
+            .await
+            .unwrap();
+        assert_eq!(server.captured().len(), 1);
+        assert_eq!(server.captured()[0].json()["model"], "fijo");
+    }
+
+    #[tokio::test]
+    async fn active_model_pregunta_la_lista_aunque_haya_modelo_configurado() {
+        let server = server(|| Reply::json(COMPLETION)).await;
+        let active = backend(&server, Some("otro"), None)
+            .active_model()
+            .await
+            .unwrap();
+        assert_eq!(active.name, "otro");
+        assert_eq!(active.provider, "openai");
+        assert_eq!(server.captured().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn active_model_sin_configurar_trae_el_primero_y_sin_ninguno_da_no_disponible() {
+        let server = server(|| Reply::json(COMPLETION)).await;
+        assert_eq!(
+            backend(&server, None, None)
+                .active_model()
+                .await
+                .unwrap()
+                .name,
+            "modelo-a"
+        );
+
+        let vacio = FakeServer::start(|_| Reply::json(r#"{"data":[]}"#)).await;
+        let sin_modelos = backend(&vacio, None, None);
+        for result in [
+            sin_modelos.active_model().await.map(drop),
+            sin_modelos.chat(&[user_message("hola")]).await.map(drop),
+        ] {
+            match result {
+                Err(BackendError::Unavailable(text)) => assert!(text.contains("ningún modelo")),
+                other => panic!("se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn un_401_o_un_403_dan_no_disponible_con_el_motivo_y_sin_la_clave() {
+        for status in [401, 403] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("m"), Some("sk-prueba"));
+            for result in [
+                backend.chat(&[user_message("hola")]).await.map(drop),
+                backend.models().await.map(drop),
+                backend.active_model().await.map(drop),
+            ] {
+                match result {
+                    Err(BackendError::Unavailable(text)) => {
+                        assert!(text.contains("pide una clave"), "{status}: {text}");
+                        assert!(text.contains(ITEM_SERVICE));
+                        assert!(!text.contains("sk-prueba"));
+                    }
+                    other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn un_401_o_un_403_en_chat_tools_dan_no_disponible_sin_la_clave() {
+        for status in [401, 403] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("m"), Some("sk-prueba"));
+            match backend.chat_tools(&user_thread(), &[search_tool()]).await {
+                Err(BackendError::Unavailable(text)) => {
+                    assert!(text.contains("pide una clave"), "{status}: {text}");
+                    assert!(!text.contains("sk-prueba"));
+                }
+                other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn otro_estado_de_error_da_fallo_con_el_estado() {
+        let server = server(|| Reply::status(500)).await;
+        match backend(&server, Some("m"), None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Failed(text)) => assert!(text.contains("500")),
+            other => panic!("se esperaba Failed, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn una_respuesta_con_json_invalido_da_fallo() {
+        let server = server(|| Reply::json("<html>no es json</html>")).await;
+        match backend(&server, Some("m"), None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Failed(text)) => assert!(text.contains("ilegible")),
+            other => panic!("se esperaba Failed, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn un_cuerpo_de_mas_de_256_kib_se_corta() {
+        let enorme = "a".repeat(TOPE + 1);
+        let server = server(move || Reply::json(&enorme)).await;
+        match backend(&server, Some("m"), None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Failed(text)) => assert!(text.contains("tope")),
+            other => panic!("se esperaba Failed, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn una_redireccion_no_se_sigue_y_la_clave_no_llega_al_otro_servidor() {
+        let destino = FakeServer::start(|_| Reply::json(MODELS)).await;
+        let url = destino.url("/robado");
+        let origen = FakeServer::start(move |_| Reply::redirect(&url)).await;
+
+        let result = backend(&origen, Some("m"), Some("sk-prueba"))
+            .chat(&[user_message("hola")])
+            .await;
+
+        assert!(matches!(result, Err(BackendError::Failed(_))), "{result:?}");
+        assert_eq!(origen.captured().len(), 1);
+        assert!(destino.captured().is_empty());
+    }
+
+    #[tokio::test]
+    async fn sin_servidor_da_no_disponible_con_la_direccion() {
+        let url = closed_port_url();
+        let backend = OpenAiBackend::new(
+            client(),
+            local_selection("openai", &format!("{url}v1"), Some("m")),
+            FixedKey::new(None),
+        );
+        match backend.chat(&[user_message("hola")]).await {
+            Err(BackendError::Unavailable(text)) => assert!(text.contains("no responde")),
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
+    #[test]
+    fn el_backend_declara_soporte_de_herramientas() {
+        let selection = local_selection("openai", "http://127.0.0.1:8080/v1", None);
+        assert!(OpenAiBackend::new(client(), selection, FixedKey::new(None)).supports_tools());
+    }
+}
