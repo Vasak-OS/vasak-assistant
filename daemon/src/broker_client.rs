@@ -25,7 +25,7 @@ use vasak_assistant_ipc::{
 use vasak_assistant_protocol::{Message, ModelInfo};
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolDef};
-use crate::config::{BackendKind, Selection};
+use crate::config::{provider_name, BackendKind, Selection};
 use crate::keyring::SecretSource;
 use crate::skills::web::WebFetcher;
 
@@ -58,13 +58,17 @@ impl BrokerClient {
         }
     }
 
-    /// La clave a mandar en el sobre y la dirección para la que se resolvió: sólo
-    /// para OpenAI, leída por la dirección base ya normalizada (la misma con que
-    /// se guardó). El broker compara esa dirección con la suya antes de usar la
-    /// clave, así la clave del proveedor nuevo no viaja a la URL del viejo si la
-    /// config cambió y reinició uno solo de los dos procesos.
+    /// La clave a mandar en el sobre y la dirección para la que se resolvió: para
+    /// los backends remotos con clave (OpenAI y Anthropic), leída por la dirección
+    /// base ya normalizada (la misma con que se guardó). El broker compara esa
+    /// dirección con la suya antes de usar la clave, así la clave del proveedor
+    /// nuevo no viaja a la URL del viejo si la config cambió y reinició uno solo
+    /// de los dos procesos.
     async fn envelope_key(&self) -> (Option<String>, Option<String>) {
-        if self.selection.kind != BackendKind::OpenAi {
+        if !matches!(
+            self.selection.kind,
+            BackendKind::OpenAi | BackendKind::Anthropic
+        ) {
             return (None, None);
         }
         let key = self
@@ -85,6 +89,7 @@ impl BrokerClient {
         let envelope = BrokerEnvelope {
             api_key,
             key_base_url,
+            provider: Some(provider_name(self.selection.kind).to_string()),
             request,
         };
         let exchange = async {
@@ -187,12 +192,12 @@ impl ModelBackend for BrokerClient {
         })
     }
 
-    /// Ambos backends del broker aceptan herramientas; el que no sabe usarlas
+    /// Los backends del broker aceptan herramientas; el que no sabe usarlas
     /// responde texto (nunca roto). Síncrono: no va al broker.
     fn supports_tools(&self) -> bool {
         matches!(
             self.selection.kind,
-            BackendKind::Ollama | BackendKind::OpenAi
+            BackendKind::Ollama | BackendKind::OpenAi | BackendKind::Anthropic
         )
     }
 

@@ -17,12 +17,16 @@ El servicio y el contrato:
   (`ar.net.vasak.os.Assistant` en `/ar/net/vasak/os/Assistant`), los tipos que
   viajan, los límites y el proxy de zbus 5.
 - **`daemon/`** (`vasak-assistant-daemon`, binario `vasak-assistant`): conversa
-  con un modelo por uno de dos backends intercambiables:
+  con un modelo por uno de tres backends intercambiables:
   - **`ollama`** (por omisión): [Ollama](https://ollama.com) en
     `http://127.0.0.1:11434`.
   - **`openai`**: cualquier servidor compatible con la API de OpenAI —el propio
     OpenAI y la mayoría de los proveedores, o llama.cpp server y LM Studio en la
     máquina—.
+  - **`anthropic`**: la Messages API nativa de Claude, en
+    `https://api.anthropic.com/v1`. Es remoto: pide `allow_remote`, `https` y el
+    modelo (por ejemplo `claude-sonnet-5-5`). La clave va en el llavero, no en la
+    configuración (ver abajo).
 
   Las conversaciones viven en memoria y se pierden al cerrar el servicio.
 
@@ -37,8 +41,17 @@ con un motivo legible y `Chat` devuelve el error
 ## Configuración
 
 En la sección `assistant` de `~/.config/vasak/vasak.conf` (o la ruta de
-`VASAK_CONFIG_PATH`). Todo es opcional; sin la sección, Ollama local. Se lee al
-arrancar: después de cambiarla, `systemctl --user restart vasak-assistant`.
+`VASAK_CONFIG_PATH`). Todo es opcional; sin la sección, Ollama local. La leen al
+arrancar **los dos** servicios (el demonio y el broker), así que después de
+cambiarla hay que reiniciar ambos:
+`systemctl --user restart vasak-assistant vasak-assistant-broker`. Reiniciar uno
+solo deja al broker con la config vieja; para que la conversación no salga hacia
+el proveedor anterior, rechaza los pedidos hasta que las dos coincidan. El chequeo
+es por **proveedor** y no lo cubre todo: cambiar sólo la URL de un mismo proveedor
+(y reiniciar un proceso solo) no se rechaza —el broker retiene la clave nueva pero
+puede postear el cuerpo a la URL vieja—, y un demonio viejo que no manda el
+proveedor se saltea el chequeo. Por eso, reiniciá siempre los dos con la versión
+nueva.
 
 ```json
 {
@@ -53,8 +66,8 @@ arrancar: después de cambiarla, `systemctl --user restart vasak-assistant`.
 
 | Clave | Por omisión |
 |---|---|
-| `backend` | `ollama`; también `openai` |
-| `url` | `http://127.0.0.1:11434` con `ollama`, `http://127.0.0.1:8080/v1` (llama.cpp server) con `openai` |
+| `backend` | `ollama`; también `openai` o `anthropic` |
+| `url` | `http://127.0.0.1:11434` con `ollama`, `http://127.0.0.1:8080/v1` (llama.cpp server) con `openai`, `https://api.anthropic.com/v1` con `anthropic` |
 | `model` | el primero que ofrezca el backend; con un remoto es obligatorio |
 | `allow_remote` | `false` |
 | `share_memory_with_remote` | `false`: con un backend remoto, la memoria no se lee ni se escribe |

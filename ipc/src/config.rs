@@ -27,12 +27,14 @@ use std::path::PathBuf;
 
 use serde::Deserialize;
 use url::Url;
-use vasak_assistant_protocol::{ModelInfo, PROVIDER_OLLAMA, PROVIDER_OPENAI};
+use vasak_assistant_protocol::{ModelInfo, PROVIDER_ANTHROPIC, PROVIDER_OLLAMA, PROVIDER_OPENAI};
 
 pub const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
 /// llama.cpp server escucha ahí por omisión; es el compatible con OpenAI más
 /// probable en la máquina.
 pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8080/v1";
+/// La Messages API de Anthropic. Es remoto: pide `allow_remote`, https y modelo.
+pub const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1";
 
 /// La sección `assistant` de `vasak.conf`, tal cual. Lo que falta toma el valor
 /// por omisión.
@@ -97,6 +99,7 @@ pub struct Settings {
 pub enum BackendKind {
     Ollama,
     OpenAi,
+    Anthropic,
 }
 
 /// El backend elegido, ya validado.
@@ -135,6 +138,7 @@ pub fn provider_name(kind: BackendKind) -> &'static str {
     match kind {
         BackendKind::Ollama => PROVIDER_OLLAMA,
         BackendKind::OpenAi => PROVIDER_OPENAI,
+        BackendKind::Anthropic => PROVIDER_ANTHROPIC,
     }
 }
 
@@ -155,7 +159,7 @@ pub fn is_local(url: &Url) -> bool {
 /// Decide el backend a partir de la configuración. Es pura: no lee archivos ni
 /// habla con nadie.
 ///
-/// - El backend tiene que ser `ollama` u `openai`.
+/// - El backend tiene que ser `ollama`, `openai` o `anthropic`.
 /// - La dirección, `http` o `https`, sin usuario ni contraseña.
 /// - Local (host de loopback): `http` o `https`; el modelo puede faltar.
 /// - Remoto: sólo con `allow_remote`, sólo por `https` (la conversación y la
@@ -167,6 +171,7 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
     let kind = match backend {
         PROVIDER_OLLAMA => BackendKind::Ollama,
         PROVIDER_OPENAI => BackendKind::OpenAi,
+        PROVIDER_ANTHROPIC => BackendKind::Anthropic,
         other => {
             return Err(Rejection {
                 info: ModelInfo {
@@ -176,7 +181,7 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
                     host: String::new(),
                 },
                 reason: format!(
-                    "El backend «{other}» no existe: tiene que ser «{PROVIDER_OLLAMA}» u «{PROVIDER_OPENAI}»."
+                    "El backend «{other}» no existe: tiene que ser «{PROVIDER_OLLAMA}», «{PROVIDER_OPENAI}» o «{PROVIDER_ANTHROPIC}»."
                 ),
             })
         }
@@ -184,6 +189,7 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
     let raw_url = clean(settings.url.as_deref()).unwrap_or(match kind {
         BackendKind::Ollama => DEFAULT_OLLAMA_URL,
         BackendKind::OpenAi => DEFAULT_OPENAI_URL,
+        BackendKind::Anthropic => DEFAULT_ANTHROPIC_URL,
     });
     // Mientras no haya una dirección legible no se habla con nadie: cuenta
     // como local.
@@ -578,6 +584,56 @@ mod tests {
         assert_eq!(info.name, "gpt-4o-mini");
         assert_eq!(info.host, "api.openai.com");
         assert!(!info.local);
+    }
+
+    #[test]
+    fn anthropic_se_acepta_y_sin_direccion_usa_la_api_oficial() {
+        let selection = select_backend(&settings("anthropic", "", "claude-sonnet", true)).unwrap();
+        assert_eq!(selection.kind, BackendKind::Anthropic);
+        assert_eq!(selection.url.as_str(), "https://api.anthropic.com/v1/");
+        assert!(!selection.local, "Anthropic es remoto");
+        assert_eq!(
+            selection.info().provider,
+            vasak_assistant_protocol::PROVIDER_ANTHROPIC
+        );
+        assert_eq!(selection.info().host, "api.anthropic.com");
+    }
+
+    #[test]
+    fn anthropic_es_remoto_y_pide_allow_remote_https_y_modelo() {
+        let sin_permiso = rejected(&settings("anthropic", "", "claude-sonnet", false));
+        assert!(sin_permiso.reason.contains("allow_remote"));
+        assert!(sin_permiso.reason.contains("api.anthropic.com"));
+
+        let por_http = rejected(&settings(
+            "anthropic",
+            "http://api.ejemplo.com/v1",
+            "claude-sonnet",
+            true,
+        ));
+        assert!(por_http.reason.contains("https"));
+
+        let sin_modelo = rejected(&settings("anthropic", "", "", true));
+        assert!(sin_modelo.reason.contains("elegir el modelo"));
+    }
+
+    #[test]
+    fn un_backend_desconocido_nombra_a_anthropic_entre_los_validos() {
+        let rejection = rejected(&settings("otro", "", "", false));
+        assert!(
+            rejection.reason.contains("anthropic"),
+            "{}",
+            rejection.reason
+        );
+    }
+
+    #[test]
+    fn provider_name_de_anthropic_es_la_constante_del_protocolo() {
+        assert_eq!(
+            provider_name(BackendKind::Anthropic),
+            vasak_assistant_protocol::PROVIDER_ANTHROPIC
+        );
+        assert_eq!(provider_name(BackendKind::Anthropic), "anthropic");
     }
 
     #[test]

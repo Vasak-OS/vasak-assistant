@@ -9,6 +9,8 @@
 //! demonio puedan manejar un backend real (con la bandera `test-support`); el
 //! binario ([`crate::main`] en `main.rs`) es sólo el servidor IPC.
 
+pub mod anthropic;
+pub mod backend;
 pub mod config;
 pub mod http;
 pub mod keyring;

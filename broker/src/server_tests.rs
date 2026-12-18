@@ -81,7 +81,7 @@ fn tools() -> Vec<ToolDef> {
 async fn con_un_backend_listo_cada_pedido_da_su_variante_de_respuesta() {
     let (_server, state) = ready().await;
 
-    let r = |request| state.handle(request, Some("sk-x".into()), None);
+    let r = |request| state.handle(request, Some("sk-x".into()), None, None);
     assert!(
         matches!(r(BrokerRequest::Info).await, BrokerResponse::Info(i) if i.provider == "openai")
     );
@@ -140,7 +140,7 @@ async fn un_backend_ollama_listo_tambien_se_arma() {
         },
     );
     assert!(matches!(
-        state.handle(BrokerRequest::Models, None, None).await,
+        state.handle(BrokerRequest::Models, None, None, None).await,
         BrokerResponse::Models(Err(_))
     ));
 }
@@ -155,7 +155,7 @@ async fn con_la_config_rechazada_todo_da_no_disponible_con_el_motivo() {
     }
     let reason = rejection.reason.as_str();
 
-    let r = |request| state.handle(request, None, None);
+    let r = |request| state.handle(request, None, None, None);
     assert_eq!(
         r(BrokerRequest::Info).await,
         BrokerResponse::Info(rejection.info.clone())
@@ -222,6 +222,7 @@ async fn serve_contesta_un_sobre_enmarcado_por_el_par_de_sockets() {
     let envelope = BrokerEnvelope {
         api_key: None,
         key_base_url: None,
+        provider: None,
         request: BrokerRequest::Chat { messages: hello() },
     };
     write_frame(&mut client_end, &envelope).await.unwrap();
@@ -278,6 +279,7 @@ async fn run_atiende_una_conexion_por_el_socket_y_sigue_aceptando() {
         let envelope = BrokerEnvelope {
             api_key: None,
             key_base_url: None,
+            provider: None,
             request: BrokerRequest::Models,
         };
         write_frame(&mut stream, &envelope).await.unwrap();
@@ -313,7 +315,12 @@ async fn la_clave_se_usa_si_key_base_url_es_la_direccion_de_la_config() {
     let base = base_of(&server);
 
     state
-        .handle(BrokerRequest::Models, Some("sk-buena".into()), Some(base))
+        .handle(
+            BrokerRequest::Models,
+            Some("sk-buena".into()),
+            Some(base),
+            None,
+        )
         .await;
 
     assert_eq!(authorization(&server), [Some("Bearer sk-buena".to_owned())]);
@@ -325,7 +332,7 @@ async fn la_clave_se_descarta_si_key_base_url_es_de_otra_direccion_o_falta() {
 
     for other in [Some("https://otro.example/v1/".to_owned()), None] {
         state
-            .handle(BrokerRequest::Models, Some("sk-ajena".into()), other)
+            .handle(BrokerRequest::Models, Some("sk-ajena".into()), other, None)
             .await;
     }
 
@@ -344,12 +351,63 @@ async fn el_destino_sale_de_la_config_y_nunca_de_key_base_url() {
             BrokerRequest::Models,
             Some("sk-x".into()),
             Some(base_of(&decoy)),
+            None,
         )
         .await;
 
     assert!(decoy.captured().is_empty(), "el broker conectó al señuelo");
     assert_eq!(server.captured().len(), 1);
     assert_eq!(authorization(&server), [None]);
+}
+
+// ── proveedor en el sobre ─────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn con_otro_proveedor_en_el_sobre_el_pedido_se_rechaza_sin_salir_a_la_red() {
+    let (server, state) = ready().await; // el broker sirve «openai»
+
+    for request in [
+        BrokerRequest::Models,
+        BrokerRequest::Chat { messages: hello() },
+    ] {
+        let response = state
+            .handle(request, Some("sk-x".into()), None, Some("anthropic".into()))
+            .await;
+        let (BrokerResponse::Models(Err(BackendError::Unavailable(reason)))
+        | BrokerResponse::Text(Err(BackendError::Unavailable(reason)))) = response
+        else {
+            panic!("se esperaba «no disponible», llegó {response:?}");
+        };
+        assert!(reason.contains("vasak-assistant-broker"), "{reason}");
+        assert!(reason.contains("anthropic") && reason.contains("openai"));
+    }
+
+    assert!(server.captured().is_empty(), "el pedido salió a la red");
+}
+
+#[tokio::test]
+async fn con_el_mismo_proveedor_en_el_sobre_el_pedido_se_atiende() {
+    let (server, state) = ready().await;
+
+    let response = state
+        .handle(BrokerRequest::Models, None, None, Some("openai".into()))
+        .await;
+
+    assert_eq!(
+        response,
+        BrokerResponse::Models(Ok(vec!["modelo-a".into(), "modelo-b".into()]))
+    );
+    assert_eq!(server.captured().len(), 1);
+}
+
+#[tokio::test]
+async fn sin_proveedor_en_el_sobre_un_demonio_viejo_no_se_chequea() {
+    let (server, state) = ready().await;
+
+    let response = state.handle(BrokerRequest::Models, None, None, None).await;
+
+    assert!(matches!(response, BrokerResponse::Models(Ok(_))));
+    assert_eq!(server.captured().len(), 1);
 }
 
 // ── WRITE_TIMEOUT ─────────────────────────────────────────────────────────────
@@ -375,6 +433,7 @@ async fn serve_no_se_cuelga_con_un_cliente_que_manda_el_pedido_y_no_lee() {
     let envelope = BrokerEnvelope {
         api_key: None,
         key_base_url: None,
+        provider: None,
         request: BrokerRequest::Models,
     };
     write_frame(&mut client_end, &envelope).await.unwrap();
@@ -403,6 +462,7 @@ async fn un_webfetch_a_un_host_fuera_del_allowlist_responde_web_err() {
             },
             None,
             None,
+            None,
         )
         .await;
     assert!(
@@ -425,6 +485,7 @@ async fn con_el_allowlist_vacio_un_webfetch_no_sale() {
             },
             None,
             None,
+            None,
         )
         .await;
     assert!(
@@ -444,6 +505,7 @@ async fn el_webfetch_se_atiende_aunque_la_config_del_modelo_este_rechazada() {
             BrokerRequest::WebFetch {
                 url: "https://ejemplo.com/".into(),
             },
+            None,
             None,
             None,
         )

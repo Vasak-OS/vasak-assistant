@@ -2,6 +2,22 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.33
+
+Se puede usar Claude (Anthropic) como modelo del asistente, con la cuenta propia
+de cada persona (#1).
+
+- **`broker`** — backend `anthropic` nuevo: habla la Messages API nativa de
+  Claude (`POST /messages`, `GET /models`) con la clave en `x-api-key` y
+  `anthropic-version`, el `system` como campo aparte y las herramientas nativas
+  (`tool_use` / `tool_result`). Se elige con `"backend": "anthropic"` en la
+  sección `assistant` de `vasak.conf`; es un proveedor remoto, así que pide
+  `allow_remote`, `https` y el modelo (por ejemplo `claude-sonnet-5-5`). La clave
+  nunca va en la configuración: se guarda en el llavero desde Configuración →
+  Asistente, igual que con OpenAI.
+- **`ipc`** — la configuración acepta el proveedor `anthropic`, con
+  `https://api.anthropic.com/v1` por omisión.
+
 ## vasak-assistant 0.3.31
 
 Los borrados de resúmenes que quedan pendientes se afinan: sólo cuentan las

@@ -314,3 +314,88 @@ pub use vasak_assistant_ipc::test_support::{CaptureGuard, LogCapture};
 pub fn capture_logs() -> (LogCapture, CaptureGuard) {
     vasak_assistant_ipc::test_support::capture_logs(crate::logging::library_filter())
 }
+
+// ── Hilos y herramientas de prueba ────────────────────────────────────────────
+
+/// Un mensaje del usuario.
+pub fn user_message(text: &str) -> vasak_assistant_protocol::Message {
+    vasak_assistant_protocol::Message {
+        role: vasak_assistant_protocol::Role::User,
+        content: text.into(),
+    }
+}
+
+/// Una herramienta de búsqueda con un solo argumento de texto.
+pub fn search_tool() -> vasak_assistant_ipc::ToolDef {
+    vasak_assistant_ipc::ToolDef {
+        name: "search_mail".into(),
+        description: "busca".into(),
+        parameters: serde_json::json!({"type": "object", "properties": {"query": {"type": "string"}}}),
+    }
+}
+
+/// Un hilo con un solo turno del usuario.
+pub fn user_thread() -> Vec<vasak_assistant_ipc::ChatMessage> {
+    vec![vasak_assistant_ipc::ChatMessage::User("hola".into())]
+}
+
+/// Un hilo con una vuelta completa de herramienta: sistema, pedido, la llamada
+/// `search_mail` con `call_id`, su resultado y la respuesta final.
+pub fn tool_roundtrip_thread(call_id: &str) -> Vec<vasak_assistant_ipc::ChatMessage> {
+    use vasak_assistant_ipc::{ChatMessage, ToolCall};
+    vec![
+        ChatMessage::System("sistema".into()),
+        ChatMessage::User("buscá facturas".into()),
+        ChatMessage::Assistant {
+            text: String::new(),
+            calls: vec![ToolCall {
+                id: call_id.into(),
+                name: "search_mail".into(),
+                arguments: serde_json::json!({"query": "factura"}),
+            }],
+        },
+        ChatMessage::Tool {
+            id: call_id.into(),
+            content: "2 resultados".into(),
+        },
+        ChatMessage::Assistant {
+            text: "listo".into(),
+            calls: vec![],
+        },
+    ]
+}
+
+/// Un servidor con la forma de una API de modelos: `models` en `/v1/models` y lo
+/// que devuelva `chat` en `chat_path`; cualquier otra ruta, 404.
+pub async fn api_server(
+    chat_path: &'static str,
+    models: &'static str,
+    chat: impl Fn() -> Reply + Send + Sync + 'static,
+) -> FakeServer {
+    // Sin la query: Anthropic pide `/v1/models?limit=1000`; `captured()` la conserva.
+    FakeServer::start(
+        move |pedido| match pedido.path.split('?').next().unwrap_or_default() {
+            "/v1/models" => Reply::json(models),
+            path if path == chat_path => chat(),
+            _ => Reply::status(404),
+        },
+    )
+    .await
+}
+
+/// Un backend HTTP contra `server` con el proveedor `P` (`name` es el nombre del
+/// backend en la configuración), y el llavero con el que se armó.
+pub fn http_backend<P: crate::backend::Provider>(
+    name: &str,
+    server: &FakeServer,
+    model: Option<&str>,
+    key: Option<&str>,
+) -> (crate::backend::HttpBackend<P>, Arc<FixedKey>) {
+    let secrets = FixedKey::new(key);
+    let backend = crate::backend::HttpBackend::new(
+        client(),
+        local_selection(name, &server.url("/v1"), model),
+        secrets.clone(),
+    );
+    (backend, secrets)
+}

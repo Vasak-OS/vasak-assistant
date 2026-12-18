@@ -122,6 +122,7 @@ mod tests {
         let envelope = BrokerEnvelope {
             api_key: Some("sk-x".into()),
             key_base_url: None,
+            provider: None,
             request: BrokerRequest::Chat {
                 messages: vec![vasak_assistant_protocol::Message {
                     role: vasak_assistant_protocol::Role::User,
