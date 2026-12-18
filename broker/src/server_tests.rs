@@ -326,18 +326,51 @@ async fn la_clave_se_usa_si_key_base_url_es_la_direccion_de_la_config() {
     assert_eq!(authorization(&server), [Some("Bearer sk-buena".to_owned())]);
 }
 
+/// El motivo de un «no disponible», sea cual sea la variante de la respuesta.
+fn unavailable_reason(response: BrokerResponse) -> String {
+    let (BrokerResponse::Models(Err(BackendError::Unavailable(reason)))
+    | BrokerResponse::Text(Err(BackendError::Unavailable(reason)))) = response
+    else {
+        panic!("se esperaba «no disponible», llegó {response:?}");
+    };
+    reason
+}
+
 #[tokio::test]
-async fn la_clave_se_descarta_si_key_base_url_es_de_otra_direccion_o_falta() {
+async fn la_clave_se_descarta_si_key_base_url_falta() {
     let (server, state) = ready().await;
 
-    for other in [Some("https://otro.example/v1/".to_owned()), None] {
-        state
-            .handle(BrokerRequest::Models, Some("sk-ajena".into()), other, None)
+    // Un demonio viejo no manda `key_base_url`: el pedido sale, pero sin clave.
+    state
+        .handle(BrokerRequest::Models, Some("sk-ajena".into()), None, None)
+        .await;
+
+    assert_eq!(authorization(&server), [None]);
+}
+
+#[tokio::test]
+async fn con_otra_direccion_del_mismo_proveedor_el_pedido_se_rechaza_sin_salir_a_la_red() {
+    let (server, state) = ready().await;
+
+    for request in [
+        BrokerRequest::Models,
+        BrokerRequest::Chat { messages: hello() },
+    ] {
+        let response = state
+            .handle(
+                request,
+                Some("sk-ajena".into()),
+                Some("https://otro.example/v1/".into()),
+                Some("openai".into()), // mismo proveedor que sirve el broker
+            )
             .await;
+        let reason = unavailable_reason(response);
+        assert!(reason.contains("vasak-assistant-broker"), "{reason}");
+        assert!(reason.contains("https://otro.example/v1/"), "{reason}");
+        assert!(reason.contains(&base_of(&server)), "{reason}");
     }
 
-    // El pedido salió igual, pero sin clave: nunca con la de otro proveedor.
-    assert_eq!(authorization(&server), [None, None]);
+    assert!(server.captured().is_empty(), "el pedido salió a la red");
 }
 
 #[tokio::test]
@@ -345,8 +378,8 @@ async fn el_destino_sale_de_la_config_y_nunca_de_key_base_url() {
     let (server, state) = ready().await;
     let decoy = FakeServer::start(|_| Reply::json(MODELS)).await;
 
-    // `key_base_url` apunta al señuelo: no se conecta ahí, ni con ni sin clave.
-    state
+    // `key_base_url` apunta al señuelo: el pedido se rechaza y no sale a ningún lado.
+    let response = state
         .handle(
             BrokerRequest::Models,
             Some("sk-x".into()),
@@ -354,10 +387,21 @@ async fn el_destino_sale_de_la_config_y_nunca_de_key_base_url() {
             None,
         )
         .await;
-
+    unavailable_reason(response);
     assert!(decoy.captured().is_empty(), "el broker conectó al señuelo");
-    assert_eq!(server.captured().len(), 1);
-    assert_eq!(authorization(&server), [None]);
+    assert!(server.captured().is_empty(), "el pedido salió a la red");
+
+    // Con la dirección de la config sí se atiende, y va a la config, no al señuelo.
+    state
+        .handle(
+            BrokerRequest::Models,
+            Some("sk-x".into()),
+            Some(base_of(&server)),
+            None,
+        )
+        .await;
+    assert!(decoy.captured().is_empty(), "el broker conectó al señuelo");
+    assert_eq!(authorization(&server), [Some("Bearer sk-x".to_owned())]);
 }
 
 // ── proveedor en el sobre ─────────────────────────────────────────────────────

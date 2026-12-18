@@ -200,6 +200,27 @@ impl State {
                 }
             }
         }
+        // Mismo proveedor pero otra dirección: el demonio resolvió la clave para una
+        // URL distinta de la que sirve el broker (se cambió la URL del mismo proveedor
+        // y se reinició uno solo de los dos procesos). El chequeo de proveedor de
+        // arriba no lo ve, porque el proveedor es el mismo. Se rechaza en vez de mandar
+        // la conversación a la URL vieja sin la clave (`backend()` además retiene la
+        // clave; esto corta antes el pedido entero). Un demonio viejo no manda
+        // `key_base_url` (`None`): no se chequea.
+        if let Resolved::Ready { selection, .. } = &self.resolved {
+            if let Some(url) = key_base_url.as_deref() {
+                if url != selection.url.as_str() {
+                    let rejection = Rejection {
+                        info: selection.info(),
+                        reason: format!(
+                            "el asistente quedó configurado con la dirección «{url}» pero el broker sigue sirviendo «{}»: reiniciá el servicio vasak-assistant-broker para que tome la configuración nueva.",
+                            selection.url.as_str()
+                        ),
+                    };
+                    return rejected_response(&request, &rejection);
+                }
+            }
+        }
         match self.backend(api_key, key_base_url) {
             Some(backend) => dispatch(backend.as_ref(), request).await,
             None => {
