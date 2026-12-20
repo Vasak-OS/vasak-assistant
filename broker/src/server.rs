@@ -113,11 +113,13 @@ impl State {
     /// El backend para un pedido. Se arma por pedido porque la clave de OpenAI
     /// llega en el sobre; la dirección sale siempre de la configuración.
     ///
-    /// `key_base_url` es la dirección para la que el demonio resolvió la clave: el
-    /// broker la **compara** con la suya y sólo usa la clave si coinciden, para que
-    /// —si la config cambió y reinició uno solo de los dos procesos— la clave del
-    /// proveedor nuevo no viaje a la URL del viejo. El destino lo sigue decidiendo
-    /// sólo la config del broker (`selection.url`); nunca se encamina por
+    /// `key_base_url` es la dirección que el demonio piensa usar (viaja siempre, con
+    /// clave o sin ella). El broker la **compara** con la suya y sólo usa la clave si
+    /// coinciden, para que —si la config cambió y reinició uno solo de los dos
+    /// procesos— la clave del proveedor nuevo no viaje a la URL del viejo.
+    /// [`handle`](Self::handle) ya rechaza el pedido entero cuando difieren (antes de
+    /// llegar acá); esto queda como defensa en profundidad. El destino lo sigue
+    /// decidiendo sólo la config del broker (`selection.url`); nunca se encamina por
     /// `key_base_url`.
     fn backend(
         &self,
@@ -194,6 +196,35 @@ impl State {
                         info: selection.info(),
                         reason: format!(
                             "el asistente quedó configurado con «{wanted}» pero el broker sigue sirviendo «{mine}»: reiniciá el servicio vasak-assistant-broker para que tome la configuración nueva."
+                        ),
+                    };
+                    return rejected_response(&request, &rejection);
+                }
+            }
+        }
+        // Mismo proveedor pero otra dirección: el demonio piensa usar una URL distinta
+        // de la que sirve el broker (se cambió la URL del mismo proveedor y se reinició
+        // uno solo de los dos procesos). El chequeo de proveedor de arriba no lo ve,
+        // porque el proveedor es el mismo. `key_base_url` viaja siempre —con clave o
+        // sin ella, Ollama incluido—, así que esto rechaza el pedido entero antes de
+        // mandar la conversación a la URL vieja, también cuando el backend no lleva
+        // clave (`backend()` además retiene la clave como defensa en profundidad). Un
+        // demonio viejo no manda `key_base_url` (`None`): no se chequea.
+        if let Resolved::Ready { selection, .. } = &self.resolved {
+            if let Some(url) = key_base_url.as_deref() {
+                if url != selection.url.as_str() {
+                    // El motivo cruza el IPC (D-Bus, estado) y el journal, así que
+                    // sólo nombra el **origen** del broker, nunca la ruta: puede
+                    // llevar datos privados (un id de cuenta en una pasarela), y las
+                    // direcciones del broker van siempre recortadas a su origen (ver
+                    // `crate::logging`). La dirección del demonio no se nombra. El
+                    // chequeo de igualdad de arriba sí compara la URL entera, para
+                    // detectar también un cambio de sólo la ruta.
+                    let rejection = Rejection {
+                        info: selection.info(),
+                        reason: format!(
+                            "el asistente quedó configurado con otra dirección, pero el broker sigue sirviendo «{}»: reiniciá el servicio vasak-assistant-broker para que tome la configuración nueva.",
+                            crate::http::origin(&selection.url)
                         ),
                     };
                     return rejected_response(&request, &rejection);

@@ -255,7 +255,7 @@ async fn la_clave_de_anthropic_viaja_en_el_sobre_con_la_direccion_base_normaliza
         .models()
         .await
         .unwrap();
-    // Sin clave en el llavero no viaja ni la dirección.
+    // Sin clave en el llavero la clave no viaja, pero la dirección sí.
     broker.client("anthropic", None).models().await.unwrap();
     let sent: Vec<(Option<String>, Option<String>)> = broker
         .seen
@@ -270,9 +270,31 @@ async fn la_clave_de_anthropic_viaja_en_el_sobre_con_la_direccion_base_normaliza
                 Some("sk-ant-secreta".to_owned()),
                 Some("http://127.0.0.1:9/v1/".to_owned())
             ),
-            (None, None)
+            (None, Some("http://127.0.0.1:9/v1/".to_owned()))
         ]
     );
+}
+
+#[tokio::test]
+async fn la_direccion_viaja_siempre_aunque_el_pedido_no_lleve_clave() {
+    let broker = well_behaved().await;
+    // Ollama (aunque haya clave en el llavero), y OpenAI/Anthropic sin clave.
+    broker
+        .client("ollama", Some("sk-secreta"))
+        .models()
+        .await
+        .unwrap();
+    broker.client("ollama", None).models().await.unwrap();
+    broker.client("openai", None).models().await.unwrap();
+    broker.client("anthropic", None).models().await.unwrap();
+    let sent: Vec<(Option<String>, Option<String>)> = broker
+        .seen
+        .lock()
+        .iter()
+        .map(|e| (e.api_key.clone(), e.key_base_url.clone()))
+        .collect();
+    let base = Some("http://127.0.0.1:9/v1/".to_owned());
+    assert_eq!(sent, vec![(None, base.clone()); 4]);
 }
 
 #[tokio::test]
