@@ -4,10 +4,12 @@
 //! El demonio no puede abrir un socket IP (su unit lo deja con
 //! `RestrictAddressFamilies=AF_UNIX`). Para hablar con el modelo serializa el
 //! método del rasgo y se lo manda al broker por el socket; el broker, el único
-//! con la dirección, decide el destino. **El pedido nunca nombra un host**: la
-//! única cosa que viaja aparte es la clave del proveedor, que el demonio lee del
-//! llavero (su dueño natural) y mete en el sobre sólo cuando el backend es
-//! OpenAI.
+//! con la dirección, decide el destino: **el pedido nunca nombra el host de
+//! destino**. Aparte del método, el sobre lleva campos que el broker sólo
+//! **compara** con su propia config para no mandar la conversación a una dirección
+//! vieja (el proveedor y la dirección que el demonio piensa usar, que viaja
+//! siempre), y la clave del proveedor, que el demonio lee del llavero (su dueño
+//! natural) y mete sólo para OpenAI y Anthropic.
 //!
 //! Ante un socket caído o un broker que falla, todo da
 //! [`BackendError::Unavailable`]: el servicio ya lo convierte en «modelo no
@@ -58,25 +60,31 @@ impl BrokerClient {
         }
     }
 
-    /// La clave a mandar en el sobre y la dirección para la que se resolvió: para
-    /// los backends remotos con clave (OpenAI y Anthropic), leída por la dirección
-    /// base ya normalizada (la misma con que se guardó). El broker compara esa
-    /// dirección con la suya antes de usar la clave, así la clave del proveedor
-    /// nuevo no viaja a la URL del viejo si la config cambió y reinició uno solo
-    /// de los dos procesos.
+    /// La clave y la dirección a mandar en el sobre.
+    ///
+    /// La **dirección** (`key_base_url`) viaja **siempre**, con clave o sin ella y
+    /// sea cual sea el backend: es la URL ya normalizada que el demonio piensa usar.
+    /// El broker la compara con la suya y rechaza el pedido si difieren —config
+    /// cambiada y reiniciado uno solo de los dos procesos—, así la conversación
+    /// nunca sale a la dirección vieja, aunque el pedido no lleve clave (Ollama, o
+    /// un remoto sin clave guardada). Nunca se encamina por ella: el destino lo
+    /// decide sólo la config del broker.
+    ///
+    /// La **clave** sólo viaja para los remotos (OpenAI y Anthropic) y sólo si está
+    /// en el llavero, leída por esa misma dirección base.
     async fn envelope_key(&self) -> (Option<String>, Option<String>) {
+        let base = Some(self.selection.url.as_str().to_owned());
         if !matches!(
             self.selection.kind,
             BackendKind::OpenAi | BackendKind::Anthropic
         ) {
-            return (None, None);
+            return (None, base);
         }
         let key = self
             .secrets
             .api_key(self.selection.url.as_str())
             .await
             .map(|key| key.expose().to_owned());
-        let base = key.as_ref().map(|_| self.selection.url.as_str().to_owned());
         (key, base)
     }
 

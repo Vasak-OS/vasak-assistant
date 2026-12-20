@@ -366,10 +366,83 @@ async fn con_otra_direccion_del_mismo_proveedor_el_pedido_se_rechaza_sin_salir_a
             .await;
         let reason = unavailable_reason(response);
         assert!(reason.contains("vasak-assistant-broker"), "{reason}");
-        assert!(reason.contains("https://otro.example/v1/"), "{reason}");
-        assert!(reason.contains(&base_of(&server)), "{reason}");
+        assert!(!reason.contains("otro.example"), "{reason}");
+        assert!(reason.contains(&server.url("")), "{reason}");
     }
 
+    assert!(server.captured().is_empty(), "el pedido salió a la red");
+}
+
+/// Un estado listo para Ollama (sin clave) y su servidor.
+async fn ready_ollama() -> (FakeServer, State) {
+    let server = FakeServer::start(|_| Reply::json(r#"{"models":[{"name":"modelo-a"}]}"#)).await;
+    let selection = local_selection("ollama", &server.url(""), Some("modelo-a"));
+    let state = State::from_resolved(
+        client(),
+        Resolved::Ready {
+            selection,
+            allow_remote: false,
+        },
+    );
+    (server, state)
+}
+
+#[tokio::test]
+async fn sin_clave_y_con_otra_direccion_el_pedido_de_ollama_se_rechaza_sin_salir_a_la_red() {
+    let (server, state) = ready_ollama().await;
+
+    for request in [
+        BrokerRequest::Models,
+        BrokerRequest::Chat { messages: hello() },
+    ] {
+        let response = state
+            .handle(
+                request,
+                None, // sin clave: Ollama no lleva
+                Some("http://vieja.example:11434/".into()),
+                Some("ollama".into()),
+            )
+            .await;
+        let reason = unavailable_reason(response);
+        assert!(reason.contains("vasak-assistant-broker"), "{reason}");
+        assert!(!reason.contains("vieja.example"), "{reason}");
+        assert!(reason.contains(&server.url("")), "{reason}");
+    }
+
+    assert!(server.captured().is_empty(), "el pedido salió a la red");
+}
+
+#[tokio::test]
+async fn el_motivo_del_rechazo_por_direccion_muestra_solo_el_origen_del_broker() {
+    let server = FakeServer::start(|_| Reply::json(MODELS)).await;
+    let url = format!("{}/v1/secreto/", server.url(""));
+    let state = State::from_resolved(
+        client(),
+        Resolved::Ready {
+            selection: local_selection("openai", &url, Some("modelo-a")),
+            allow_remote: false,
+        },
+    );
+
+    let response = state
+        .handle(
+            BrokerRequest::Models,
+            None,
+            Some("http://vieja.example:1234/otra/ruta/".into()),
+            Some("openai".into()),
+        )
+        .await;
+    let reason = unavailable_reason(response);
+
+    assert!(reason.contains(&server.url("")), "{reason}");
+    assert!(
+        !reason.contains("secreto") && !reason.contains("/v1/"),
+        "{reason}"
+    );
+    assert!(
+        !reason.contains("vieja.example") && !reason.contains("otra/ruta"),
+        "{reason}"
+    );
     assert!(server.captured().is_empty(), "el pedido salió a la red");
 }
 
