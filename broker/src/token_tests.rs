@@ -26,7 +26,9 @@ impl Scratch {
     fn fake_ant(&self, body: &str) -> PathBuf {
         let path = self.0.join("ant");
         std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        // Sólo el dueño (quien corre la prueba lo ejecuta): evita los bits de
+        // grupo/otros que marca SonarCloud (rust:S2612) sin perder nada.
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
         path
     }
 
