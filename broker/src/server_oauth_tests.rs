@@ -291,3 +291,151 @@ fn la_cabecera_del_token_va_marcada_como_sensible_y_no_sale_en_el_debug_del_pedi
     let shown = format!("{request:?}");
     assert!(!shown.contains("TOKEN-DE-PRUEBA"), "{shown}");
 }
+
+// ── El método lo decide la config del broker, no el sobre ────────────────────
+
+#[tokio::test]
+async fn un_sobre_que_dice_oauth_no_fuerza_el_bearer_si_la_config_del_broker_dice_api_key() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    // El provider.json del broker dice `api_key`.
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::ApiKey);
+
+    // Con una clave en el sobre: va por `x-api-key`.
+    state
+        .handle(
+            chat(),
+            Some("sk-ant-clave".into()),
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+    // Sin clave: va sin credencial. En ningún caso se adjunta el token.
+    state
+        .handle(
+            chat(),
+            None,
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    assert_eq!(
+        header_of(&server, "x-api-key"),
+        [Some("sk-ant-clave".to_owned()), None]
+    );
+    assert_eq!(header_of(&server, "authorization"), [None, None]);
+    assert_eq!(
+        tokens.asked(),
+        0,
+        "el sobre no puede hacer que se pida el token"
+    );
+}
+
+#[tokio::test]
+async fn con_oauth_en_la_config_del_broker_un_sobre_que_dice_clave_o_nada_no_lo_baja_a_x_api_key() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
+
+    for auth_method in [None, Some(AuthMethod::ApiKey)] {
+        state
+            .handle(
+                chat(),
+                Some("sk-ant-del-sobre".into()),
+                Some(base_of(&server)),
+                None,
+                auth_method,
+            )
+            .await;
+    }
+
+    let bearer = Some(format!("Bearer {TOKEN}"));
+    assert_eq!(
+        header_of(&server, "authorization"),
+        [bearer.clone(), bearer]
+    );
+    assert_eq!(header_of(&server, "x-api-key"), [None, None]);
+}
+
+// ── El token sólo va a api.anthropic.com o a un loopback ─────────────────────
+
+/// Un estado Oauth cuya dirección es `host` (un nombre que el cliente resuelve al
+/// servidor de mentira, así no se sale a la red de verdad).
+fn state_on_host(host: &str, server: &FakeServer, tokens: &Arc<FakeTokens>) -> State {
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .resolve(host, server.addr)
+        .build()
+        .unwrap();
+    let mut selection = local_selection("anthropic", &server.url("/v1"), Some("claude-a"));
+    selection.url =
+        crate::test_support::parse_url(&format!("http://{host}:{}/v1/", server.addr.port()));
+    selection.auth_method = AuthMethod::Oauth;
+    State::from_resolved(
+        client,
+        Resolved::Ready {
+            selection,
+            allow_remote: true,
+        },
+    )
+    .with_token_source(tokens.clone())
+}
+
+#[tokio::test]
+async fn con_oauth_y_un_host_remoto_que_no_es_anthropic_el_pedido_sale_sin_bearer() {
+    let server = FakeServer::start(|_| Reply::status(401)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_on_host("evil.example.com", &server, &tokens);
+
+    let response = state.handle(chat(), None, None, None, None).await;
+
+    let sent = server.captured();
+    assert_eq!(sent.len(), 1, "el pedido debió salir (sin credencial)");
+    assert_eq!(sent[0].header("authorization"), None);
+    assert_eq!(sent[0].header("x-api-key"), None);
+    assert_eq!(tokens.asked(), 0, "no se debe ni pedir el token");
+    let BrokerResponse::Text(Err(BackendError::Unavailable(reason))) = response else {
+        panic!("se esperaba «no disponible», llegó {response:?}");
+    };
+    assert!(!reason.contains("TOKEN-DE-PRUEBA"), "{reason}");
+}
+
+#[tokio::test]
+async fn con_oauth_y_el_host_oficial_de_anthropic_el_pedido_lleva_el_bearer() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_on_host("api.anthropic.com", &server, &tokens);
+
+    let response = state.handle(chat(), None, None, None, None).await;
+
+    assert_eq!(
+        response,
+        BrokerResponse::Text(Ok("Hola, soy Lince.".into()))
+    );
+    assert_eq!(
+        header_of(&server, "authorization"),
+        [Some(format!("Bearer {TOKEN}"))]
+    );
+}
+
+#[tokio::test]
+async fn un_host_que_solo_se_parece_al_de_anthropic_no_recibe_el_bearer() {
+    let server = FakeServer::start(|_| Reply::status(401)).await;
+    for host in [
+        "api.anthropic.com.evil.example.com",
+        "evilapi.anthropic.com",
+        "anthropic.com",
+    ] {
+        let tokens = FakeTokens::new(Some(TOKEN));
+        let state = state_on_host(host, &server, &tokens);
+        state.handle(chat(), None, None, None, None).await;
+        assert_eq!(tokens.asked(), 0, "{host}");
+    }
+    assert!(server
+        .captured()
+        .iter()
+        .all(|pedido| pedido.header("authorization").is_none()));
+}
