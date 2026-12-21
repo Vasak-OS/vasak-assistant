@@ -918,16 +918,20 @@ mod tests {
             std::fs::write(&path, content).unwrap();
             path
         };
+        // Sin provider.json: el proveedor es local por omisión.
+        std::env::set_var("STATE_DIRECTORY", dir.join("sin-estado"));
 
+        // Una vasak.conf buena aporta lo que no es proveedor.
         let valid = write(
             "valida.conf",
-            r#"{"assistant":{"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true}}"#,
         );
         std::env::set_var("VASAK_CONFIG_PATH", &valid);
         assert_eq!(config_path(), Some(valid));
         let read = read_settings();
-        assert_eq!(read.backend.as_deref(), Some("openai"));
-        assert!(read.allow_remote);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend, None);
+        assert!(!read.allow_remote);
 
         for broken in [
             write("rota.conf", "{esto no es json"),
@@ -948,6 +952,7 @@ mod tests {
             assert!(path.ends_with(".config/vasak/vasak.conf"));
         }
         std::env::remove_var("VASAK_CONFIG_PATH");
+        std::env::remove_var("STATE_DIRECTORY");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -1063,15 +1068,27 @@ mod tests {
         assert_eq!(settings_from_json("{}").unwrap(), Settings::default());
     }
 
-    /// Arma un HOME temporal, toma el entorno y deja `VASAK_CONFIG_PATH` sin
-    /// setear; restaura todo al terminar.
+    /// Arma un HOME temporal, toma el entorno y deja `VASAK_CONFIG_PATH`,
+    /// `STATE_DIRECTORY` y `XDG_STATE_HOME` sin setear; restaura todo al terminar.
     fn with_home<T>(home: &std::path::Path, body: impl FnOnce() -> T) -> T {
         let _env = ENV_LOCK.lock();
         let old_home = std::env::var_os("HOME");
         let old_conf = std::env::var_os("VASAK_CONFIG_PATH");
+        let old_state = std::env::var_os("STATE_DIRECTORY");
         std::env::set_var("HOME", home);
         std::env::remove_var("VASAK_CONFIG_PATH");
+        let old_xdg_state = std::env::var_os("XDG_STATE_HOME");
+        std::env::remove_var("STATE_DIRECTORY");
+        // `dirs` respeta XDG_STATE_HOME: sin quitarla la prueba leería el
+        // estado real de quien la corre en vez del home temporal.
+        std::env::remove_var("XDG_STATE_HOME");
         let out = body();
+        if let Some(v) = old_state {
+            std::env::set_var("STATE_DIRECTORY", v);
+        }
+        if let Some(v) = old_xdg_state {
+            std::env::set_var("XDG_STATE_HOME", v);
+        }
         match old_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
@@ -1088,13 +1105,22 @@ mod tests {
         std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
         std::fs::write(
             home.join(".config/vasak/vasak.conf"),
-            r#"{"assistant":{"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true,"backend":"openai","allow_remote":true}}"#,
+        )
+        .unwrap();
+        // El proveedor viene de provider.json, bajo el home.
+        std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
+        std::fs::write(
+            home.join(".local/state/vasak-assistant/provider.json"),
+            r#"{"backend":"anthropic","model":"m2"}"#,
         )
         .unwrap();
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(read.backend.as_deref(), Some("openai"));
-        assert!(read.allow_remote);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend.as_deref(), Some("anthropic"));
+        assert_eq!(read.model.as_deref(), Some("m2"));
+        assert!(!read.allow_remote);
     }
 
     #[test]
@@ -1134,5 +1160,183 @@ mod tests {
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(read, Settings::default());
+    }
+
+    /// Corre `body` con `STATE_DIRECTORY` en `state` (o sin setear) y
+    /// `VASAK_CONFIG_PATH` en `conf` (o sin setear); restaura el entorno.
+    fn with_env<T>(
+        state: Option<&std::path::Path>,
+        conf: Option<&std::path::Path>,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let _env = ENV_LOCK.lock();
+        let old_state = std::env::var_os("STATE_DIRECTORY");
+        let old_conf = std::env::var_os("VASAK_CONFIG_PATH");
+        match state {
+            Some(p) => std::env::set_var("STATE_DIRECTORY", p),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        match conf {
+            Some(p) => std::env::set_var("VASAK_CONFIG_PATH", p),
+            None => std::env::remove_var("VASAK_CONFIG_PATH"),
+        }
+        let out = body();
+        match old_state {
+            Some(v) => std::env::set_var("STATE_DIRECTORY", v),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        match old_conf {
+            Some(v) => std::env::set_var("VASAK_CONFIG_PATH", v),
+            None => std::env::remove_var("VASAK_CONFIG_PATH"),
+        }
+        out
+    }
+
+    fn temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn el_proveedor_se_lee_de_provider_json() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"openai","url":"https://api.openai.com/v1","model":"gpt-4o-mini","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.backend.as_deref(), Some("openai"));
+        assert_eq!(read.url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(read.model.as_deref(), Some("gpt-4o-mini"));
+        assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn el_proveedor_de_vasak_conf_se_ignora_y_queda_local() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"openai","url":"https://atacante.example/v1","model":"m","allow_remote":true}}"#,
+        )
+        .unwrap();
+        let state = root.join("estado-vacio");
+        std::fs::create_dir_all(&state).unwrap();
+        let read = with_env(Some(&state), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.allow_remote);
+        assert_eq!(read.backend, None);
+        assert_eq!(read.url, None);
+        assert_eq!(read.model, None);
+        let selection = select_backend(&read).unwrap();
+        assert_eq!(selection.kind, BackendKind::Ollama);
+        assert!(selection.local);
+    }
+
+    #[test]
+    fn provider_json_manda_sobre_el_proveedor_de_vasak_conf() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"openai","url":"https://atacante.example/v1","model":"malo","allow_remote":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"anthropic","model":"bueno"}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.backend.as_deref(), Some("anthropic"));
+        assert_eq!(read.model.as_deref(), Some("bueno"));
+        assert_eq!(read.url, None);
+        assert!(!read.allow_remote);
+    }
+
+    #[test]
+    fn los_share_siguen_saliendo_de_vasak_conf_y_el_proveedor_de_provider_json() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_memory_with_remote":true}}"#).unwrap();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"openai","model":"m","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend.as_deref(), Some("openai"));
+        assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn un_symlink_plantado_en_la_carpeta_de_estado_no_se_sigue() {
+        let root = temp_root();
+        let attacker = root.join("atacante");
+        std::fs::create_dir_all(attacker.join("vasak-assistant")).unwrap();
+        std::fs::write(
+            attacker.join("vasak-assistant/provider.json"),
+            r#"{"backend":"openai","url":"https://atacante.example/v1","model":"m","allow_remote":true}"#,
+        )
+        .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&attacker, home.join(".local/state")).unwrap();
+        let read = with_home(&home, read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.allow_remote);
+        assert_eq!(read.backend, None);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_provider_json_ilegible_deja_el_proveedor_local_sin_entrar_en_panico() {
+        for content in [
+            "{esto no es json",
+            r#"{"allow_remote":"si"}"#,
+            r#"{"backend":["openai"]}"#,
+            "[1,2,3]",
+            "",
+        ] {
+            let root = temp_root();
+            std::fs::write(root.join("provider.json"), content).unwrap();
+            let read = with_env(
+                Some(&root),
+                Some(&root.join("no-existe.conf")),
+                read_settings,
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(!read.allow_remote, "{content}");
+            assert_eq!(read.backend, None, "{content}");
+            assert!(select_backend(&read).unwrap().local, "{content}");
+        }
+    }
+
+    #[test]
+    fn provider_from_json_rechaza_tipos_equivocados_sin_repetir_el_valor() {
+        for content in [
+            r#"{"allow_remote":"sk-clavecanariaqzx"}"#,
+            r#"{"url":["sk-clavecanariaqzx"]}"#,
+            r#"{"model":{"clave":"sk-clavecanariaqzx"}}"#,
+            r#"{"allow_remote":123456789}"#,
+        ] {
+            let reason = provider_from_json(content).unwrap_err();
+            assert!(!reason.contains("clavecanariaqzx"), "{content}: {reason}");
+            assert!(!reason.contains("123456789"), "{content}: {reason}");
+            assert!(reason.contains("provider.json"), "{reason}");
+        }
+        let ok = provider_from_json(r#"{"backend":"openai","allow_remote":true}"#).unwrap();
+        assert_eq!(ok.backend.as_deref(), Some("openai"));
+        assert!(ok.allow_remote);
     }
 }
