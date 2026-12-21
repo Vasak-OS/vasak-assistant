@@ -15,6 +15,7 @@ use vasak_assistant_protocol::Message;
 use vasak_assistant_ipc::{BackendError, ChatMessage, ModelTurn, ToolCall, ToolDef};
 
 use crate::backend::{HttpBackend, Provider};
+use crate::config::AuthMethod;
 use crate::http;
 
 pub use crate::backend::parse_models;
@@ -40,8 +41,14 @@ impl Provider for OpenAiProvider {
     }
 
     /// Le pone la clave al pedido, si hay. `bearer_auth` marca la cabecera como
-    /// sensible: no aparece en ningún `Debug`.
-    fn authorize(&self, request: RequestBuilder, key: Option<&str>) -> RequestBuilder {
+    /// sensible: no aparece en ningún `Debug`. OpenAI no usa el login web, así que
+    /// `auth_method` se ignora: siempre `Authorization: Bearer`.
+    fn authorize(
+        &self,
+        request: RequestBuilder,
+        key: Option<&str>,
+        _auth_method: AuthMethod,
+    ) -> RequestBuilder {
         match key {
             Some(key) => request.bearer_auth(key),
             None => request,

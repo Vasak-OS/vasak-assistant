@@ -148,6 +148,7 @@ impl Broker {
             // el demonio: el broker la usa sólo si coincide con la suya.
             key_base_url: key.map(|_| self.base_url.clone()),
             provider: None,
+            auth_method: None,
             request,
         };
         write_frame(&mut stream, &envelope).await?;

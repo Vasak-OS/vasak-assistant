@@ -141,6 +141,7 @@ fn el_sobre_solo_agrega_la_clave_y_ningun_destino() {
         api_key: Some("sk-x".into()),
         key_base_url: None,
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     let json = serde_json::to_value(&envelope).unwrap();
@@ -155,6 +156,7 @@ fn el_debug_del_sobre_no_imprime_la_clave() {
         api_key: Some("sk-ultra-secreta-123".into()),
         key_base_url: None,
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Chat {
             messages: messages(),
         },
@@ -177,6 +179,7 @@ fn el_debug_del_sobre_sin_clave_no_dice_oculta() {
         api_key: None,
         key_base_url: None,
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     assert!(!format!("{envelope:?}").contains("<oculta>"));
@@ -188,6 +191,7 @@ fn el_sobre_con_clave_lleva_la_direccion_de_la_clave_y_ninguna_otra_cosa_de_dest
         api_key: Some("sk-x".into()),
         key_base_url: Some("https://api.openai.com/v1/".into()),
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     let json = serde_json::to_value(&envelope).unwrap();
@@ -209,6 +213,7 @@ fn el_debug_del_sobre_oculta_la_clave_aunque_lleve_su_direccion() {
         api_key: Some("sk-ultra-secreta-123".into()),
         key_base_url: Some("https://api.openai.com/v1/".into()),
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     let text = format!("{envelope:?}");
@@ -222,6 +227,7 @@ fn el_sobre_con_proveedor_lo_lleva_y_sin_proveedor_no_lo_serializa() {
         api_key: None,
         key_base_url: None,
         provider: Some("anthropic".into()),
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     let json = serde_json::to_value(&envelope).unwrap();

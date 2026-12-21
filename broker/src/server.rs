@@ -11,10 +11,11 @@ use tokio::sync::Semaphore;
 use tracing::{debug, error, info, warn};
 
 use crate::anthropic::AnthropicBackend;
-use crate::config::{provider_name, BackendKind, Rejection, Selection, Settings};
+use crate::config::{provider_name, AuthMethod, BackendKind, Rejection, Selection, Settings};
 use crate::keyring::RequestKey;
 use crate::ollama::OllamaBackend;
 use crate::openai::OpenAiBackend;
+use crate::token::{AntTokenSource, TokenSource};
 use vasak_assistant_ipc::{
     read_frame, write_frame, BackendError, BrokerEnvelope, BrokerRequest, BrokerResponse,
     ModelBackend,
@@ -55,6 +56,10 @@ pub struct State {
     /// dueño del destino web, igual que lo es del destino del modelo: la lista no
     /// viene en el pedido. Vacía, no sale nada ([`crate::web::host_allowed`]).
     web_allowed: Vec<String>,
+    /// La fuente del token del login web (OAuth), una sola para todo el proceso: así
+    /// su caché corta se comparte entre pedidos y no se spawnea `ant` en cada uno.
+    /// Sólo se usa para Anthropic con `auth_method == Oauth`.
+    tokens: Arc<dyn TokenSource>,
 }
 
 impl State {
@@ -89,6 +94,7 @@ impl State {
             client,
             resolved,
             web_allowed,
+            tokens: Arc::new(AntTokenSource::new()),
         }
     }
 
@@ -100,6 +106,7 @@ impl State {
             client,
             resolved,
             web_allowed: Vec::new(),
+            tokens: Arc::new(AntTokenSource::new()),
         }
     }
 
@@ -107,6 +114,13 @@ impl State {
     #[cfg(any(test, feature = "test-support"))]
     pub fn with_web_allowed(mut self, hosts: Vec<String>) -> Self {
         self.web_allowed = hosts;
+        self
+    }
+
+    /// Para las pruebas: inyecta una fuente de token de mentira, sin spawnear `ant`.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn with_token_source(mut self, tokens: Arc<dyn TokenSource>) -> Self {
+        self.tokens = tokens;
         self
     }
 
@@ -125,6 +139,7 @@ impl State {
         &self,
         api_key: Option<String>,
         key_base_url: Option<String>,
+        auth_method: Option<AuthMethod>,
     ) -> Option<Arc<dyn ModelBackend>> {
         let Resolved::Ready {
             selection,
@@ -153,17 +168,29 @@ impl State {
                 ))
             }
             BackendKind::Anthropic => {
-                let key = match key_base_url {
-                    Some(url) if url == selection.url.as_str() => api_key,
-                    // Sin dirección, o para otra: la clave no se usa (pedido sin
-                    // clave). No se manda nada hacia la URL de `key_base_url`.
-                    _ => None,
-                };
-                Arc::new(AnthropicBackend::new(
-                    self.client.clone(),
-                    selection.clone(),
-                    Arc::new(RequestKey::new(key)),
-                ))
+                // El login web lo elige el demonio en el sobre (`None` = demonio viejo
+                // = clave, el comportamiento previo). El token no viaja en el sobre: lo
+                // obtiene el broker de su propia fuente (`ant`).
+                match auth_method.unwrap_or(AuthMethod::ApiKey) {
+                    AuthMethod::Oauth => Arc::new(AnthropicBackend::new_oauth(
+                        self.client.clone(),
+                        selection.clone(),
+                        self.tokens.clone(),
+                    )),
+                    AuthMethod::ApiKey => {
+                        let key = match key_base_url {
+                            Some(url) if url == selection.url.as_str() => api_key,
+                            // Sin dirección, o para otra: la clave no se usa (pedido sin
+                            // clave). No se manda nada hacia la URL de `key_base_url`.
+                            _ => None,
+                        };
+                        Arc::new(AnthropicBackend::new(
+                            self.client.clone(),
+                            selection.clone(),
+                            Arc::new(RequestKey::new(key)),
+                        ))
+                    }
+                }
             }
         })
     }
@@ -174,6 +201,7 @@ impl State {
         api_key: Option<String>,
         key_base_url: Option<String>,
         provider: Option<String>,
+        auth_method: Option<AuthMethod>,
     ) -> BrokerResponse {
         // La habilidad web no pasa por ningún `ModelBackend`: sale por el cliente
         // HTTP del broker con su propia defensa (allowlist + SSRF). Se atiende acá,
@@ -231,7 +259,7 @@ impl State {
                 }
             }
         }
-        match self.backend(api_key, key_base_url) {
+        match self.backend(api_key, key_base_url, auth_method) {
             Some(backend) => dispatch(backend.as_ref(), request).await,
             None => {
                 let Resolved::Rejected(rejection) = &self.resolved else {
@@ -310,6 +338,7 @@ pub async fn serve(mut stream: UnixStream, state: &State) -> std::io::Result<()>
             envelope.api_key,
             envelope.key_base_url,
             envelope.provider,
+            envelope.auth_method,
         )
         .await;
     // Un cliente que mandó el pedido y no lee la respuesta no retiene el permiso

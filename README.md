@@ -25,8 +25,13 @@ El servicio y el contrato:
     máquina—.
   - **`anthropic`**: la Messages API nativa de Claude, en
     `https://api.anthropic.com/v1`. Es remoto: pide `allow_remote`, `https` y el
-    modelo (por ejemplo `claude-sonnet-5-5`). La clave va en el llavero, no en la
-    configuración (ver abajo).
+    modelo (por ejemplo `claude-sonnet-5-5`). Se autentica de dos maneras, según
+    `auth_method` en `provider.json` (ver abajo): con una **clave de API** guardada
+    en el llavero (`api_key`, por omisión), o con el **login web** de Anthropic
+    (`oauth`): se inicia sesión una vez con `ant auth login` y el token lo obtiene y
+    refresca el broker corriendo `ant`; así no hay ninguna clave que guardar ni que
+    renovar a mano. El login web es sólo para Anthropic; los demás backends usan
+    siempre clave.
 
   Las conversaciones viven en memoria y se pierden al cerrar el servicio.
 
@@ -84,6 +89,7 @@ ignora (el servicio lo avisa en el registro).
 | `url` | `http://127.0.0.1:11434` con `ollama`, `http://127.0.0.1:8080/v1` (llama.cpp server) con `openai`, `https://api.anthropic.com/v1` con `anthropic` |
 | `model` | el primero que ofrezca el backend; con un remoto es obligatorio |
 | `allow_remote` | `false` |
+| `auth_method` | `api_key` (clave en el llavero); con Anthropic también `oauth` (login web vía `ant auth login`, el token lo maneja el broker). En otros backends se ignora: siempre clave |
 
 ### El resto: la sección `assistant` de `~/.config/vasak/vasak.conf`
 

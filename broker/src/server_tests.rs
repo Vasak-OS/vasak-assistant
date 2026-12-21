@@ -81,7 +81,7 @@ fn tools() -> Vec<ToolDef> {
 async fn con_un_backend_listo_cada_pedido_da_su_variante_de_respuesta() {
     let (_server, state) = ready().await;
 
-    let r = |request| state.handle(request, Some("sk-x".into()), None, None);
+    let r = |request| state.handle(request, Some("sk-x".into()), None, None, None);
     assert!(
         matches!(r(BrokerRequest::Info).await, BrokerResponse::Info(i) if i.provider == "openai")
     );
@@ -140,7 +140,9 @@ async fn un_backend_ollama_listo_tambien_se_arma() {
         },
     );
     assert!(matches!(
-        state.handle(BrokerRequest::Models, None, None, None).await,
+        state
+            .handle(BrokerRequest::Models, None, None, None, None)
+            .await,
         BrokerResponse::Models(Err(_))
     ));
 }
@@ -155,7 +157,7 @@ async fn con_la_config_rechazada_todo_da_no_disponible_con_el_motivo() {
     }
     let reason = rejection.reason.as_str();
 
-    let r = |request| state.handle(request, None, None, None);
+    let r = |request| state.handle(request, None, None, None, None);
     assert_eq!(
         r(BrokerRequest::Info).await,
         BrokerResponse::Info(rejection.info.clone())
@@ -223,6 +225,7 @@ async fn serve_contesta_un_sobre_enmarcado_por_el_par_de_sockets() {
         api_key: None,
         key_base_url: None,
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Chat { messages: hello() },
     };
     write_frame(&mut client_end, &envelope).await.unwrap();
@@ -280,6 +283,7 @@ async fn run_atiende_una_conexion_por_el_socket_y_sigue_aceptando() {
             api_key: None,
             key_base_url: None,
             provider: None,
+            auth_method: None,
             request: BrokerRequest::Models,
         };
         write_frame(&mut stream, &envelope).await.unwrap();
@@ -320,6 +324,7 @@ async fn la_clave_se_usa_si_key_base_url_es_la_direccion_de_la_config() {
             Some("sk-buena".into()),
             Some(base),
             None,
+            None,
         )
         .await;
 
@@ -342,7 +347,13 @@ async fn la_clave_se_descarta_si_key_base_url_falta() {
 
     // Un demonio viejo no manda `key_base_url`: el pedido sale, pero sin clave.
     state
-        .handle(BrokerRequest::Models, Some("sk-ajena".into()), None, None)
+        .handle(
+            BrokerRequest::Models,
+            Some("sk-ajena".into()),
+            None,
+            None,
+            None,
+        )
         .await;
 
     assert_eq!(authorization(&server), [None]);
@@ -362,6 +373,7 @@ async fn con_otra_direccion_del_mismo_proveedor_el_pedido_se_rechaza_sin_salir_a
                 Some("sk-ajena".into()),
                 Some("https://otro.example/v1/".into()),
                 Some("openai".into()), // mismo proveedor que sirve el broker
+                None,
             )
             .await;
         let reason = unavailable_reason(response);
@@ -401,6 +413,7 @@ async fn sin_clave_y_con_otra_direccion_el_pedido_de_ollama_se_rechaza_sin_salir
                 None, // sin clave: Ollama no lleva
                 Some("http://vieja.example:11434/".into()),
                 Some("ollama".into()),
+                None,
             )
             .await;
         let reason = unavailable_reason(response);
@@ -430,6 +443,7 @@ async fn el_motivo_del_rechazo_por_direccion_muestra_solo_el_origen_del_broker()
             None,
             Some("http://vieja.example:1234/otra/ruta/".into()),
             Some("openai".into()),
+            None,
         )
         .await;
     let reason = unavailable_reason(response);
@@ -458,6 +472,7 @@ async fn el_destino_sale_de_la_config_y_nunca_de_key_base_url() {
             Some("sk-x".into()),
             Some(base_of(&decoy)),
             None,
+            None,
         )
         .await;
     unavailable_reason(response);
@@ -470,6 +485,7 @@ async fn el_destino_sale_de_la_config_y_nunca_de_key_base_url() {
             BrokerRequest::Models,
             Some("sk-x".into()),
             Some(base_of(&server)),
+            None,
             None,
         )
         .await;
@@ -488,7 +504,13 @@ async fn con_otro_proveedor_en_el_sobre_el_pedido_se_rechaza_sin_salir_a_la_red(
         BrokerRequest::Chat { messages: hello() },
     ] {
         let response = state
-            .handle(request, Some("sk-x".into()), None, Some("anthropic".into()))
+            .handle(
+                request,
+                Some("sk-x".into()),
+                None,
+                Some("anthropic".into()),
+                None,
+            )
             .await;
         let (BrokerResponse::Models(Err(BackendError::Unavailable(reason)))
         | BrokerResponse::Text(Err(BackendError::Unavailable(reason)))) = response
@@ -507,7 +529,13 @@ async fn con_el_mismo_proveedor_en_el_sobre_el_pedido_se_atiende() {
     let (server, state) = ready().await;
 
     let response = state
-        .handle(BrokerRequest::Models, None, None, Some("openai".into()))
+        .handle(
+            BrokerRequest::Models,
+            None,
+            None,
+            Some("openai".into()),
+            None,
+        )
         .await;
 
     assert_eq!(
@@ -521,7 +549,9 @@ async fn con_el_mismo_proveedor_en_el_sobre_el_pedido_se_atiende() {
 async fn sin_proveedor_en_el_sobre_un_demonio_viejo_no_se_chequea() {
     let (server, state) = ready().await;
 
-    let response = state.handle(BrokerRequest::Models, None, None, None).await;
+    let response = state
+        .handle(BrokerRequest::Models, None, None, None, None)
+        .await;
 
     assert!(matches!(response, BrokerResponse::Models(Ok(_))));
     assert_eq!(server.captured().len(), 1);
@@ -551,6 +581,7 @@ async fn serve_no_se_cuelga_con_un_cliente_que_manda_el_pedido_y_no_lee() {
         api_key: None,
         key_base_url: None,
         provider: None,
+        auth_method: None,
         request: BrokerRequest::Models,
     };
     write_frame(&mut client_end, &envelope).await.unwrap();
@@ -580,6 +611,7 @@ async fn un_webfetch_a_un_host_fuera_del_allowlist_responde_web_err() {
             None,
             None,
             None,
+            None,
         )
         .await;
     assert!(
@@ -603,6 +635,7 @@ async fn con_el_allowlist_vacio_un_webfetch_no_sale() {
             None,
             None,
             None,
+            None,
         )
         .await;
     assert!(
@@ -622,6 +655,7 @@ async fn el_webfetch_se_atiende_aunque_la_config_del_modelo_este_rechazada() {
             BrokerRequest::WebFetch {
                 url: "https://ejemplo.com/".into(),
             },
+            None,
             None,
             None,
             None,

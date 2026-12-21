@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use vasak_assistant_protocol::{Message, ModelInfo};
 
 use crate::backend::{BackendError, ChatMessage, ModelTurn, ToolDef};
+use crate::config::AuthMethod;
 
 /// Un pedido al broker: una variante por método del rasgo `ModelBackend`, más
 /// [`BrokerRequest::WebFetch`] (la habilidad web). Ninguna de las de **modelo**
@@ -96,6 +97,13 @@ pub struct BrokerEnvelope {
     /// `None` desde un demonio viejo: el broker no chequea (comportamiento previo).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
+    /// Cómo autenticar el pedido de modelo. `None` desde un demonio viejo: el broker
+    /// usa la clave (`x-api-key`), el comportamiento previo. `Some(AuthMethod::Oauth)`:
+    /// el demonio eligió el login web; el sobre **no trae credencial** y es el broker
+    /// quien obtiene el token (`ant`). No es un secreto: a diferencia de `api_key`, sí
+    /// aparece en el `Debug`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_method: Option<AuthMethod>,
     pub request: BrokerRequest,
 }
 
@@ -108,6 +116,7 @@ impl std::fmt::Debug for BrokerEnvelope {
             .field("api_key", &self.api_key.as_ref().map(|_| "<oculta>"))
             .field("key_base_url", &self.key_base_url)
             .field("provider", &self.provider)
+            .field("auth_method", &self.auth_method)
             .field("request", &self.request)
             .finish()
     }
