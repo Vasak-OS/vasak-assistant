@@ -96,6 +96,17 @@ fn open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+/// Como [`open_dir_component`], pero un componente que todavía no existe
+/// (`ENOENT`) no es un error: devuelve `None`. Un symlink sigue fallando
+/// (`ELOOP`), igual que cualquier otro error.
+fn open_dir_component_opt(parent: &OwnedFd, name: &OsStr) -> io::Result<Option<OwnedFd>> {
+    match open_dir_component(parent, name) {
+        Ok(fd) => Ok(Some(fd)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
 /// Abre el fd de directorio del que cuelga el último componente de `relative`,
 /// recorriendo los intermedios sin seguir symlinks.
 fn walk_to_parent<'a>(base: &Path, relative: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
@@ -110,7 +121,11 @@ fn walk_to_parent<'a>(base: &Path, relative: &'a Path) -> io::Result<(OwnedFd, &
 
 /// Abre `base`/`relative` para lectura rechazando que cualquier componente de
 /// `relative` sea un symlink. `base` es la raíz de confianza (se sigue). El
-/// archivo final tiene que ser un archivo común del `uid` efectivo.
+/// archivo final tiene que ser un archivo común del `uid` efectivo. Se abre con
+/// `O_NONBLOCK` para que un FIFO plantado en el último componente no deje el
+/// `openat` esperando a un escritor: con la bandera vuelve en el acto y el
+/// chequeo de archivo común lo rechaza. En un archivo común `O_NONBLOCK` no
+/// cambia la lectura.
 pub fn open_read_beneath(base: &Path, relative: &Path) -> io::Result<File> {
     let (dir, file_name) = walk_to_parent(base, relative)?;
     let c = to_cstring(file_name)?;
@@ -119,7 +134,7 @@ pub fn open_read_beneath(base: &Path, relative: &Path) -> io::Result<File> {
         libc::openat(
             dir.as_raw_fd(),
             c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if fd < 0 {
@@ -149,11 +164,23 @@ pub fn open_read_beneath(base: &Path, relative: &Path) -> io::Result<File> {
 /// Verifica que ningún componente de `relative` bajo `base` sea un symlink, sin
 /// abrir el último para lectura: para cuando otra biblioteca abre la ruta por su
 /// cuenta (la base de la memoria la abre Grafeo). Recorre los directorios
-/// intermedios con `O_NOFOLLOW` —tienen que existir— y mira el último con
-/// `fstatat(AT_SYMLINK_NOFOLLOW)`. Que el último todavía no exista es válido: se
-/// creará bajo un árbol ya verificado.
+/// intermedios que existen con `O_NOFOLLOW` y mira el último con
+/// `fstatat(AT_SYMLINK_NOFOLLOW)`. Que un intermedio o el último todavía no
+/// existan es válido —se crearán bajo el árbol ya verificado— y no se confunde
+/// con un symlink: sólo un componente que SÍ existe y es symlink (`ELOOP`), o
+/// cualquier otro error, hace fallar.
 pub fn verify_tree_beneath(base: &Path, relative: &Path) -> io::Result<()> {
-    let (dir, last) = walk_to_parent(base, relative)?;
+    let components = normal_components(relative)?;
+    let (last, dirs) = components.split_last().expect("hay al menos un componente");
+    let mut dir = open_base_dir(base)?;
+    for name in dirs {
+        match open_dir_component_opt(&dir, name)? {
+            Some(next) => dir = next,
+            // Falta un intermedio: lo que cuelga de él tampoco existe, así que no
+            // hay symlink que seguir; se creará bajo el prefijo ya verificado.
+            None => return Ok(()),
+        }
+    }
     let c = to_cstring(last)?;
     // SAFETY: `stat` es un buffer del tipo correcto que `fstatat` rellena.
     let mut stat: libc::stat = unsafe { std::mem::zeroed() };
@@ -315,9 +342,30 @@ mod tests {
     }
 
     #[test]
-    fn verificar_falla_si_un_intermedio_no_existe() {
+    fn verificar_pasa_si_un_intermedio_no_existe_todavia() {
+        // Primer arranque sin systemd: faltan los directorios intermedios. No hay
+        // symlink que seguir, así que la ruta es segura y se creará bajo ella.
         let t = Tmp::new();
-        assert!(verify_tree_beneath(&t.0, Path::new("falta/b")).is_err());
+        verify_tree_beneath(&t.0, Path::new("falta/vasak-assistant/memory")).unwrap();
+    }
+
+    #[test]
+    fn un_fifo_en_el_componente_final_se_rechaza_sin_colgar() {
+        // Sin `O_NONBLOCK`, abrir un FIFO sin escritor dejaría el `openat`
+        // esperando; con la bandera vuelve en el acto y el chequeo de archivo
+        // común lo rechaza.
+        let t = Tmp::new();
+        let fifo = t.0.join("f");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `c` es una cadena C válida; `mkfifo` no tiene otras precondiciones.
+        let rc = unsafe { libc::mkfifo(c.as_ptr(), 0o600) };
+        assert_eq!(
+            rc,
+            0,
+            "no se pudo crear el FIFO: {}",
+            io::Error::last_os_error()
+        );
+        assert!(open_read_beneath(&t.0, Path::new("f")).is_err());
     }
 
     // Sin prueba: "el archivo es de otro uid" (`PermissionDenied`). Hace falta
