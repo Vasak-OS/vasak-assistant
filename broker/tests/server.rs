@@ -86,16 +86,21 @@ impl Broker {
     async fn start(url: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("vasak-broker-it-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
+        // El proveedor ya no sale de vasak.conf sino de provider.json, en la
+        // carpeta de estado (#51). El vasak.conf va vacío para aislar la prueba.
         let conf = dir.join("vasak.conf");
+        std::fs::write(&conf, "{}").unwrap();
+        let state_dir = dir.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
         std::fs::write(
-            &conf,
-            serde_json::json!({"assistant": {"backend": "openai", "url": url, "model": "m"}})
-                .to_string(),
+            state_dir.join("provider.json"),
+            serde_json::json!({"backend": "openai", "url": url, "model": "m"}).to_string(),
         )
         .unwrap();
         let child = Command::new(env!("CARGO_BIN_EXE_vasak-assistant-broker"))
             .env("XDG_RUNTIME_DIR", &dir)
             .env("VASAK_CONFIG_PATH", &conf)
+            .env("STATE_DIRECTORY", &state_dir)
             .env_remove("HTTP_PROXY")
             .env_remove("http_proxy")
             .env_remove("ALL_PROXY")

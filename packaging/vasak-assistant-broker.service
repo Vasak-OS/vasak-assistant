@@ -17,9 +17,17 @@ RestartSec=3
 # El registro va a stderr; journald le pone la hora. Se ve con
 # `journalctl --user -u vasak-assistant-broker`.
 StandardError=journal
-# El backend y su dirección salen de la sección `assistant` de
-# ~/.config/vasak/vasak.conf (ver el README). La clave del proveedor NO va acá:
-# en esta fase la lee el demonio y se la pasa por el socket.
+# El backend y su dirección (backend, URL, modelo, allow_remote) salen de
+# ~/.local/state/vasak-assistant/provider.json —la carpeta que las apps
+# confinadas no pueden escribir—; las decisiones finas de compartir datos, de la
+# sección `assistant` de ~/.config/vasak/vasak.conf (ver el README). La clave del
+# proveedor NO va acá: en esta fase la lee el demonio y se la pasa por el socket.
+#
+# `VASAK_CONFIG_PATH` se borra del entorno heredado por la misma razón que en el
+# demonio: una app confinada podría plantar el override en ~/.config/environment.d
+# y el gestor de usuario lo metería en la sesión. La unidad de producción no lo
+# usa; un drop-in con `UnsetEnvironment=` vacío y luego `Environment=` lo repone.
+UnsetEnvironment=VASAK_CONFIG_PATH
 
 # El broker lee `vasak.conf`, habla con un único servidor de modelo por TCP y
 # atiende el socket del demonio. No persiste nada. Se le saca todo lo demás.

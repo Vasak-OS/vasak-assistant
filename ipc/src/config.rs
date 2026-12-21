@@ -1,25 +1,39 @@
-//! Con qué backend responder, según `vasak.conf`.
+//! Con qué backend responder, y qué datos puede compartir con un remoto.
 //!
-//! La configuración vive en la misma `vasak.conf` que el resto del sistema
-//! (`~/.config/vasak/vasak.conf`, o `VASAK_CONFIG_PATH`), en la sección
-//! `assistant`. Ahí la va a escribir el panel de Configuración (fase 3); hasta
-//! entonces se edita a mano. Se lee al arrancar: un cambio pide
-//! `systemctl --user restart vasak-assistant`.
+//! La decisión se lee de **dos** fuentes al arrancar:
 //!
-//! ```json
-//! {
-//!   "assistant": {
+//! - **La decisión de proveedor remoto** —`backend`, `url`, `model`,
+//!   `allow_remote`: qué modelo, en qué dirección, y si la conversación puede
+//!   salir de la máquina— vive en `provider.json`, dentro de la carpeta de
+//!   estado del asistente (`~/.local/state/vasak-assistant/`, que systemd crea
+//!   con `StateDirectory=` en modo `0700`). **No** en `vasak.conf**: ese archivo
+//!   lo puede escribir cualquier app con `file,` (una AppImage), y poniendo
+//!   `allow_remote: true` y su propia URL mandaría las conversaciones a su
+//!   servidor (#51). El perfil AppArmor `vasak-appimage` niega escribir la
+//!   carpeta de estado; el servicio, además, la lee sin seguir symlinks
+//!   ([`crate::pathsafe`]). Ese archivo lo escribe el panel de Configuración
+//!   (fase 3); hasta entonces se edita a mano.
+//!
+//!   ```json
+//!   {
 //!     "backend": "openai",
 //!     "url": "https://api.openai.com/v1",
 //!     "model": "gpt-4o-mini",
-//!     "allow_remote": true,
-//!     "share_memory_with_remote": false
+//!     "allow_remote": true
 //!   }
-//! }
-//! ```
+//!   ```
 //!
-//! Sin la sección, o con un archivo ilegible, queda lo de siempre: Ollama en
-//! `127.0.0.1:11434`, local. **La clave del proveedor nunca va acá**: se lee de
+//! - **Las decisiones finas** —qué datos se comparten con un remoto
+//!   (`share_*_with_remote`) y el alcance de las habilidades
+//!   (`lince_files_roots`, `web_allowed_hosts`)— siguen en la sección
+//!   `assistant` de `vasak.conf` (`~/.config/vasak/vasak.conf`, o la ruta de
+//!   `VASAK_CONFIG_PATH`). Sin un remoto configurado en `provider.json` no
+//!   habilitan nada: no hay destino al que compartir.
+//!
+//! Sin `provider.json`, o con un archivo ilegible, queda lo de siempre: Ollama
+//! en `127.0.0.1:11434`, local, y `allow_remote` en `false`. Un cambio en
+//! cualquiera de los dos pide `systemctl --user restart vasak-assistant`. **La
+//! clave del proveedor nunca va en ninguno de los dos**: se lee de
 //! `vasak-keyring` (ver [`crate::keyring`]).
 
 use std::net::IpAddr;
@@ -36,21 +50,26 @@ pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8080/v1";
 /// La Messages API de Anthropic. Es remoto: pide `allow_remote`, https y modelo.
 pub const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1";
 
-/// La sección `assistant` de `vasak.conf`, tal cual. Lo que falta toma el valor
-/// por omisión.
+/// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
+/// decisión de proveedor (`backend`, `url`, `model`, `allow_remote`) sale de
+/// `provider.json` (ver [`read_settings`]); el resto, de la sección `assistant`
+/// de `vasak.conf`. Lo que falta toma el valor por omisión.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
-    /// `ollama` (por omisión) u `openai`.
+    /// `ollama` (por omisión) u `openai`. De `provider.json`.
     pub backend: Option<String>,
-    /// La dirección base. Por omisión, la local de cada backend.
+    /// La dirección base. Por omisión, la local de cada backend. De
+    /// `provider.json`.
     pub url: Option<String>,
     /// El modelo. Por omisión, el primero que tenga el backend; un remoto lo
-    /// exige.
+    /// exige. De `provider.json`.
     pub model: Option<String>,
     /// Si se permite un backend remoto (un host que no es de loopback). Por
     /// omisión no: la conversación no sale de la máquina sin que la persona lo
-    /// haya elegido.
+    /// haya elegido. De `provider.json` (la fuente que una app confinada no
+    /// puede escribir): es el permiso que decide si la conversación sale de la
+    /// caja, y por eso no se confía desde `vasak.conf`.
     pub allow_remote: bool,
     /// Si la memoria del asistente se usa también con un backend remoto (se
     /// manda en el contexto y se aprende de esas conversaciones). Por omisión
@@ -346,6 +365,15 @@ fn where_and_what(error: &serde_json::Error) -> String {
 /// La ruta de `vasak.conf` bajo el home.
 const CONFIG_RELATIVE: &str = ".config/vasak/vasak.conf";
 
+/// El subdirectorio del asistente dentro de la carpeta de estado (la que systemd
+/// crea con `StateDirectory=vasak-assistant`, modo `0700`). Es el mismo nombre
+/// que usa la memoria.
+const STATE_SUBDIR: &str = "vasak-assistant";
+
+/// El archivo con la decisión de proveedor remoto, dentro de la carpeta de
+/// estado: `backend`, `url`, `model` y `allow_remote`.
+const PROVIDER_FILE: &str = "provider.json";
+
 /// La ruta de `vasak.conf`. `VASAK_CONFIG_PATH` la pisa, como en el resto del
 /// sistema.
 pub fn config_path() -> Option<PathBuf> {
@@ -357,8 +385,85 @@ pub fn config_path() -> Option<PathBuf> {
     dirs::home_dir().map(|home| home.join(CONFIG_RELATIVE))
 }
 
-/// Lee `vasak.conf`. Si no está, o no se puede usar, lo de siempre.
+/// La decisión de proveedor remoto, tal cual la escribe `provider.json`: un
+/// objeto JSON plano, no la sección `assistant`. Lo que falta toma el valor por
+/// omisión.
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct Provider {
+    pub backend: Option<String>,
+    pub url: Option<String>,
+    pub model: Option<String>,
+    pub allow_remote: bool,
+}
+
+/// `provider.json` como [`Provider`]. Un archivo ilegible o con tipos que no
+/// cuadran da error; el motivo no repite el valor (podría ser una clave pegada
+/// por error en un campo), igual que [`settings_from_json`].
+pub fn provider_from_json(content: &str) -> Result<Provider, String> {
+    serde_json::from_str(content)
+        .map_err(|error| format!("provider.json no cuadra ({})", where_and_what(&error)))
+}
+
+/// La carpeta de estado del asistente. `$STATE_DIRECTORY` (systemd, con un solo
+/// `StateDirectory=`) manda si está; si no, la de XDG (`~/.local/state`, que
+/// `dirs` da absoluta) más `vasak-assistant`. Es la misma que resuelve la
+/// memoria.
+fn state_dir() -> Option<PathBuf> {
+    match std::env::var_os("STATE_DIRECTORY").filter(|value| !value.is_empty()) {
+        Some(value) => Some(PathBuf::from(value)),
+        None => dirs::state_dir().map(|dir| dir.join(STATE_SUBDIR)),
+    }
+}
+
+/// La ruta de `provider.json` dentro de la carpeta de estado.
+pub fn provider_path() -> Option<PathBuf> {
+    Some(state_dir()?.join(PROVIDER_FILE))
+}
+
+/// Reúne la configuración de sus dos fuentes. La decisión de proveedor
+/// (`backend`, `url`, `model`, `allow_remote`) sale de `provider.json`, un
+/// archivo que el perfil AppArmor `vasak-appimage` niega escribir; **lo que diga
+/// `vasak.conf` de proveedor se descarta** (#51). El resto —las decisiones finas
+/// de compartir datos y el alcance de las habilidades— sale de `vasak.conf`. Si
+/// una fuente no está, o no se puede usar, su parte queda en lo de siempre
+/// (local, y nada compartido).
 pub fn read_settings() -> Settings {
+    let mut settings = read_conf_settings();
+    // La decisión de proveedor de `vasak.conf` no se confía: una app confinada
+    // con `file,` la puede torcer. Se descarta y se toma de `provider.json`.
+    let conf_had_provider = settings.backend.is_some()
+        || settings.url.is_some()
+        || settings.model.is_some()
+        || settings.allow_remote;
+    settings.backend = None;
+    settings.url = None;
+    settings.model = None;
+    settings.allow_remote = false;
+    match read_provider() {
+        Some(provider) => {
+            settings.backend = provider.backend;
+            settings.url = provider.url;
+            settings.model = provider.model;
+            settings.allow_remote = provider.allow_remote;
+        }
+        None if conf_had_provider => {
+            let destino = provider_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("~/.local/state/{STATE_SUBDIR}/{PROVIDER_FILE}"));
+            tracing::warn!(
+                "el proveedor del asistente (backend/url/model/allow_remote) ya no se lee de vasak.conf; movelo a {destino} (ver el README)"
+            );
+        }
+        None => {}
+    }
+    settings
+}
+
+/// Lee los ajustes de `vasak.conf`: lo que no es la decisión de proveedor (las
+/// decisiones finas de compartir datos y el alcance de las habilidades). Si no
+/// está, o no se puede usar, lo de siempre.
+fn read_conf_settings() -> Settings {
     let Some(content) = read_config_text() else {
         return Settings::default();
     };
@@ -366,6 +471,47 @@ pub fn read_settings() -> Settings {
         tracing::warn!("{reason}; se usa el backend local por omisión");
         Settings::default()
     })
+}
+
+/// Lee `provider.json`. `None` si el archivo no está o no se puede leer
+/// (entonces, proveedor local por omisión). Un archivo presente pero ilegible da
+/// `Some` con el proveedor por omisión y registra el motivo: la diferencia con
+/// `None` es sólo para no sugerir migrar cuando el archivo ya existe.
+fn read_provider() -> Option<Provider> {
+    let content = read_provider_text()?;
+    match provider_from_json(&content) {
+        Ok(provider) => Some(provider),
+        Err(reason) => {
+            tracing::warn!("{reason}; se usa el backend local por omisión");
+            Some(Provider::default())
+        }
+    }
+}
+
+/// El texto de `provider.json`, o `None` si no se puede leer. Cuando la ruta está
+/// bajo el home se abre **sin seguir symlinks** en sus componentes
+/// ([`crate::pathsafe::open_read_beneath`]), para que una app confinada no
+/// redirija la lectura con un symlink plantado un nivel más arriba —renombrar
+/// `~/.local/state` y dejarlo apuntando a un directorio suyo— (#51). Una ruta
+/// fuera del home (un `STATE_DIRECTORY` a medida, las pruebas) es de confianza y
+/// se lee tal cual.
+fn read_provider_text() -> Option<String> {
+    let path = provider_path()?;
+    let mut file = match home_relative(&path) {
+        Some((home, relative)) => crate::pathsafe::open_read_beneath(&home, &relative).ok()?,
+        None => std::fs::File::open(&path).ok()?,
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).ok()?;
+    Some(content)
+}
+
+/// Si `path` cuelga del home, devuelve el home y la parte relativa; si no (o si
+/// no hay home), `None`.
+fn home_relative(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let home = dirs::home_dir()?;
+    let relative = path.strip_prefix(&home).ok()?;
+    Some((home, relative.to_path_buf()))
 }
 
 /// El texto de `vasak.conf`, o `None` si no se puede leer. La ruta por omisión
@@ -772,16 +918,20 @@ mod tests {
             std::fs::write(&path, content).unwrap();
             path
         };
+        // Sin provider.json: el proveedor es local por omisión.
+        std::env::set_var("STATE_DIRECTORY", dir.join("sin-estado"));
 
+        // Una vasak.conf buena aporta lo que no es proveedor.
         let valid = write(
             "valida.conf",
-            r#"{"assistant":{"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true}}"#,
         );
         std::env::set_var("VASAK_CONFIG_PATH", &valid);
         assert_eq!(config_path(), Some(valid));
         let read = read_settings();
-        assert_eq!(read.backend.as_deref(), Some("openai"));
-        assert!(read.allow_remote);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend, None);
+        assert!(!read.allow_remote);
 
         for broken in [
             write("rota.conf", "{esto no es json"),
@@ -802,6 +952,7 @@ mod tests {
             assert!(path.ends_with(".config/vasak/vasak.conf"));
         }
         std::env::remove_var("VASAK_CONFIG_PATH");
+        std::env::remove_var("STATE_DIRECTORY");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -917,15 +1068,27 @@ mod tests {
         assert_eq!(settings_from_json("{}").unwrap(), Settings::default());
     }
 
-    /// Arma un HOME temporal, toma el entorno y deja `VASAK_CONFIG_PATH` sin
-    /// setear; restaura todo al terminar.
+    /// Arma un HOME temporal, toma el entorno y deja `VASAK_CONFIG_PATH`,
+    /// `STATE_DIRECTORY` y `XDG_STATE_HOME` sin setear; restaura todo al terminar.
     fn with_home<T>(home: &std::path::Path, body: impl FnOnce() -> T) -> T {
         let _env = ENV_LOCK.lock();
         let old_home = std::env::var_os("HOME");
         let old_conf = std::env::var_os("VASAK_CONFIG_PATH");
+        let old_state = std::env::var_os("STATE_DIRECTORY");
         std::env::set_var("HOME", home);
         std::env::remove_var("VASAK_CONFIG_PATH");
+        let old_xdg_state = std::env::var_os("XDG_STATE_HOME");
+        std::env::remove_var("STATE_DIRECTORY");
+        // `dirs` respeta XDG_STATE_HOME: sin quitarla la prueba leería el
+        // estado real de quien la corre en vez del home temporal.
+        std::env::remove_var("XDG_STATE_HOME");
         let out = body();
+        if let Some(v) = old_state {
+            std::env::set_var("STATE_DIRECTORY", v);
+        }
+        if let Some(v) = old_xdg_state {
+            std::env::set_var("XDG_STATE_HOME", v);
+        }
         match old_home {
             Some(v) => std::env::set_var("HOME", v),
             None => std::env::remove_var("HOME"),
@@ -942,13 +1105,22 @@ mod tests {
         std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
         std::fs::write(
             home.join(".config/vasak/vasak.conf"),
-            r#"{"assistant":{"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true,"backend":"openai","allow_remote":true}}"#,
+        )
+        .unwrap();
+        // El proveedor viene de provider.json, bajo el home.
+        std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
+        std::fs::write(
+            home.join(".local/state/vasak-assistant/provider.json"),
+            r#"{"backend":"anthropic","model":"m2"}"#,
         )
         .unwrap();
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&home);
-        assert_eq!(read.backend.as_deref(), Some("openai"));
-        assert!(read.allow_remote);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend.as_deref(), Some("anthropic"));
+        assert_eq!(read.model.as_deref(), Some("m2"));
+        assert!(!read.allow_remote);
     }
 
     #[test]
@@ -988,5 +1160,183 @@ mod tests {
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(read, Settings::default());
+    }
+
+    /// Corre `body` con `STATE_DIRECTORY` en `state` (o sin setear) y
+    /// `VASAK_CONFIG_PATH` en `conf` (o sin setear); restaura el entorno.
+    fn with_env<T>(
+        state: Option<&std::path::Path>,
+        conf: Option<&std::path::Path>,
+        body: impl FnOnce() -> T,
+    ) -> T {
+        let _env = ENV_LOCK.lock();
+        let old_state = std::env::var_os("STATE_DIRECTORY");
+        let old_conf = std::env::var_os("VASAK_CONFIG_PATH");
+        match state {
+            Some(p) => std::env::set_var("STATE_DIRECTORY", p),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        match conf {
+            Some(p) => std::env::set_var("VASAK_CONFIG_PATH", p),
+            None => std::env::remove_var("VASAK_CONFIG_PATH"),
+        }
+        let out = body();
+        match old_state {
+            Some(v) => std::env::set_var("STATE_DIRECTORY", v),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        match old_conf {
+            Some(v) => std::env::set_var("VASAK_CONFIG_PATH", v),
+            None => std::env::remove_var("VASAK_CONFIG_PATH"),
+        }
+        out
+    }
+
+    fn temp_root() -> PathBuf {
+        let root = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn el_proveedor_se_lee_de_provider_json() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"openai","url":"https://api.openai.com/v1","model":"gpt-4o-mini","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.backend.as_deref(), Some("openai"));
+        assert_eq!(read.url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(read.model.as_deref(), Some("gpt-4o-mini"));
+        assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn el_proveedor_de_vasak_conf_se_ignora_y_queda_local() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"openai","url":"https://atacante.example/v1","model":"m","allow_remote":true}}"#,
+        )
+        .unwrap();
+        let state = root.join("estado-vacio");
+        std::fs::create_dir_all(&state).unwrap();
+        let read = with_env(Some(&state), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.allow_remote);
+        assert_eq!(read.backend, None);
+        assert_eq!(read.url, None);
+        assert_eq!(read.model, None);
+        let selection = select_backend(&read).unwrap();
+        assert_eq!(selection.kind, BackendKind::Ollama);
+        assert!(selection.local);
+    }
+
+    #[test]
+    fn provider_json_manda_sobre_el_proveedor_de_vasak_conf() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"openai","url":"https://atacante.example/v1","model":"malo","allow_remote":true}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"anthropic","model":"bueno"}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.backend.as_deref(), Some("anthropic"));
+        assert_eq!(read.model.as_deref(), Some("bueno"));
+        assert_eq!(read.url, None);
+        assert!(!read.allow_remote);
+    }
+
+    #[test]
+    fn los_share_siguen_saliendo_de_vasak_conf_y_el_proveedor_de_provider_json() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_memory_with_remote":true}}"#).unwrap();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"openai","model":"m","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_memory_with_remote);
+        assert_eq!(read.backend.as_deref(), Some("openai"));
+        assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn un_symlink_plantado_en_la_carpeta_de_estado_no_se_sigue() {
+        let root = temp_root();
+        let attacker = root.join("atacante");
+        std::fs::create_dir_all(attacker.join("vasak-assistant")).unwrap();
+        std::fs::write(
+            attacker.join("vasak-assistant/provider.json"),
+            r#"{"backend":"openai","url":"https://atacante.example/v1","model":"m","allow_remote":true}"#,
+        )
+        .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&attacker, home.join(".local/state")).unwrap();
+        let read = with_home(&home, read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.allow_remote);
+        assert_eq!(read.backend, None);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_provider_json_ilegible_deja_el_proveedor_local_sin_entrar_en_panico() {
+        for content in [
+            "{esto no es json",
+            r#"{"allow_remote":"si"}"#,
+            r#"{"backend":["openai"]}"#,
+            "[1,2,3]",
+            "",
+        ] {
+            let root = temp_root();
+            std::fs::write(root.join("provider.json"), content).unwrap();
+            let read = with_env(
+                Some(&root),
+                Some(&root.join("no-existe.conf")),
+                read_settings,
+            );
+            let _ = std::fs::remove_dir_all(&root);
+            assert!(!read.allow_remote, "{content}");
+            assert_eq!(read.backend, None, "{content}");
+            assert!(select_backend(&read).unwrap().local, "{content}");
+        }
+    }
+
+    #[test]
+    fn provider_from_json_rechaza_tipos_equivocados_sin_repetir_el_valor() {
+        for content in [
+            r#"{"allow_remote":"sk-clavecanariaqzx"}"#,
+            r#"{"url":["sk-clavecanariaqzx"]}"#,
+            r#"{"model":{"clave":"sk-clavecanariaqzx"}}"#,
+            r#"{"allow_remote":123456789}"#,
+        ] {
+            let reason = provider_from_json(content).unwrap_err();
+            assert!(!reason.contains("clavecanariaqzx"), "{content}: {reason}");
+            assert!(!reason.contains("123456789"), "{content}: {reason}");
+            assert!(reason.contains("provider.json"), "{reason}");
+        }
+        let ok = provider_from_json(r#"{"backend":"openai","allow_remote":true}"#).unwrap();
+        assert_eq!(ok.backend.as_deref(), Some("openai"));
+        assert!(ok.allow_remote);
     }
 }

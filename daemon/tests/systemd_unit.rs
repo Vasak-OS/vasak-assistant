@@ -200,3 +200,15 @@ fn el_demonio_quiere_al_broker_pero_no_depende_de_el() {
         );
     }
 }
+
+#[test]
+fn las_dos_units_limpian_vasak_config_path_del_entorno() {
+    // Si el manager de usuario hereda VASAK_CONFIG_PATH, un proceso confinado
+    // podría torcer la ruta que leen el demonio y el broker (#51, hallazgo A).
+    for file in ["vasak-assistant.service", "vasak-assistant-broker.service"] {
+        assert!(
+            directives(file).contains(&"UnsetEnvironment=VASAK_CONFIG_PATH".to_owned()),
+            "{file} debe llevar UnsetEnvironment=VASAK_CONFIG_PATH"
+        );
+    }
+}

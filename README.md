@@ -40,10 +40,9 @@ con un motivo legible y `Chat` devuelve el error
 
 ## Configuración
 
-En la sección `assistant` de `~/.config/vasak/vasak.conf` (o la ruta de
-`VASAK_CONFIG_PATH`). Todo es opcional; sin la sección, Ollama local. La leen al
-arrancar **los dos** servicios (el demonio y el broker), así que después de
-cambiarla hay que reiniciar ambos:
+La configuración se lee de **dos** archivos al arrancar. Los dos los leen **los
+dos** servicios (el demonio y el broker), así que después de cambiar cualquiera
+hay que reiniciar ambos:
 `systemctl --user restart vasak-assistant vasak-assistant-broker`. Reiniciar uno
 solo deja al broker con la config vieja; para que la conversación no salga hacia
 el proveedor anterior, rechaza los pedidos hasta que las dos coincidan. El chequeo
@@ -53,14 +52,29 @@ puede postear el cuerpo a la URL vieja—, y un demonio viejo que no manda el
 proveedor se saltea el chequeo. Por eso, reiniciá siempre los dos con la versión
 nueva.
 
+### El proveedor: `~/.local/state/vasak-assistant/provider.json`
+
+El **proveedor remoto** —`backend`, `url`, `model`, `allow_remote`: qué modelo,
+en qué dirección, y si la conversación puede salir de la máquina— vive en
+`provider.json`, dentro de la carpeta de estado que systemd crea con
+`StateDirectory=` (modo `0700`). Es un objeto JSON plano. Todo es opcional; sin el
+archivo, Ollama local. Lo va a escribir el panel de Configuración (fase 3); hasta
+entonces se edita a mano.
+
+**No** va en `vasak.conf`: ese archivo lo puede escribir cualquier aplicación con
+acceso al home (una AppImage), y poniendo `allow_remote: true` y su propia URL
+mandaría las conversaciones a su servidor (vasak-assistant#51). La carpeta de
+estado, en cambio, el perfil AppArmor `vasak-appimage` la niega a las apps
+confinadas, y el servicio la lee sin seguir symlinks. Si tenías el proveedor en la
+sección `assistant` de `vasak.conf` (0.3.x), movelo acá: lo de `vasak.conf` se
+ignora (el servicio lo avisa en el registro).
+
 ```json
 {
-  "assistant": {
-    "backend": "openai",
-    "url": "https://api.openai.com/v1",
-    "model": "gpt-4o-mini",
-    "allow_remote": true
-  }
+  "backend": "openai",
+  "url": "https://api.openai.com/v1",
+  "model": "gpt-4o-mini",
+  "allow_remote": true
 }
 ```
 
@@ -70,7 +84,20 @@ nueva.
 | `url` | `http://127.0.0.1:11434` con `ollama`, `http://127.0.0.1:8080/v1` (llama.cpp server) con `openai`, `https://api.anthropic.com/v1` con `anthropic` |
 | `model` | el primero que ofrezca el backend; con un remoto es obligatorio |
 | `allow_remote` | `false` |
+
+### El resto: la sección `assistant` de `~/.config/vasak/vasak.conf`
+
+Las decisiones finas —qué datos se comparten con un remoto y el alcance de las
+habilidades— siguen en la sección `assistant` de `~/.config/vasak/vasak.conf` (o
+la ruta de `VASAK_CONFIG_PATH`). Sin un remoto configurado en `provider.json` no
+habilitan nada: no hay destino al que compartir.
+
+| Clave | Por omisión |
+|---|---|
 | `share_memory_with_remote` | `false`: con un backend remoto, la memoria no se lee ni se escribe |
+| `share_mail_with_remote`, `share_calendar_with_remote`, `share_contacts_with_remote`, `share_files_with_remote` | `false` |
+| `lince_files_roots` | ninguna carpeta: sin configurar, Lince no ve archivos |
+| `web_allowed_hosts` | ningún host: sin configurar, Lince no sale a la web |
 
 **Local o remoto.** Lo decide la dirección, no una declaración: un host
 `localhost` o una IP de loopback es **local**; cualquier otro es **remoto**. Un
