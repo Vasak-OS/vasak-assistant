@@ -12,7 +12,8 @@
 //! Como el atacante corre con el mismo `uid`, comprobar el dueño no alcanza por
 //! sí solo: la defensa es **no seguir ningún symlink** en la ruta. Se abre cada
 //! componente con `openat(O_NOFOLLOW)` a partir del descriptor del componente
-//! anterior, de modo que un symlink plantado falla con `ELOOP` en vez de
+//! anterior, de modo que un symlink plantado hace fallar `openat` (`ELOOP`, o
+//! `ENOTDIR` en un componente intermedio abierto con `O_DIRECTORY`) en vez de
 //! redirigir la lectura. La raíz de confianza (`base`: el home, que el atacante
 //! no puede renombrar porque no escribe en `/home`) sí se abre siguiendo
 //! symlinks; sólo se verifican los componentes *por debajo* de ella.
@@ -78,7 +79,8 @@ fn open_base_dir(base: &Path) -> io::Result<OwnedFd> {
 }
 
 /// Abre un componente intermedio como directorio sin seguir symlinks: si es un
-/// symlink, `O_NOFOLLOW` hace fallar `openat` con `ELOOP`.
+/// symlink, `openat` falla sin seguirlo (en Linux, con `O_DIRECTORY`, suele ser
+/// `ENOTDIR`, no `ELOOP`).
 fn open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
     let c = to_cstring(name)?;
     // SAFETY: `parent` es un fd de directorio válido; `c` es una cadena C válida.
@@ -98,7 +100,7 @@ fn open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
 
 /// Como [`open_dir_component`], pero un componente que todavía no existe
 /// (`ENOENT`) no es un error: devuelve `None`. Un symlink sigue fallando
-/// (`ELOOP`), igual que cualquier otro error.
+/// (`ENOTDIR`/`ELOOP`), igual que cualquier otro error.
 fn open_dir_component_opt(parent: &OwnedFd, name: &OsStr) -> io::Result<Option<OwnedFd>> {
     match open_dir_component(parent, name) {
         Ok(fd) => Ok(Some(fd)),
@@ -167,8 +169,8 @@ pub fn open_read_beneath(base: &Path, relative: &Path) -> io::Result<File> {
 /// intermedios que existen con `O_NOFOLLOW` y mira el último con
 /// `fstatat(AT_SYMLINK_NOFOLLOW)`. Que un intermedio o el último todavía no
 /// existan es válido —se crearán bajo el árbol ya verificado— y no se confunde
-/// con un symlink: sólo un componente que SÍ existe y es symlink (`ELOOP`), o
-/// cualquier otro error, hace fallar.
+/// con un symlink: sólo un componente que SÍ existe y es symlink, o cualquier
+/// otro error, hace fallar.
 pub fn verify_tree_beneath(base: &Path, relative: &Path) -> io::Result<()> {
     let components = normal_components(relative)?;
     let (last, dirs) = components.split_last().expect("hay al menos un componente");
