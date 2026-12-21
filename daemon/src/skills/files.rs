@@ -50,6 +50,9 @@ const DENY_UNDER_HOME: &[&str] = &[
     ".config",
     ".local/share/vasak",
     ".local/share/keyrings",
+    // La base del llavero (`vasak-keyring` ≠ `vasak` por componente: `under_deny`
+    // compara componente a componente, así que `.local/share/vasak` no la cubre).
+    ".local/share/vasak-keyring",
     ".pki",
     ".mozilla",
     ".thunderbird",

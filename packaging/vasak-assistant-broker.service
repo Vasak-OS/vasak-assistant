@@ -74,12 +74,22 @@ TasksMax=256
 # lectura y el broker no podría crear el socket. `RuntimeDirectory=` resuelve eso:
 # systemd crea `/run/user/<uid>/vasak-assistant` escribible (exento de
 # `ProtectHome`) y lo borra al parar; ahí va el socket
-# (`$XDG_RUNTIME_DIR/vasak-assistant/vasak-assistant-broker.sock`). No hay
-# StateDirectory: nada persiste entre arranques.
+# (`$XDG_RUNTIME_DIR/vasak-assistant/vasak-assistant-broker.sock`).
 ProtectSystem=strict
 ProtectHome=read-only
 RuntimeDirectory=vasak-assistant
 RuntimeDirectoryMode=0700
+# `StateDirectory=` no es para persistir —el broker no escribe estado—, sino para
+# que systemd le exporte `$STATE_DIRECTORY` apuntando a la misma carpeta que el
+# demonio (`~/.local/state/vasak-assistant`) y de ahí lea `provider.json`. Sin
+# esto `STATE_DIRECTORY` queda sin setear y `ipc::config::state_dir()` cae a
+# `dirs::state_dir()`, que respeta `XDG_STATE_HOME`: una app confinada que lograra
+# inyectar `XDG_STATE_HOME` (hoy negado por el perfil AppArmor) redirigiría la
+# lectura del broker a un `provider.json` suyo —con `allow_remote` y su URL— (#67,
+# H2). Con `StateDirectory=` el broker toma la ruta de confianza de systemd e
+# ignora `XDG_STATE_HOME`, igual que el demonio.
+StateDirectory=vasak-assistant
+StateDirectoryMode=0700
 # Lo que el broker cree (el socket), sólo para el usuario.
 UMask=0077
 
