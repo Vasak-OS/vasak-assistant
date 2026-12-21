@@ -165,6 +165,12 @@ fn state_tree_is_safe(dir: &Path) -> bool {
 pub struct Memory {
     /// `None` si no hay carpeta de estado válida.
     dir: Option<PathBuf>,
+    /// `true` si había una carpeta de estado configurada pero se descartó por
+    /// insegura (un symlink en el árbol): `dir` queda en `None`, pero a
+    /// diferencia de cuando no hay ninguna, apagar y borrar no son un no-op
+    /// silencioso —fallan como no disponibles para no fingir que borraron o
+    /// apagaron una memoria que podría seguir ahí.
+    state_rejected: bool,
     secrets: Arc<dyn SecretSource>,
     /// La base abierta. Un candado de Tokio: encender, apagar y borrar lo
     /// sostienen de punta a punta, con esperas al llavero y al disco.
@@ -261,6 +267,7 @@ impl Memory {
     pub fn new(dir: Option<PathBuf>, secrets: Arc<dyn SecretSource>) -> Self {
         Self {
             dir,
+            state_rejected: false,
             secrets,
             db: Mutex::new(None),
             remote_blocked: false,
@@ -307,14 +314,20 @@ impl Memory {
 
     /// Con la carpeta del entorno del proceso.
     pub fn from_env(secrets: Arc<dyn SecretSource>) -> Self {
-        let dir = memory_dir(std::env::var_os("STATE_DIRECTORY"), dirs::state_dir())
-            .filter(|dir| state_tree_is_safe(dir));
+        let raw = memory_dir(std::env::var_os("STATE_DIRECTORY"), dirs::state_dir());
+        // Rechazada = había carpeta pero su árbol tiene un symlink. Distinto de
+        // "no hay ninguna": con una rechazada, apagar y borrar no deben contestar
+        // Ok, porque la memoria real podría seguir en el destino desviado.
+        let rejected = raw.as_ref().is_some_and(|dir| !state_tree_is_safe(dir));
+        let dir = raw.filter(|_| !rejected);
         if dir.is_none() {
             tracing::warn!(
                 "no hay carpeta de estado absoluta y sin symlinks: la memoria no se podrá encender"
             );
         }
-        Self::new(dir, secrets)
+        let mut memory = Self::new(dir, secrets);
+        memory.state_rejected = rejected;
+        memory
     }
 
     /// Si la persona la encendió (el indicador existe), sin abrirla ni leer la
@@ -876,7 +889,10 @@ impl Memory {
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<(), Error> {
         let Some(dir) = &self.dir else {
-            return if enabled {
+            // Apagar con una carpeta rechazada por insegura no es un no-op: la
+            // memoria real podría seguir en el destino desviado, así que no se
+            // contesta Ok (sería fingir que se apagó).
+            return if enabled || self.state_rejected {
                 Err(Error::Unavailable(REASON_NO_PLACE.into()))
             } else {
                 Ok(())
@@ -916,7 +932,13 @@ impl Memory {
     /// una llave nueva. Con el llavero bloqueado no toca nada.
     pub async fn clear(&self) -> Result<(), Error> {
         let Some(dir) = &self.dir else {
-            return Ok(());
+            // Con una carpeta rechazada por insegura no se puede borrar de
+            // verdad: se contesta no disponible en vez de fingir que se borró.
+            return if self.state_rejected {
+                Err(Error::Unavailable(REASON_NO_PLACE.into()))
+            } else {
+                Ok(())
+            };
         };
         let mut db = self.db.lock().await;
         self.epoch.fetch_add(1, Ordering::SeqCst);
@@ -1713,6 +1735,31 @@ mod tests {
         memory.clear().await.unwrap();
         assert_eq!(memory.database().await.err(), Some(REASON_NO_PLACE));
         assert!(memory.store(preference("x"), "c").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn con_la_carpeta_de_estado_rechazada_apagar_y_borrar_no_mienten() {
+        // Una carpeta configurada pero descartada por insegura (un symlink en el
+        // árbol, #51): a diferencia de "no hay ninguna", apagar y borrar no son
+        // un no-op silencioso —la memoria real podría seguir en el destino
+        // desviado—, así que fallan como no disponibles en vez de contestar Ok y
+        // fingir que apagaron o borraron.
+        let mut memory = Memory::new(None, FixedKey::new(None));
+        memory.state_rejected = true;
+
+        assert!(matches!(
+            memory.set_enabled(false).await,
+            Err(Error::Unavailable(text)) if text == REASON_NO_PLACE
+        ));
+        assert!(matches!(
+            memory.clear().await,
+            Err(Error::Unavailable(text)) if text == REASON_NO_PLACE
+        ));
+        // Encender sigue fallando igual que sin carpeta.
+        assert!(matches!(
+            memory.set_enabled(true).await,
+            Err(Error::Unavailable(text)) if text == REASON_NO_PLACE
+        ));
     }
 
     #[tokio::test]
