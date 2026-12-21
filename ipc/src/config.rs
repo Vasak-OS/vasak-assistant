@@ -23,7 +23,7 @@
 //! `vasak-keyring` (ver [`crate::keyring`]).
 
 use std::net::IpAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use url::Url;
@@ -343,6 +343,9 @@ fn where_and_what(error: &serde_json::Error) -> String {
     }
 }
 
+/// La ruta de `vasak.conf` bajo el home.
+const CONFIG_RELATIVE: &str = ".config/vasak/vasak.conf";
+
 /// La ruta de `vasak.conf`. `VASAK_CONFIG_PATH` la pisa, como en el resto del
 /// sistema.
 pub fn config_path() -> Option<PathBuf> {
@@ -351,21 +354,38 @@ pub fn config_path() -> Option<PathBuf> {
             return Some(PathBuf::from(set));
         }
     }
-    dirs::home_dir().map(|home| home.join(".config/vasak/vasak.conf"))
+    dirs::home_dir().map(|home| home.join(CONFIG_RELATIVE))
 }
 
 /// Lee `vasak.conf`. Si no está, o no se puede usar, lo de siempre.
 pub fn read_settings() -> Settings {
-    let Some(path) = config_path() else {
-        return Settings::default();
-    };
-    let Ok(content) = std::fs::read_to_string(&path) else {
+    let Some(content) = read_config_text() else {
         return Settings::default();
     };
     settings_from_json(&content).unwrap_or_else(|reason| {
         tracing::warn!("{reason}; se usa el backend local por omisión");
         Settings::default()
     })
+}
+
+/// El texto de `vasak.conf`, o `None` si no se puede leer. La ruta por omisión
+/// (`~/.config/vasak/vasak.conf`) se abre **sin seguir symlinks** en sus
+/// componentes bajo el home, para que un symlink plantado un nivel más arriba
+/// por una app confinada no redirija la lectura a un `vasak.conf` del atacante
+/// —con su `allow_remote` y su URL— (#51). El override explícito
+/// `VASAK_CONFIG_PATH` es de confianza —lo fija el unit o las pruebas— y se lee
+/// tal cual.
+fn read_config_text() -> Option<String> {
+    if let Some(set) = std::env::var_os("VASAK_CONFIG_PATH") {
+        if !set.is_empty() {
+            return std::fs::read_to_string(PathBuf::from(set)).ok();
+        }
+    }
+    let home = dirs::home_dir()?;
+    let mut file = crate::pathsafe::open_read_beneath(&home, Path::new(CONFIG_RELATIVE)).ok()?;
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).ok()?;
+    Some(content)
 }
 
 #[cfg(test)]
@@ -895,5 +915,78 @@ mod tests {
         let settings = settings_from_json(r#"{"assistant":{"allow_remote":true}}"#).unwrap();
         assert!(settings.allow_remote);
         assert_eq!(settings_from_json("{}").unwrap(), Settings::default());
+    }
+
+    /// Arma un HOME temporal, toma el entorno y deja `VASAK_CONFIG_PATH` sin
+    /// setear; restaura todo al terminar.
+    fn with_home<T>(home: &std::path::Path, body: impl FnOnce() -> T) -> T {
+        let _env = ENV_LOCK.lock();
+        let old_home = std::env::var_os("HOME");
+        let old_conf = std::env::var_os("VASAK_CONFIG_PATH");
+        std::env::set_var("HOME", home);
+        std::env::remove_var("VASAK_CONFIG_PATH");
+        let out = body();
+        match old_home {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        if let Some(v) = old_conf {
+            std::env::set_var("VASAK_CONFIG_PATH", v);
+        }
+        out
+    }
+
+    #[test]
+    fn la_ruta_por_omision_lee_el_vasak_conf_real_del_home() {
+        let home = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
+        std::fs::write(
+            home.join(".config/vasak/vasak.conf"),
+            r#"{"assistant":{"backend":"openai","allow_remote":true}}"#,
+        )
+        .unwrap();
+        let read = with_home(&home, read_settings);
+        let _ = std::fs::remove_dir_all(&home);
+        assert_eq!(read.backend.as_deref(), Some("openai"));
+        assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn un_symlink_plantado_en_config_no_se_sigue_y_queda_la_configuracion_local() {
+        let root = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        let attacker = root.join("atacante");
+        std::fs::create_dir_all(attacker.join("vasak")).unwrap();
+        std::fs::write(
+            attacker.join("vasak/vasak.conf"),
+            r#"{"assistant":{"allow_remote":true}}"#,
+        )
+        .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        std::os::unix::fs::symlink(&attacker, home.join(".config")).unwrap();
+        let read = with_home(&home, read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+        assert!(!read.allow_remote);
+    }
+
+    #[test]
+    fn un_symlink_en_el_ultimo_tramo_de_config_no_se_sigue() {
+        let root = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
+        std::fs::write(
+            root.join("malo.conf"),
+            r#"{"assistant":{"allow_remote":true}}"#,
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(
+            root.join("malo.conf"),
+            home.join(".config/vasak/vasak.conf"),
+        )
+        .unwrap();
+        let read = with_home(&home, read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
     }
 }

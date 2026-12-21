@@ -638,8 +638,7 @@ async fn al_confirmar_se_revalida_el_origen_y_si_desaparecio_no_se_crea_el_desti
 
 // ── new y probe ─────────────────────────────────────────────────────────────────
 
-/// Serializa las pruebas que cambian `HOME` (es global del proceso).
-static HOME_LOCK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+use crate::test_support::HOME_LOCK;
 
 #[test]
 fn new_descarta_raices_inexistentes_archivos_y_denylist_y_deduplica() {

@@ -214,6 +214,10 @@ pub fn memory_status_off() -> vasak_assistant_protocol::MemoryStatus {
     }
 }
 
+/// Serializa las pruebas que cambian `HOME` (es global del proceso): lo
+/// comparten las de la skill de archivos y las de la memoria.
+pub static HOME_LOCK: Mutex<()> = Mutex::new(());
+
 /// Una carpeta temporal propia de la prueba, que se borra al soltarla. La
 /// memoria de una prueba va en `TempDir::new().memory_dir()`.
 pub struct TempDir(PathBuf);
