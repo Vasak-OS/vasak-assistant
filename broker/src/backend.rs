@@ -34,6 +34,11 @@ const MAX_MODEL_PAGES: usize = 50;
 /// respuesta buena). Se deja margen para el envoltorio JSON de la respuesta.
 const MAX_MODELS_BYTES: usize = vasak_assistant_ipc::MAX_FRAME_BYTES - 1024;
 
+/// El host oficial de la API de Anthropic. El token del login web (la credencial de
+/// la cuenta entera) sólo se adjunta a este host o a un loopback (ver
+/// [`HttpBackend::oauth_host_allowed`]).
+const ANTHROPIC_HOST: &str = "api.anthropic.com";
+
 /// Lo propio de cada proveedor HTTP: su nombre para el registro, cómo autoriza el
 /// pedido, la ruta y el cuerpo del chat (con y sin herramientas) y cómo lee cada
 /// respuesta. El resto lo pone [`HttpBackend`].
@@ -130,24 +135,47 @@ impl<P: Provider> HttpBackend<P> {
         &self.selection.url
     }
 
-    /// `operation` es el nombre de lo que se pide (`models`, el endpoint de chat):
-    /// es lo que va al registro, y no la ruta, que en una pasarela puede llevar un
-    /// id de cuenta o un token. La clave sale del llavero en cada pedido, así una
-    /// clave nueva sirve sin reiniciar; si no hay, el pedido va sin autorización y
-    /// un servidor que la exige contesta 401, que se informa como «no disponible».
     /// La credencial para un pedido, según el método: la clave del llavero
     /// (`ApiKey`) o el token del login web que da el broker (`Oauth`). Las dos son
     /// un [`ApiKey`] ya validado; `None` si no hay.
     async fn credential(&self) -> Option<ApiKey> {
         match self.auth_method {
             AuthMethod::ApiKey => self.secrets.api_key(self.base().as_str()).await,
-            AuthMethod::Oauth => match &self.tokens {
-                Some(tokens) => tokens.access_token().await,
-                None => None,
-            },
+            AuthMethod::Oauth => {
+                // Defensa en profundidad: el token del login web es la credencial de la
+                // cuenta entera. Sólo se adjunta al host oficial de Anthropic o a un
+                // loopback (la máquina misma); nunca a otro host remoto, aunque la
+                // config (`provider.json`, ya protegida) apuntara a otro lado. Un
+                // destino que no cumple va sin credencial → 401 → «no disponible», en
+                // vez de llevarle el bearer a un tercero. Espeja el guard de
+                // `key_base_url` de la rama de clave.
+                if !self.oauth_host_allowed() {
+                    tracing::warn!(
+                        "no se adjunta el token del login web: la dirección del modelo no es la de Anthropic"
+                    );
+                    return None;
+                }
+                match &self.tokens {
+                    Some(tokens) => tokens.access_token().await,
+                    None => None,
+                }
+            }
         }
     }
 
+    /// Si la dirección del modelo puede recibir el token del login web: el host
+    /// oficial de Anthropic, o un loopback (la propia máquina, de donde no sale). Otro
+    /// host remoto, no.
+    fn oauth_host_allowed(&self) -> bool {
+        self.base().host_str() == Some(ANTHROPIC_HOST) || crate::config::is_local(self.base())
+    }
+
+    /// `operation` es el nombre de lo que se pide (`models`, el endpoint de chat):
+    /// es lo que va al registro, y no la ruta, que en una pasarela puede llevar un
+    /// id de cuenta o un token. La credencial sale en cada pedido (ver
+    /// [`Self::credential`]): con `ApiKey`, del llavero —así una clave nueva sirve sin
+    /// reiniciar—; con `Oauth`, el token del broker. Si no hay, el pedido va sin
+    /// autorización y un 401 se informa como «no disponible».
     async fn send(
         &self,
         request: RequestBuilder,

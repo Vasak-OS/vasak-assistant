@@ -26,11 +26,18 @@ StandardError=journal
 # este proceso corriendo `ant auth print-credentials --access-token`, y `ant`
 # refresca el token contra Anthropic por la red que este unit ya le da (#6).
 #
-# `VASAK_CONFIG_PATH` se borra del entorno heredado por la misma razón que en el
-# demonio: una app confinada podría plantar el override en ~/.config/environment.d
-# y el gestor de usuario lo metería en la sesión. La unidad de producción no lo
-# usa; un drop-in con `UnsetEnvironment=` vacío y luego `Environment=` lo repone.
-UnsetEnvironment=VASAK_CONFIG_PATH
+# `VASAK_CONFIG_PATH` y `VASAK_ANT_BIN` se borran del entorno heredado: una app
+# confinada podría plantar un override en ~/.config/environment.d y el gestor de
+# usuario lo metería en la sesión. `VASAK_CONFIG_PATH` redirigiría la config;
+# `VASAK_ANT_BIN` sólo se lee en pruebas, pero se borra igual por las dudas. La
+# unidad de producción no usa ninguna; un drop-in con `UnsetEnvironment=` vacío y
+# luego `Environment=` las repondría.
+UnsetEnvironment=VASAK_CONFIG_PATH VASAK_ANT_BIN
+# `PATH` acotado a las rutas del sistema: `ant` (login web) se spawnea con el entorno
+# vaciado desde el código (defensa principal), y esto es cinturón y tirantes para que
+# ni el broker ni sus hijos hereden un PATH de la sesión que una app confinada pudiera
+# torcer. `ant` se invoca por ruta absoluta, así que no depende de este PATH.
+Environment=PATH=/usr/bin:/bin
 
 # El broker lee `vasak.conf`, habla con un único servidor de modelo por TCP y
 # atiende el socket del demonio. No persiste nada. Se le saca todo lo demás.
@@ -97,8 +104,11 @@ ProtectHome=read-only
 # siguiente expiración OAuth quedaría «no disponible». OJO para `security`: confirmar
 # que el `ant` empaquetado persiste el token JUSTO en ~/.config/anthropic; si usara
 # otra ruta (p.ej. ~/.ant o ~/.config/claude), hay que apuntar `ReadWritePaths` ahí,
-# sin ensanchar de más.
-ReadWritePaths=%h/.config/anthropic
+# sin ensanchar de más. El guion inicial hace que systemd ignore el path si no existe
+# (instalación limpia, o uso sólo con api_key): sin él, un dir ausente haría fallar el
+# namespace (226/NAMESPACE) y el broker no arrancaría —rompiendo TODO el acceso a
+# modelos, no sólo OAuth—.
+ReadWritePaths=-%h/.config/anthropic
 RuntimeDirectory=vasak-assistant
 RuntimeDirectoryMode=0700
 # `StateDirectory=` no es para persistir —el broker no escribe estado—, sino para

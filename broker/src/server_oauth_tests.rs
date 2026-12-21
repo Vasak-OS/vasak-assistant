@@ -46,8 +46,17 @@ impl TokenSource for FakeTokens {
     }
 }
 
-fn state_for(backend: &str, server: &FakeServer, tokens: &Arc<FakeTokens>) -> State {
-    let selection = local_selection(backend, &server.url("/v1"), Some("claude-a"));
+fn state_for(
+    backend: &str,
+    server: &FakeServer,
+    tokens: &Arc<FakeTokens>,
+    auth_method: AuthMethod,
+) -> State {
+    // El broker decide el método por su config PROPIA (`selection.auth_method`), no
+    // por el sobre (ver `State::backend`): por eso la selección se arma con el método
+    // acá, y el `auth_method` que las pruebas pasan a `handle` queda sólo por compat.
+    let mut selection = local_selection(backend, &server.url("/v1"), Some("claude-a"));
+    selection.auth_method = auth_method;
     State::from_resolved(
         client(),
         Resolved::Ready {
@@ -82,7 +91,7 @@ fn header_of(server: &FakeServer, name: &str) -> Vec<Option<String>> {
 async fn con_oauth_el_pedido_a_messages_lleva_bearer_y_no_x_api_key() {
     let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
     let tokens = FakeTokens::new(Some(TOKEN));
-    let state = state_for("anthropic", &server, &tokens);
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     let response = state
         .handle(
@@ -114,7 +123,7 @@ async fn con_oauth_el_pedido_a_messages_lleva_bearer_y_no_x_api_key() {
 async fn con_oauth_tambien_la_lista_de_modelos_sale_con_bearer() {
     let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
     let tokens = FakeTokens::new(Some(TOKEN));
-    let state = state_for("anthropic", &server, &tokens);
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     state
         .handle(
@@ -137,7 +146,7 @@ async fn con_oauth_tambien_la_lista_de_modelos_sale_con_bearer() {
 async fn con_oauth_una_clave_que_viaje_en_el_sobre_se_ignora() {
     let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
     let tokens = FakeTokens::new(Some(TOKEN));
-    let state = state_for("anthropic", &server, &tokens);
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     state
         .handle(
@@ -161,7 +170,7 @@ async fn con_oauth_una_clave_que_viaje_en_el_sobre_se_ignora() {
 async fn con_api_key_el_pedido_sigue_con_x_api_key_y_sin_authorization() {
     let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
     let tokens = FakeTokens::new(Some(TOKEN));
-    let state = state_for("anthropic", &server, &tokens);
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::ApiKey);
 
     // Explícito y también `None` (un demonio viejo): las dos van por la clave.
     for auth_method in [Some(AuthMethod::ApiKey), None] {
@@ -198,7 +207,7 @@ async fn el_login_web_no_cambia_como_se_le_habla_a_openai() {
     })
     .await;
     let tokens = FakeTokens::new(Some(TOKEN));
-    let state = state_for("openai", &server, &tokens);
+    let state = state_for("openai", &server, &tokens, AuthMethod::ApiKey);
 
     state
         .handle(
@@ -221,7 +230,7 @@ async fn el_login_web_no_cambia_como_se_le_habla_a_openai() {
 async fn con_oauth_y_sin_sesion_el_pedido_sale_sin_credencial_y_se_informa_no_disponible() {
     let server = FakeServer::start(|_| Reply::status(401)).await;
     let tokens = FakeTokens::new(None);
-    let state = state_for("anthropic", &server, &tokens);
+    let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     let response = state
         .handle(
@@ -247,7 +256,7 @@ async fn el_token_no_aparece_en_el_error_ni_en_el_debug_ni_en_el_registro() {
     for status in [401, 403, 500] {
         let server = FakeServer::start(move |_| Reply::status(status)).await;
         let tokens = FakeTokens::new(Some(TOKEN));
-        let state = state_for("anthropic", &server, &tokens);
+        let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
         let response = state
             .handle(

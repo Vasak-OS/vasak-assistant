@@ -20,5 +20,7 @@ fn el_unit_del_broker_toma_el_state_directory_de_systemd() {
 
 #[test]
 fn el_unit_del_broker_conserva_el_unset_de_vasak_config_path() {
-    assert!(directives().contains(&"UnsetEnvironment=VASAK_CONFIG_PATH"));
+    // Se borran los dos overrides que una app confinada podría plantar en el entorno
+    // de la sesión: el de la config y el del binario `ant` (login web, sólo pruebas).
+    assert!(directives().contains(&"UnsetEnvironment=VASAK_CONFIG_PATH VASAK_ANT_BIN"));
 }

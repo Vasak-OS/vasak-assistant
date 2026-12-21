@@ -139,7 +139,6 @@ impl State {
         &self,
         api_key: Option<String>,
         key_base_url: Option<String>,
-        auth_method: Option<AuthMethod>,
     ) -> Option<Arc<dyn ModelBackend>> {
         let Resolved::Ready {
             selection,
@@ -168,10 +167,13 @@ impl State {
                 ))
             }
             BackendKind::Anthropic => {
-                // El login web lo elige el demonio en el sobre (`None` = demonio viejo
-                // = clave, el comportamiento previo). El token no viaja en el sobre: lo
-                // obtiene el broker de su propia fuente (`ant`).
-                match auth_method.unwrap_or(AuthMethod::ApiKey) {
+                // El método de autenticación lo decide la config PROPIA del broker
+                // (`selection.auth_method`, de su `provider.json` protegido), NO el
+                // sobre: `serve()` no autentica al peer del socket, así que un proceso
+                // del usuario podría mandar `auth_method: oauth` y lograr que el broker
+                // adjunte el token OAuth (credencial de la cuenta entera) a sus pedidos.
+                // El campo del sobre queda sólo por compat de wire y se ignora acá.
+                match selection.auth_method {
                     AuthMethod::Oauth => Arc::new(AnthropicBackend::new_oauth(
                         self.client.clone(),
                         selection.clone(),
@@ -201,7 +203,10 @@ impl State {
         api_key: Option<String>,
         key_base_url: Option<String>,
         provider: Option<String>,
-        auth_method: Option<AuthMethod>,
+        // El `auth_method` del sobre se recibe por compat de wire pero NO decide nada:
+        // el método lo fija la config propia del broker (`selection.auth_method`), que
+        // es la fuente confiable. Ver [`Self::backend`]. Se deja con `_` a propósito.
+        _auth_method: Option<AuthMethod>,
     ) -> BrokerResponse {
         // La habilidad web no pasa por ningún `ModelBackend`: sale por el cliente
         // HTTP del broker con su propia defensa (allowlist + SSRF). Se atiende acá,
@@ -259,7 +264,7 @@ impl State {
                 }
             }
         }
-        match self.backend(api_key, key_base_url, auth_method) {
+        match self.backend(api_key, key_base_url) {
             Some(backend) => dispatch(backend.as_ref(), request).await,
             None => {
                 let Resolved::Rejected(rejection) = &self.resolved else {
