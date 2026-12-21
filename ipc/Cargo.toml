@@ -24,6 +24,10 @@ tokio = { version = "1", features = ["io-util", "rt", "macros"] }
 url = "2"
 # Los directorios base XDG para la ruta de `vasak.conf`, como en el demonio.
 dirs = "6"
+# `openat(O_NOFOLLOW)`/`fstatat`: abrir config y estado sin seguir symlinks en
+# los componentes de la ruta (`pathsafe`, #51). Ya está en el grafo (lo trae el
+# demonio, entre otros); no suma ningún crate.
+libc = "0.2"
 # Una línea de aviso cuando `vasak.conf` no se puede leer (`read_settings`) y el
 # armado del registro que comparten el demonio y el broker (`logging`).
 tracing = "0.1"

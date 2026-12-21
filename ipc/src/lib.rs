@@ -21,6 +21,10 @@ pub mod config;
 // compartidos por el demonio y el broker con el mismo código.
 pub mod keyring;
 pub mod logging;
+// Abrir config y estado sin seguir symlinks en los componentes de la ruta, para
+// que un symlink plantado por una app confinada no redirija la lectura del
+// servicio fuera del árbol esperado (#51).
+pub mod pathsafe;
 pub mod wire;
 
 // Ayudantes de prueba compartidos (la captura del registro). Sólo con la bandera

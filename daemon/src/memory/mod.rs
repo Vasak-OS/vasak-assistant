@@ -71,6 +71,8 @@ use tokio::sync::{Mutex, Semaphore};
 use vasak_assistant_protocol::{Error, Memory as MemoryRecord, MemoryStatus, Message, Role};
 use zeroize::Zeroizing;
 
+use vasak_assistant_ipc::pathsafe;
+
 use crate::backend::ModelBackend;
 use crate::keyring::{MemoryKey, SecretSource, MEMORY_KEY_BYTES};
 use crate::logging::short_id;
@@ -130,6 +132,34 @@ pub fn memory_dir(
         None => state_dir?.join("vasak-assistant"),
     };
     base.is_absolute().then(|| base.join("memory"))
+}
+
+/// Si la carpeta de estado se alcanza desde el home sin atravesar ningún
+/// symlink (#51). La base la abre Grafeo por su cuenta —no por un fd ya
+/// validado—, así que lo que se puede hacer del lado del servicio es rechazar,
+/// al resolver la carpeta, un árbol con un symlink plantado por una app
+/// confinada (renombrar `~/.local/state` y dejarlo apuntando a un directorio
+/// suyo, para que la memoria se lea o se escriba en otro lado). Sólo se
+/// comprueba cuando la carpeta está bajo el home —en producción,
+/// `~/.local/state/vasak-assistant/memory`, que pone systemd—; una ruta fuera
+/// del home (una `STATE_DIRECTORY` a medida, las pruebas) se confía.
+fn state_tree_is_safe(dir: &Path) -> bool {
+    let Some(home) = dirs::home_dir() else {
+        return true;
+    };
+    let Ok(relative) = dir.strip_prefix(&home) else {
+        return true;
+    };
+    match pathsafe::verify_tree_beneath(&home, relative) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!(
+                "la carpeta de estado tiene un symlink en la ruta ({}): la memoria no se podrá encender",
+                error.kind()
+            );
+            false
+        }
+    }
 }
 
 pub struct Memory {
@@ -277,9 +307,12 @@ impl Memory {
 
     /// Con la carpeta del entorno del proceso.
     pub fn from_env(secrets: Arc<dyn SecretSource>) -> Self {
-        let dir = memory_dir(std::env::var_os("STATE_DIRECTORY"), dirs::state_dir());
+        let dir = memory_dir(std::env::var_os("STATE_DIRECTORY"), dirs::state_dir())
+            .filter(|dir| state_tree_is_safe(dir));
         if dir.is_none() {
-            tracing::warn!("no hay carpeta de estado absoluta: la memoria no se podrá encender");
+            tracing::warn!(
+                "no hay carpeta de estado absoluta y sin symlinks: la memoria no se podrá encender"
+            );
         }
         Self::new(dir, secrets)
     }
@@ -1186,7 +1219,17 @@ fn open_existing(path: &Path, key: &[u8; MEMORY_KEY_BYTES]) -> Result<GrafeoDB, 
         return Err("hay restos de una migración".to_owned());
     }
     let mut header = [0u8; HEADER_PREFIX_BYTES];
-    std::fs::File::open(path)
+    // La base se abre sin seguir un symlink en su último componente: una app
+    // confinada no puede dejar `memory/lince.grafeo` apuntando a otro archivo
+    // (#51). Los directorios de arriba ya los verificó `state_tree_is_safe` al
+    // resolver la carpeta.
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("{} no tiene carpeta", path.display()))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| format!("{} no tiene nombre", path.display()))?;
+    pathsafe::open_read_beneath(parent, Path::new(name))
         .and_then(|mut file| std::io::Read::read_exact(&mut file, &mut header))
         .map_err(io_error(path))?;
     if !is_encrypted_header(&header) {
@@ -4707,5 +4750,88 @@ mod stale_epoch_tests {
 
         assert!(memory.in_flight.lock().is_none());
         assert!(memory.recall("mate", true).await.is_some());
+    }
+}
+
+/// La carpeta de estado y la base sin symlinks en la ruta (#51).
+#[cfg(test)]
+mod symlink_tests {
+    use super::*;
+    use crate::test_support::{TempDir, HOME_LOCK};
+    use std::os::unix::fs::symlink;
+
+    fn with_home<T>(home: &Path, body: impl FnOnce() -> T) -> T {
+        let _guard = HOME_LOCK.lock();
+        let old = std::env::var_os("HOME");
+        std::env::set_var("HOME", home);
+        let out = body();
+        match old {
+            Some(v) => std::env::set_var("HOME", v),
+            None => std::env::remove_var("HOME"),
+        }
+        out
+    }
+
+    #[test]
+    fn una_carpeta_de_estado_bajo_el_home_sin_symlinks_es_segura() {
+        let tmp = TempDir::new();
+        let dir = tmp.path().join(".local/state/vasak-assistant/memory");
+        std::fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        // La carpeta `memory` todavía no existe: es válido, se creará adentro.
+        assert!(with_home(tmp.path(), || state_tree_is_safe(&dir)));
+    }
+
+    #[test]
+    fn un_symlink_en_el_arbol_de_estado_deja_la_memoria_no_disponible() {
+        let tmp = TempDir::new();
+        let attacker = tmp.path().join("atacante/state");
+        std::fs::create_dir_all(attacker.join("vasak-assistant")).unwrap();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        symlink(&attacker, home.join(".local/state")).unwrap();
+        let dir = home.join(".local/state/vasak-assistant/memory");
+
+        assert!(!with_home(&home, || state_tree_is_safe(&dir)));
+    }
+
+    #[test]
+    fn una_carpeta_de_estado_fuera_del_home_se_confia() {
+        let tmp = TempDir::new();
+        let home = tmp.path().join("home");
+        std::fs::create_dir_all(&home).unwrap();
+        let elsewhere = TempDir::new();
+        let real = elsewhere.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = elsewhere.path().join("enlace");
+        symlink(&real, &link).unwrap();
+
+        assert!(with_home(&home, || state_tree_is_safe(
+            &link.join("memory")
+        )));
+    }
+
+    #[test]
+    fn una_base_que_es_un_symlink_no_se_abre() {
+        let tmp = TempDir::new();
+        std::fs::create_dir_all(tmp.memory_dir()).unwrap();
+        let target = tmp.path().join("ajena.grafeo");
+        // Con una cabecera de base cifrada válida: si se siguiera el symlink,
+        // pasaría el chequeo de cabecera y el error sería otro.
+        let mut header = b"GRAF".to_vec();
+        header.extend(3u32.to_le_bytes());
+        header.extend(4096u32.to_le_bytes());
+        header.extend(1u32.to_le_bytes());
+        std::fs::write(&target, &header).unwrap();
+        let path = tmp.memory_dir().join(DB_FILE);
+        symlink(&target, &path).unwrap();
+
+        let Err(error) = open_existing(&path, &[7u8; MEMORY_KEY_BYTES]) else {
+            panic!("tenía que rechazarse");
+        };
+        // Falló al abrir el archivo (`<ruta>: <tipo de error>`), no más adelante.
+        assert!(
+            error.starts_with(&format!("{}: ", path.display())),
+            "{error}"
+        );
     }
 }

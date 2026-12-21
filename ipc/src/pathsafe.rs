@@ -1,0 +1,325 @@
+//! Abrir archivos de configuración y estado sin seguir symlinks en los
+//! componentes de la ruta.
+//!
+//! Una aplicación confinada que comparte el `uid` de la persona (una AppImage,
+//! por ejemplo) puede plantar un symlink un nivel por encima de los archivos del
+//! servicio —renombrar `~/.config` y dejarlo apuntando a un directorio suyo— para
+//! que, al próximo arranque, el servicio lea su `vasak.conf` (con `allow_remote`
+//! y una URL propias) en vez del de la persona. El perfil AppArmor no puede
+//! cerrar ese hueco sin negar escribir directorios que las apps legítimas usan;
+//! el cierre es del lado del servicio (#51).
+//!
+//! Como el atacante corre con el mismo `uid`, comprobar el dueño no alcanza por
+//! sí solo: la defensa es **no seguir ningún symlink** en la ruta. Se abre cada
+//! componente con `openat(O_NOFOLLOW)` a partir del descriptor del componente
+//! anterior, de modo que un symlink plantado falla con `ELOOP` en vez de
+//! redirigir la lectura. La raíz de confianza (`base`: el home, que el atacante
+//! no puede renombrar porque no escribe en `/home`) sí se abre siguiendo
+//! symlinks; sólo se verifican los componentes *por debajo* de ella.
+
+use std::ffi::{CString, OsStr};
+use std::fs::File;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path};
+
+/// Los componentes normales de una ruta relativa (sin `..`, `.`, raíz ni
+/// prefijo). Un `..` podría escapar del árbol de confianza; `.` no aporta y
+/// confunde el recorrido. Una ruta vacía también es un error.
+fn normal_components(relative: &Path) -> io::Result<Vec<&OsStr>> {
+    let mut out = Vec::new();
+    for component in relative.components() {
+        match component {
+            Component::Normal(name) => out.push(name),
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "la ruta relativa sólo puede tener nombres normales",
+                ))
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la ruta relativa está vacía",
+        ));
+    }
+    Ok(out)
+}
+
+fn to_cstring(name: &OsStr) -> io::Result<CString> {
+    CString::new(name.as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "el nombre tiene un byte nulo"))
+}
+
+/// Abre `base` como directorio, siguiendo symlinks: es la raíz de confianza.
+fn open_base_dir(base: &Path) -> io::Result<OwnedFd> {
+    let path = CString::new(base.as_os_str().as_bytes()).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "la ruta base tiene un byte nulo",
+        )
+    })?;
+    // SAFETY: `path` apunta a una cadena C válida con terminador nulo.
+    let fd = unsafe {
+        libc::open(
+            path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido; tomamos su propiedad.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Abre un componente intermedio como directorio sin seguir symlinks: si es un
+/// symlink, `O_NOFOLLOW` hace fallar `openat` con `ELOOP`.
+fn open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let c = to_cstring(name)?;
+    // SAFETY: `parent` es un fd de directorio válido; `c` es una cadena C válida.
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido; tomamos su propiedad.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd) })
+}
+
+/// Abre el fd de directorio del que cuelga el último componente de `relative`,
+/// recorriendo los intermedios sin seguir symlinks.
+fn walk_to_parent<'a>(base: &Path, relative: &'a Path) -> io::Result<(OwnedFd, &'a OsStr)> {
+    let components = normal_components(relative)?;
+    let (last, dirs) = components.split_last().expect("hay al menos un componente");
+    let mut dir = open_base_dir(base)?;
+    for name in dirs {
+        dir = open_dir_component(&dir, name)?;
+    }
+    Ok((dir, last))
+}
+
+/// Abre `base`/`relative` para lectura rechazando que cualquier componente de
+/// `relative` sea un symlink. `base` es la raíz de confianza (se sigue). El
+/// archivo final tiene que ser un archivo común del `uid` efectivo.
+pub fn open_read_beneath(base: &Path, relative: &Path) -> io::Result<File> {
+    let (dir, file_name) = walk_to_parent(base, relative)?;
+    let c = to_cstring(file_name)?;
+    // SAFETY: `dir` es un fd de directorio válido; `c` es una cadena C válida.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido; tomamos su propiedad.
+    let file = unsafe { File::from_raw_fd(fd) };
+
+    let metadata = file.metadata()?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "no es un archivo común",
+        ));
+    }
+    // SAFETY: `geteuid` no tiene precondiciones y no falla.
+    let euid = unsafe { libc::geteuid() };
+    if metadata.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "el archivo no es del usuario",
+        ));
+    }
+    Ok(file)
+}
+
+/// Verifica que ningún componente de `relative` bajo `base` sea un symlink, sin
+/// abrir el último para lectura: para cuando otra biblioteca abre la ruta por su
+/// cuenta (la base de la memoria la abre Grafeo). Recorre los directorios
+/// intermedios con `O_NOFOLLOW` —tienen que existir— y mira el último con
+/// `fstatat(AT_SYMLINK_NOFOLLOW)`. Que el último todavía no exista es válido: se
+/// creará bajo un árbol ya verificado.
+pub fn verify_tree_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+    let (dir, last) = walk_to_parent(base, relative)?;
+    let c = to_cstring(last)?;
+    // SAFETY: `stat` es un buffer del tipo correcto que `fstatat` rellena.
+    let mut stat: libc::stat = unsafe { std::mem::zeroed() };
+    // SAFETY: `dir` es un fd de directorio válido; `c` es una cadena C válida;
+    // `stat` apunta a memoria propia del tamaño correcto.
+    let rc = unsafe {
+        libc::fstatat(
+            dir.as_raw_fd(),
+            c.as_ptr(),
+            &mut stat,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::NotFound {
+            return Ok(());
+        }
+        return Err(error);
+    }
+    if (stat.st_mode & libc::S_IFMT) == libc::S_IFLNK {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "el último componente es un symlink",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::os::unix::fs::symlink;
+    use std::path::PathBuf;
+
+    struct Tmp(PathBuf);
+    impl Tmp {
+        fn new() -> Self {
+            let p = std::env::temp_dir().join(format!("vasak-pathsafe-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&p).unwrap();
+            Self(p)
+        }
+    }
+    impl Drop for Tmp {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read(mut file: File) -> String {
+        let mut s = String::new();
+        file.read_to_string(&mut s).unwrap();
+        s
+    }
+
+    #[test]
+    fn un_archivo_comun_se_abre_y_se_lee() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("a/b")).unwrap();
+        std::fs::write(t.0.join("a/b/c.conf"), "hola").unwrap();
+        let file = open_read_beneath(&t.0, Path::new("a/b/c.conf")).unwrap();
+        assert_eq!(read(file), "hola");
+    }
+
+    #[test]
+    fn la_base_si_se_sigue_aunque_sea_un_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("real")).unwrap();
+        std::fs::write(t.0.join("real/x"), "ok").unwrap();
+        symlink(t.0.join("real"), t.0.join("home")).unwrap();
+        let file = open_read_beneath(&t.0.join("home"), Path::new("x")).unwrap();
+        assert_eq!(read(file), "ok");
+    }
+
+    #[test]
+    fn un_componente_intermedio_symlink_se_rechaza() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("atacante/vasak")).unwrap();
+        std::fs::write(t.0.join("atacante/vasak/vasak.conf"), "malo").unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("atacante"), t.0.join("home/.config")).unwrap();
+        // Con `O_DIRECTORY | O_NOFOLLOW` Linux da `ENOTDIR` (no `ELOOP`): lo que
+        // importa es que falle.
+        assert!(
+            open_read_beneath(&t.0.join("home"), Path::new(".config/vasak/vasak.conf")).is_err()
+        );
+    }
+
+    #[test]
+    fn un_archivo_alcanzable_solo_por_un_directorio_symlink_no_se_lee() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("afuera")).unwrap();
+        std::fs::write(t.0.join("afuera/secreto"), "no").unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("afuera"), t.0.join("home/dir")).unwrap();
+        assert!(open_read_beneath(&t.0.join("home"), Path::new("dir/secreto")).is_err());
+    }
+
+    #[test]
+    fn el_archivo_final_symlink_se_rechaza() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("real"), "x").unwrap();
+        symlink(t.0.join("real"), t.0.join("enlace")).unwrap();
+        let error = open_read_beneath(&t.0, Path::new("enlace")).unwrap_err();
+        assert_eq!(error.raw_os_error(), Some(libc::ELOOP));
+    }
+
+    #[test]
+    fn un_directorio_como_archivo_final_se_rechaza() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("d")).unwrap();
+        assert!(open_read_beneath(&t.0, Path::new("d")).is_err());
+    }
+
+    #[test]
+    fn las_rutas_con_punto_punto_punto_o_vacias_se_rechazan() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("f"), "x").unwrap();
+        for bad in ["../f", "a/../f", "./f", "", "/f"] {
+            let error = open_read_beneath(&t.0, Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+            assert!(
+                verify_tree_beneath(&t.0, Path::new(bad)).is_err(),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn verificar_pasa_si_el_ultimo_componente_no_existe_todavia() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("a")).unwrap();
+        verify_tree_beneath(&t.0, Path::new("a/nuevo")).unwrap();
+    }
+
+    #[test]
+    fn verificar_pasa_con_un_ultimo_componente_real() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("a/b")).unwrap();
+        verify_tree_beneath(&t.0, Path::new("a/b")).unwrap();
+    }
+
+    #[test]
+    fn verificar_falla_si_el_ultimo_componente_es_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("a")).unwrap();
+        std::fs::create_dir_all(t.0.join("otro")).unwrap();
+        symlink(t.0.join("otro"), t.0.join("a/b")).unwrap();
+        assert!(verify_tree_beneath(&t.0, Path::new("a/b")).is_err());
+    }
+
+    #[test]
+    fn verificar_falla_si_un_intermedio_es_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("otro/b")).unwrap();
+        symlink(t.0.join("otro"), t.0.join("a")).unwrap();
+        assert!(verify_tree_beneath(&t.0, Path::new("a/b/c")).is_err());
+    }
+
+    #[test]
+    fn verificar_falla_si_un_intermedio_no_existe() {
+        let t = Tmp::new();
+        assert!(verify_tree_beneath(&t.0, Path::new("falta/b")).is_err());
+    }
+
+    // Sin prueba: "el archivo es de otro uid" (`PermissionDenied`). Hace falta
+    // otro uid real para crearlo; un `chown` no se puede sin privilegios.
+}
