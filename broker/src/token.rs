@@ -106,3 +106,7 @@ impl TokenSource for AntTokenSource {
         })
     }
 }
+
+#[cfg(test)]
+#[path = "token_tests.rs"]
+mod tests;

@@ -1263,6 +1263,43 @@ mod tests {
     }
 
     #[test]
+    fn el_login_web_se_lee_de_provider_json() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"anthropic","model":"m","auth_method":"oauth","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.auth_method, AuthMethod::Oauth);
+        assert_eq!(
+            select_backend(&read).unwrap().auth_method,
+            AuthMethod::Oauth
+        );
+    }
+
+    #[test]
+    fn el_login_web_no_se_puede_pedir_desde_vasak_conf() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"anthropic","auth_method":"oauth"}}"#,
+        )
+        .unwrap();
+        let state = root.join("estado-vacio");
+        std::fs::create_dir_all(&state).unwrap();
+        let read = with_env(Some(&state), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.auth_method, AuthMethod::ApiKey);
+    }
+
+    #[test]
     fn el_proveedor_de_vasak_conf_se_ignora_y_queda_local() {
         let root = temp_root();
         let conf = root.join("vasak.conf");

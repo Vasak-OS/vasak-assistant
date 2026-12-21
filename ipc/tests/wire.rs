@@ -249,3 +249,42 @@ fn el_sobre_con_proveedor_lo_lleva_y_sin_proveedor_no_lo_serializa() {
         serde_json::from_value(serde_json::to_value(&envelope).unwrap()).unwrap();
     assert_eq!(sin.provider, None);
 }
+
+#[test]
+fn el_sobre_con_login_web_hace_ida_y_vuelta_por_serde() {
+    use vasak_assistant_ipc::config::AuthMethod;
+    let envelope = BrokerEnvelope {
+        api_key: None,
+        key_base_url: Some("https://api.anthropic.com/v1/".into()),
+        provider: Some("anthropic".into()),
+        auth_method: Some(AuthMethod::Oauth),
+        request: BrokerRequest::Models,
+    };
+    let json = serde_json::to_string(&envelope).unwrap();
+    assert!(json.contains(r#""auth_method":"oauth""#), "{json}");
+    let back: BrokerEnvelope = serde_json::from_str(&json).unwrap();
+    assert_eq!(back.auth_method, Some(AuthMethod::Oauth));
+    assert_eq!(back.api_key, None);
+    assert_eq!(back.request, BrokerRequest::Models);
+}
+
+#[test]
+fn un_sobre_de_un_demonio_viejo_sin_auth_method_se_lee_como_clave() {
+    let old = r#"{"api_key":"sk-x","key_base_url":null,"request":"Models"}"#;
+    let envelope: BrokerEnvelope = serde_json::from_str(old).unwrap();
+    assert_eq!(envelope.auth_method, None);
+    assert_eq!(envelope.api_key.as_deref(), Some("sk-x"));
+}
+
+#[test]
+fn el_sobre_sin_auth_method_no_lo_serializa() {
+    let envelope = BrokerEnvelope {
+        api_key: Some("sk-x".into()),
+        key_base_url: None,
+        provider: None,
+        auth_method: None,
+        request: BrokerRequest::Models,
+    };
+    let json = serde_json::to_string(&envelope).unwrap();
+    assert!(!json.contains("auth_method"), "{json}");
+}

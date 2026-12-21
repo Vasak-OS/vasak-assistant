@@ -1,0 +1,284 @@
+//! El login web (OAuth) en el broker: con qué cabecera sale el pedido a Anthropic
+//! según el método del sobre, y que el token nunca se filtra. La fuente del token
+//! es de mentira (no se spawnea `ant`) y el «modelo» es un servidor en 127.0.0.1.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
+use vasak_assistant_ipc::{BackendError, BoxFuture, BrokerRequest, BrokerResponse};
+
+use super::*;
+use crate::anthropic::AnthropicProvider;
+use crate::backend::Provider;
+use crate::keyring::ApiKey;
+use crate::test_support::{
+    api_server, capture_logs, client, local_selection, user_message, FakeServer, Reply,
+};
+
+const MODELS: &str = r#"{"data":[{"id":"claude-a"}]}"#;
+const MESSAGE: &str = r#"{"content":[{"type":"text","text":"Hola, soy Lince."}]}"#;
+const TOKEN: &str = "sk-ant-oat-TOKEN-DE-PRUEBA";
+
+/// Una fuente de token fija que cuenta cuántas veces le preguntaron.
+struct FakeTokens {
+    token: Option<&'static str>,
+    asked: AtomicUsize,
+}
+
+impl FakeTokens {
+    fn new(token: Option<&'static str>) -> Arc<Self> {
+        Arc::new(Self {
+            token,
+            asked: AtomicUsize::new(0),
+        })
+    }
+
+    fn asked(&self) -> usize {
+        self.asked.load(Ordering::SeqCst)
+    }
+}
+
+impl TokenSource for FakeTokens {
+    fn access_token(&self) -> BoxFuture<'_, Option<ApiKey>> {
+        self.asked.fetch_add(1, Ordering::SeqCst);
+        let token = self.token.and_then(|token| ApiKey::parse(token.as_bytes()));
+        Box::pin(async move { token })
+    }
+}
+
+fn state_for(backend: &str, server: &FakeServer, tokens: &Arc<FakeTokens>) -> State {
+    let selection = local_selection(backend, &server.url("/v1"), Some("claude-a"));
+    State::from_resolved(
+        client(),
+        Resolved::Ready {
+            selection,
+            allow_remote: false,
+        },
+    )
+    .with_token_source(tokens.clone())
+}
+
+fn base_of(server: &FakeServer) -> String {
+    crate::config::normalize_url(&server.url("/v1"))
+        .unwrap()
+        .to_string()
+}
+
+fn chat() -> BrokerRequest {
+    BrokerRequest::Chat {
+        messages: vec![user_message("hola")],
+    }
+}
+
+fn header_of(server: &FakeServer, name: &str) -> Vec<Option<String>> {
+    server
+        .captured()
+        .iter()
+        .map(|pedido| pedido.header(name).map(str::to_owned))
+        .collect()
+}
+
+#[tokio::test]
+async fn con_oauth_el_pedido_a_messages_lleva_bearer_y_no_x_api_key() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("anthropic", &server, &tokens);
+
+    let response = state
+        .handle(
+            chat(),
+            None,
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    assert_eq!(
+        response,
+        BrokerResponse::Text(Ok("Hola, soy Lince.".into()))
+    );
+    let sent = server.captured();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].path, "/v1/messages");
+    assert_eq!(
+        sent[0].header("authorization"),
+        Some(&*format!("Bearer {TOKEN}"))
+    );
+    assert_eq!(sent[0].header("x-api-key"), None);
+    assert_eq!(sent[0].header("anthropic-version"), Some("2023-06-01"));
+    assert_eq!(tokens.asked(), 1);
+}
+
+#[tokio::test]
+async fn con_oauth_tambien_la_lista_de_modelos_sale_con_bearer() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("anthropic", &server, &tokens);
+
+    state
+        .handle(
+            BrokerRequest::Models,
+            None,
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    assert_eq!(
+        header_of(&server, "authorization"),
+        [Some(format!("Bearer {TOKEN}"))]
+    );
+    assert_eq!(header_of(&server, "x-api-key"), [None]);
+}
+
+#[tokio::test]
+async fn con_oauth_una_clave_que_viaje_en_el_sobre_se_ignora() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("anthropic", &server, &tokens);
+
+    state
+        .handle(
+            chat(),
+            Some("sk-ant-del-sobre".into()),
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    let sent = &server.captured()[0];
+    assert_eq!(
+        sent.header("authorization"),
+        Some(&*format!("Bearer {TOKEN}"))
+    );
+    assert_eq!(sent.header("x-api-key"), None);
+}
+
+#[tokio::test]
+async fn con_api_key_el_pedido_sigue_con_x_api_key_y_sin_authorization() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("anthropic", &server, &tokens);
+
+    // Explícito y también `None` (un demonio viejo): las dos van por la clave.
+    for auth_method in [Some(AuthMethod::ApiKey), None] {
+        state
+            .handle(
+                chat(),
+                Some("sk-ant-clave".into()),
+                Some(base_of(&server)),
+                None,
+                auth_method,
+            )
+            .await;
+    }
+
+    assert_eq!(
+        header_of(&server, "x-api-key"),
+        [
+            Some("sk-ant-clave".to_owned()),
+            Some("sk-ant-clave".to_owned())
+        ]
+    );
+    assert_eq!(header_of(&server, "authorization"), [None, None]);
+    assert_eq!(
+        tokens.asked(),
+        0,
+        "con clave no se consulta la fuente del token"
+    );
+}
+
+#[tokio::test]
+async fn el_login_web_no_cambia_como_se_le_habla_a_openai() {
+    let server = FakeServer::start(|_| {
+        Reply::json(r#"{"choices":[{"message":{"role":"assistant","content":"hola"}}]}"#)
+    })
+    .await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    let state = state_for("openai", &server, &tokens);
+
+    state
+        .handle(
+            chat(),
+            Some("sk-openai".into()),
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    assert_eq!(
+        header_of(&server, "authorization"),
+        [Some("Bearer sk-openai".to_owned())]
+    );
+    assert_eq!(tokens.asked(), 0, "OpenAI no usa el token del login web");
+}
+
+#[tokio::test]
+async fn con_oauth_y_sin_sesion_el_pedido_sale_sin_credencial_y_se_informa_no_disponible() {
+    let server = FakeServer::start(|_| Reply::status(401)).await;
+    let tokens = FakeTokens::new(None);
+    let state = state_for("anthropic", &server, &tokens);
+
+    let response = state
+        .handle(
+            chat(),
+            None,
+            Some(base_of(&server)),
+            None,
+            Some(AuthMethod::Oauth),
+        )
+        .await;
+
+    assert_eq!(header_of(&server, "authorization"), [None]);
+    assert_eq!(header_of(&server, "x-api-key"), [None]);
+    let BrokerResponse::Text(Err(BackendError::Unavailable(reason))) = response else {
+        panic!("se esperaba «no disponible», llegó {response:?}");
+    };
+    assert!(reason.contains("ant auth login"), "{reason}");
+}
+
+#[tokio::test]
+async fn el_token_no_aparece_en_el_error_ni_en_el_debug_ni_en_el_registro() {
+    let (log, _guard) = capture_logs();
+    for status in [401, 403, 500] {
+        let server = FakeServer::start(move |_| Reply::status(status)).await;
+        let tokens = FakeTokens::new(Some(TOKEN));
+        let state = state_for("anthropic", &server, &tokens);
+
+        let response = state
+            .handle(
+                chat(),
+                None,
+                Some(base_of(&server)),
+                None,
+                Some(AuthMethod::Oauth),
+            )
+            .await;
+
+        assert!(
+            matches!(&response, BrokerResponse::Text(Err(_))),
+            "{status}: {response:?}"
+        );
+        let shown = format!("{response:?}");
+        assert!(!shown.contains("TOKEN-DE-PRUEBA"), "{status}: {shown}");
+    }
+    assert!(!log.text().contains("TOKEN-DE-PRUEBA"), "{}", log.text());
+}
+
+#[test]
+fn la_cabecera_del_token_va_marcada_como_sensible_y_no_sale_en_el_debug_del_pedido() {
+    let request = AnthropicProvider
+        .authorize(
+            client().post("http://127.0.0.1:9/v1/messages"),
+            Some(TOKEN),
+            AuthMethod::Oauth,
+        )
+        .build()
+        .unwrap();
+    let shown = format!("{request:?}");
+    assert!(!shown.contains("TOKEN-DE-PRUEBA"), "{shown}");
+}

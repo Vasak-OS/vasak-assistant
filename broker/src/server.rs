@@ -390,3 +390,7 @@ pub async fn run(listener: UnixListener, state: Arc<State>) -> std::io::Result<(
 #[cfg(test)]
 #[path = "server_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "server_oauth_tests.rs"]
+mod oauth_tests;
