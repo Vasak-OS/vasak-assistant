@@ -33,9 +33,22 @@ Restart=on-failure
 # omisión, dicho explícito.
 StandardError=journal
 RestartSec=3
-# El backend se elige en la sección `assistant` de ~/.config/vasak/vasak.conf
-# (ver el README); la clave de un proveedor, en el llavero. Ninguna de las dos
-# cosas va acá.
+# El proveedor remoto (backend, URL, modelo, allow_remote) se elige en
+# ~/.local/state/vasak-assistant/provider.json —la carpeta que crea
+# `StateDirectory=`, que las apps confinadas no pueden escribir—; las decisiones
+# finas de compartir datos, en la sección `assistant` de ~/.config/vasak/vasak.conf
+# (ver el README); la clave de un proveedor, en el llavero. Nada de eso va acá.
+#
+# `VASAK_CONFIG_PATH` pisa la ruta de vasak.conf y es un override de confianza
+# (lo fija este unit o las pruebas). La unidad de producción NO lo usa, así que se
+# borra del entorno heredado: una app confinada podría dejar un
+# ~/.config/environment.d/90-*.conf con `VASAK_CONFIG_PATH=/ruta/atacante` que el
+# gestor de usuario mete en el entorno de la sesión, y el servicio heredaría el
+# override al login (mismo impacto que #51). El perfil AppArmor ya niega escribir
+# environment.d; esto lo cierra también del lado del servicio. Si algún día la
+# unidad necesitara el override, un drop-in con `UnsetEnvironment=` vacío (que
+# reinicia la lista) y luego `Environment=VASAK_CONFIG_PATH=...` lo restablece.
+UnsetEnvironment=VASAK_CONFIG_PATH
 
 # El servicio conversa (las conversaciones viven en memoria), lee `vasak.conf`
 # y las claves del llavero, habla con un único servidor de modelo y, si la
