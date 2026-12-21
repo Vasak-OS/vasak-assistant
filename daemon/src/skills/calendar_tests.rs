@@ -376,6 +376,32 @@ async fn un_dia_bisiesto_valido_se_acepta() {
 }
 
 #[tokio::test]
+async fn un_mes_fuera_de_rango_o_un_siglo_no_bisiesto_se_rechazan() {
+    let (skill, log, _server) = store().await;
+    let casos = [
+        // Mes 13 y mes 00: fuera de 1–12.
+        "2026-13-01",
+        "2026-00-10",
+        // 1900 es divisible por 100 y no por 400: no es bisiesto.
+        "1900-02-29",
+    ];
+    for fecha in casos {
+        let mut args = event_args();
+        args["start"] = json!(fecha);
+        args["all_day"] = json!(true);
+        let result = prepare(&skill, args).await;
+        assert!(matches!(result, Err(Error::InvalidArgs(_))), "{fecha}");
+    }
+    // 2000 es divisible por 400: sí es bisiesto.
+    let mut args = event_args();
+    args["start"] = json!("2000-02-29");
+    args["end"] = json!("2000-03-01");
+    args["all_day"] = json!(true);
+    let payload = put_payload(&skill, &log, args).await;
+    assert_eq!(payload["start"]["value"], "20000229");
+}
+
+#[tokio::test]
 async fn la_fraccion_de_segundo_de_la_hora_utc_se_recorta() {
     let (skill, log, _server) = store().await;
     let mut args = event_args();
@@ -542,7 +568,7 @@ async fn un_status_desconocido_es_invalid_args_y_no_deja_accion() {
     let (skill, log, _server) = store().await;
     // Control: sin el campo malo los mismos argumentos sí se preparan, así el
     // error de abajo es de la validación y no de otra cosa.
-    prepare_task(&skill, task_args()).await.unwrap();
+    let (_action, _execute) = prepare_task(&skill, task_args()).await.unwrap();
     for status in ["DONE", "needs-action", "pendiente"] {
         let mut args = task_args();
         args["status"] = json!(status);
@@ -568,7 +594,7 @@ async fn una_priority_fuera_de_rango_o_no_entera_es_invalid_args() {
     let (skill, log, _server) = store().await;
     // Control: sin el campo malo los mismos argumentos sí se preparan, así el
     // error de abajo es de la validación y no de otra cosa.
-    prepare_task(&skill, task_args()).await.unwrap();
+    let (_action, _execute) = prepare_task(&skill, task_args()).await.unwrap();
     for priority in [json!(10), json!(-1), json!(2.5), json!("alta"), json!(true)] {
         let mut args = task_args();
         args["priority"] = priority.clone();
@@ -594,7 +620,7 @@ async fn create_task_sin_argumentos_obligatorios_es_invalid_args() {
     let (skill, _log, _server) = store().await;
     // Control: sin el campo malo los mismos argumentos sí se preparan, así el
     // error de abajo es de la validación y no de otra cosa.
-    prepare_task(&skill, task_args()).await.unwrap();
+    let (_action, _execute) = prepare_task(&skill, task_args()).await.unwrap();
     for campo in ["account_id", "calendar_id", "summary"] {
         let mut args = task_args();
         args.as_object_mut().unwrap().remove(campo);

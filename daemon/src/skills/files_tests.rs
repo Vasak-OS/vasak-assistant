@@ -476,7 +476,7 @@ fn is_rejected(outcome: Result<ToolOutcome, Error>) -> bool {
 async fn assert_move_works(skill: &FilesSkill, t: &Tree) {
     let from = t.write("root/control-origen.txt", "c");
     let to = t.root.join("control-destino.txt");
-    pending(propose_move(skill, &from, &to).await);
+    let (_action, _execute) = pending(propose_move(skill, &from, &to).await);
 }
 
 #[test]

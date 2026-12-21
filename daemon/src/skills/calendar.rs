@@ -408,7 +408,7 @@ fn parse_date(s: &str) -> Option<(u16, u8, u8)> {
     let y: u16 = two_or_four_digits(&s[0..4])?;
     let m: u8 = two_or_four_digits(&s[5..7])? as u8;
     let d: u8 = two_or_four_digits(&s[8..10])? as u8;
-    if m < 1 || m > 12 || d < 1 || d > days_in_month(y, m) {
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
     Some((y, m, d))
@@ -445,7 +445,7 @@ fn days_in_month(y: u16, m: u8) -> u8 {
     match m {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
         4 | 6 | 9 | 11 => 30,
-        2 if (y % 4 == 0 && y % 100 != 0) || y % 400 == 0 => 29,
+        2 if (y.is_multiple_of(4) && !y.is_multiple_of(100)) || y.is_multiple_of(400) => 29,
         2 => 28,
         _ => 0,
     }
