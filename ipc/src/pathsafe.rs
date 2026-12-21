@@ -265,11 +265,16 @@ mod tests {
         std::fs::write(t.0.join("atacante/vasak/vasak.conf"), "malo").unwrap();
         std::fs::create_dir_all(t.0.join("home")).unwrap();
         symlink(t.0.join("atacante"), t.0.join("home/.config")).unwrap();
-        // Con `O_DIRECTORY | O_NOFOLLOW` Linux da `ENOTDIR` (no `ELOOP`): lo que
-        // importa es que falle.
-        assert!(
-            open_read_beneath(&t.0.join("home"), Path::new(".config/vasak/vasak.conf")).is_err()
-        );
+        // Con `O_DIRECTORY | O_NOFOLLOW` Linux da `ENOTDIR` (no `ELOOP`) para un
+        // symlink intermedio. Se acepta cualquiera de los dos para no atarse al
+        // kernel, pero se comprueba que falle por no seguir el symlink, no por
+        // otra causa (permisos, ruta mal formada).
+        let error = open_read_beneath(&t.0.join("home"), Path::new(".config/vasak/vasak.conf"))
+            .unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
     }
 
     #[test]
