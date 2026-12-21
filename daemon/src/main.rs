@@ -24,6 +24,7 @@ mod service;
 mod skills;
 #[cfg(test)]
 mod test_support;
+mod wiring;
 
 use std::sync::Arc;
 
@@ -33,16 +34,16 @@ use tokio::signal::unix::{signal, SignalKind};
 use tracing::{error, info, warn};
 use zbus::fdo::{RequestNameFlags, RequestNameReply};
 use zbus::names::BusName;
-use zbus::{connection, Connection};
+use zbus::Connection;
 
 use backend::{Limited, ModelBackend, RejectedBackend};
 use broker_client::BrokerClient;
 use conversations::Conversations;
-use keyring::SecretService;
 use memory::Memory;
 use service::AssistantService;
 use vasak_assistant_ipc::socket_path;
 use vasak_assistant_protocol::{SERVICE_NAME, SERVICE_PATH};
+use wiring::Wiring;
 
 /// El nombre tiene que quedar en nuestras manos. Con `DO_NOT_QUEUE` sólo somos
 /// dueños si la respuesta es `PrimaryOwner` (o `AlreadyOwner`, que también somos
@@ -74,9 +75,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // El llavero lo usan el cliente del broker (para leer la clave del proveedor
     // y pasarla en el sobre del IPC) y el servicio (para guardarla desde
     // Configuración).
-    let secrets = Arc::new(SecretService {
-        connection: Connection::session().await?,
-    });
+    //
+    // La conexión del cliente del llavero tiene que ser la MISMA que después
+    // toma el nombre `ar.net.vasak.os.Assistant`: la puerta del esquema
+    // protegido de vasak-keyring (`owns_name_and_executable`, vasak-keyring#55)
+    // sólo deja leer, crear y reemplazar esos ítems a la conexión que posee el
+    // nombre. Con una conexión aparte, tanto `SetProviderKey` como la lectura de
+    // la clave del proveedor y de la llave de memoria dan `AccessDenied`, aunque
+    // el ejecutable sea `/usr/bin/vasak-assistant`. Por eso se abre una sola
+    // conexión acá y se sirve el objeto sobre ella más abajo.
+    let wiring = Wiring::new(Connection::session().await?);
+    let secrets = wiring.secrets.clone();
     // El demonio ya no habla con el modelo por TCP: le pide al broker por el
     // socket. Lee la configuración sólo para `info()` (local según config) y para
     // saber por qué dirección leer la clave; el destino real lo arma el broker.
@@ -174,10 +183,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         mail,
     };
 
-    let connection = connection::Builder::session()?
-        .serve_at(SERVICE_PATH, service)?
-        .build()
-        .await?;
+    // Se sirve el objeto sobre la conexión que ya se usa como cliente del
+    // llavero (ver arriba), para que una sola conexión posea el nombre y hable
+    // con el llavero. zbus le da un object server a cualquier `Connection`.
+    wiring.serve(SERVICE_PATH, service).await?;
+    let connection = wiring.connection.clone();
     // Primero la suscripción y después el nombre: así no hay un cliente que
     // abra conversaciones y se vaya sin que nos enteremos.
     let mut departures = zbus::fdo::DBusProxy::new(&connection)
