@@ -689,3 +689,29 @@ async fn probe_es_falso_sin_raices_legibles_y_verdadero_con_una() {
             .await
     );
 }
+
+#[test]
+fn la_base_del_llavero_vasak_keyring_queda_fuera_de_alcance() {
+    let _guard = HOME_LOCK.lock();
+    let t = tree();
+    let home = t.root.join("home");
+    t.write(
+        "root/home/.local/share/vasak-keyring/keyring.db",
+        "secretos",
+    );
+    t.write("root/home/docs/a.txt", "hola");
+    let old = std::env::var_os("HOME");
+    std::env::set_var("HOME", &home);
+    // El home entero como raíz: sólo la denylist puede dejar afuera el llavero.
+    let skill = FilesSkill::new(vec![home.to_str().unwrap().into()]);
+    let keyring = home.join(".local/share/vasak-keyring/keyring.db");
+    let keyring_read = skill.within_scope(keyring.to_str().unwrap());
+    let docs_read = skill.within_scope(home.join("docs/a.txt").to_str().unwrap());
+    match old {
+        Some(v) => std::env::set_var("HOME", v),
+        None => std::env::remove_var("HOME"),
+    }
+    assert_eq!(keyring_read, None);
+    // Control: lo que no es del llavero sigue dentro del alcance.
+    assert!(docs_read.is_some());
+}
