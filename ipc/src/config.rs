@@ -1645,6 +1645,66 @@ mod tests {
     }
 
     #[test]
+    fn guardar_oauth_con_write_provider_y_releer_da_oauth() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::Oauth,
+        };
+        let (leido, texto) = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            (
+                read_provider(),
+                std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(leido, provider);
+        assert_eq!(leido.auth_method, AuthMethod::Oauth);
+        let value: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        assert_eq!(value["auth_method"], "oauth", "{texto}");
+    }
+
+    #[test]
+    fn con_api_key_por_omision_el_campo_no_se_escribe_y_se_relee_como_api_key() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::ApiKey,
+        };
+        let (leido, texto) = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            (
+                read_provider(),
+                std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!texto.contains("auth_method"), "{texto}");
+        assert_eq!(leido.auth_method, AuthMethod::ApiKey);
+    }
+
+    #[test]
+    fn un_provider_json_con_api_key_explicito_se_relee_como_api_key() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("provider.json"),
+            r#"{"backend":"anthropic","auth_method":"api_key","allow_remote":true}"#,
+        )
+        .unwrap();
+        let leido = with_state_dir(&dir, read_provider);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(leido.auth_method, AuthMethod::ApiKey);
+    }
+
+    #[test]
     fn write_provider_rechaza_un_remoto_invalido_y_no_deja_archivo() {
         let casos = [
             (

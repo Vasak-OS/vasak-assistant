@@ -6031,6 +6031,34 @@ mod provider_tests {
     }
 
     #[tokio::test]
+    async fn guardar_un_preset_por_set_provider_conserva_el_login_web_ya_elegido() {
+        let rig = rig(FixedLabel::none()).await;
+        std::fs::write(
+            rig.file(),
+            r#"{"backend":"anthropic","model":"claude-a","auth_method":"oauth","allow_remote":true}"#,
+        )
+        .unwrap();
+
+        // La firma D-Bus de `SetProvider` no trae `auth_method`.
+        rig.set("anthropic", "", "claude-b", true).await.unwrap();
+
+        let texto = rig.stored().unwrap();
+        let value: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        assert_eq!(value["auth_method"], "oauth", "{texto}");
+        assert_eq!(value["model"], "claude-b", "{texto}");
+    }
+
+    #[tokio::test]
+    async fn guardar_un_preset_sin_login_web_previo_no_escribe_auth_method() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set("openai", "https://api.openai.com/v1", "m", true)
+            .await
+            .unwrap();
+        let texto = rig.stored().unwrap();
+        assert!(!texto.contains("auth_method"), "{texto}");
+    }
+
+    #[tokio::test]
     async fn la_primera_set_provider_crea_la_carpeta_de_estado_que_faltaba() {
         let rig = rig(FixedLabel::none()).await;
         std::fs::remove_dir_all(rig.state.path()).unwrap();
