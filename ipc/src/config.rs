@@ -1787,4 +1787,39 @@ mod tests {
         assert_eq!(text, "dos");
         assert_eq!(entries, 1);
     }
+
+    #[test]
+    fn crear_la_carpeta_de_estado_no_sigue_un_symlink_plantado_y_no_crea_nada_en_el_destino() {
+        // Espejo de la lectura: `~/.local/state` es un symlink a una carpeta del
+        // atacante que NO tiene `vasak-assistant`. Ni se escribe ni se crea allá.
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(&atacante).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        let vacio = std::fs::read_dir(&atacante).unwrap().next().is_none();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(
+            vacio,
+            "no tenía que crear nada dentro del destino del symlink"
+        );
+    }
+
+    #[test]
+    fn crear_la_carpeta_de_estado_no_sigue_un_symlink_en_un_nivel_mas_arriba() {
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&atacante).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        let vacio = std::fs::read_dir(&atacante).unwrap().next().is_none();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err());
+        assert!(vacio);
+    }
 }

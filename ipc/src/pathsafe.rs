@@ -637,6 +637,49 @@ mod tests {
         assert_eq!(names(&t.0), ["f"]);
     }
 
+    #[test]
+    fn crear_carpetas_crea_los_intermedios_en_modo_0700_y_reutiliza_las_que_hay() {
+        let t = Tmp::new();
+        create_dir_beneath(&t.0, Path::new("a/b/c")).unwrap();
+        create_dir_beneath(&t.0, Path::new("a/b/c")).unwrap();
+        for dir in ["a", "a/b", "a/b/c"] {
+            let meta = std::fs::metadata(t.0.join(dir)).unwrap();
+            assert!(meta.is_dir(), "{dir}");
+            assert_eq!(meta.mode() & 0o777, 0o700, "{dir}");
+        }
+    }
+
+    #[test]
+    fn crear_carpetas_no_sigue_un_symlink_ni_crea_en_su_destino() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("atacante")).unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("atacante"), t.0.join("home/estado")).unwrap();
+        let error = create_dir_beneath(&t.0.join("home"), Path::new("estado/vasak")).unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
+        assert!(names(&t.0.join("atacante")).is_empty());
+    }
+
+    #[test]
+    fn crear_carpetas_rechaza_rutas_con_punto_punto_o_vacias() {
+        let t = Tmp::new();
+        for bad in ["../f", "a/../f", "./f", "", "/f"] {
+            let error = create_dir_beneath(&t.0, Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn crear_carpetas_donde_hay_un_archivo_comun_falla() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("f"), "x").unwrap();
+        assert!(create_dir_beneath(&t.0, Path::new("f/sub")).is_err());
+    }
+
     // Sin prueba: "el archivo es de otro uid" (`PermissionDenied`). Hace falta
     // otro uid real para crearlo; un `chown` no se puede sin privilegios.
 }
