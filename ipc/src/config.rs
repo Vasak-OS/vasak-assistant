@@ -451,23 +451,26 @@ pub fn write_provider(provider: &Provider) -> Result<(), String> {
 
 /// Escribe `content` en `path`, atómicamente y sin seguir symlinks cuando la
 /// ruta cuelga del home (una app confinada podría plantar un symlink un nivel más
-/// arriba, #51). Una ruta de confianza fuera del home (un `STATE_DIRECTORY` a
-/// medida, las pruebas) abre su carpeta tal cual —igual que la lectura la lee sin
-/// más—, y la escritura sigue siendo atómica.
+/// arriba, #51). La carpeta de estado puede no existir todavía en una sesión sin
+/// systemd (la ruta XDG `~/.local/state/vasak-assistant`): se crea en modo `0700`
+/// antes de escribir —en producción la crea systemd con `StateDirectory=`—. Bajo
+/// el home, tanto la creación como la escritura van **sin seguir symlinks** de
+/// punta a punta ([`crate::pathsafe`]). Una ruta de confianza fuera del home (un
+/// `STATE_DIRECTORY` a medida, las pruebas) crea y abre su carpeta tal cual
+/// —igual que la lectura la lee sin más—, y la escritura sigue siendo atómica.
 fn write_state_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
-    // La carpeta de estado puede no existir todavía en una sesión sin systemd
-    // (la ruta XDG `~/.local/state/vasak-assistant`): en producción la crea
-    // systemd con `StateDirectory=`, pero `write_beneath` exige que ya exista, así
-    // que se crea en modo 0700 (la carpeta propia del asistente, segura de crear).
-    // La escritura posterior sigue siendo atómica y sin seguir symlinks.
-    if let Some(parent) = path.parent() {
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
-    }
     match home_relative(path) {
-        Some((home, relative)) => crate::pathsafe::write_beneath(&home, &relative, content),
+        Some((home, relative)) => {
+            // La carpeta de estado se crea con el mismo criterio que la escritura:
+            // un symlink plantado un nivel más arriba hace fallar la creación en
+            // vez de redirigirla (#51).
+            if let Some(parent) = relative.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::pathsafe::create_dir_beneath(&home, parent)?;
+                }
+            }
+            crate::pathsafe::write_beneath(&home, &relative, content)
+        }
         None => {
             let parent = path.parent().ok_or_else(|| {
                 std::io::Error::new(
@@ -481,6 +484,11 @@ fn write_state_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
                     "la ruta de estado no tiene nombre de archivo",
                 )
             })?;
+            // Ruta de confianza: la carpeta se crea tal cual (0700).
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
             crate::pathsafe::write_beneath(parent, Path::new(name), content)
         }
     }

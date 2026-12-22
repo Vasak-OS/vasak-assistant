@@ -284,6 +284,41 @@ fn unlink_in_dir(dir: &OwnedFd, name: &CString) -> io::Result<()> {
     Ok(())
 }
 
+/// Crea `base`/`relative` como directorio —y los intermedios que falten— **sin
+/// seguir symlinks** en ningún componente de `relative`, en modo `0700`. `base`
+/// es la raíz de confianza (se sigue), igual que en [`open_read_beneath`] y
+/// [`write_beneath`]. Cada componente se crea con `mkdirat` y se reabre con
+/// `O_NOFOLLOW | O_DIRECTORY`: uno que ya exista como symlink hace fallar
+/// (`ENOTDIR`/`ELOOP`) en vez de seguirlo; uno que ya exista como directorio
+/// común se reutiliza. Cierra, del lado de la creación de la carpeta de estado,
+/// el mismo hueco que la lectura y la escritura ya cubren (#51).
+pub fn create_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+    let components = normal_components(relative)?;
+    let mut dir = open_base_dir(base)?;
+    for name in components {
+        dir = make_or_open_dir_component(&dir, name)?;
+    }
+    Ok(())
+}
+
+/// Crea `name` como subdirectorio de `parent` en modo `0700` y lo abre sin seguir
+/// symlinks; si ya existe, abre lo que haya (un symlink lo rechaza el `openat`
+/// con `O_NOFOLLOW`). Una carrera entre el `mkdirat` y el `openat` queda cubierta:
+/// se abre el componente resultante, que si es un symlink igual se rechaza.
+fn make_or_open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let c = to_cstring(name)?;
+    // SAFETY: `parent` es un fd de directorio válido; `c` es una cadena C válida.
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        // `EEXIST` no es error: ya está; se abre lo que haya (un symlink falla).
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    open_dir_component(parent, name)
+}
+
 /// Un nombre temporal en la misma carpeta que el archivo final: un punto
 /// inicial, el nombre, y un sufijo con el pid y el instante para no chocar con
 /// otra escritura en curso.
