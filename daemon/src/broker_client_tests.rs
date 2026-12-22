@@ -603,3 +603,34 @@ async fn has_oauth_session_con_login_web_sale_marcado_oauth_sin_clave_y_sin_toca
     assert_eq!(seen[0].api_key, None);
     assert_eq!(seen[0].auth_method, Some(AuthMethod::Oauth));
 }
+
+#[tokio::test]
+async fn has_oauth_session_con_clave_sale_sin_clave_y_sin_tocar_el_llavero() {
+    // El caso que no es login web: el llavero tiene clave, pero el pedido de sesión no
+    // la necesita (el broker lo atiende antes de resolver el backend).
+    for backend in ["anthropic", "openai"] {
+        let broker = FakeBrokerSocket::start(|_| BrokerResponse::OauthSession(false)).await;
+        let (client, secrets) = client_with_auth(
+            &broker.path,
+            backend,
+            AuthMethod::ApiKey,
+            Some("sk-del-llavero"),
+        );
+
+        assert!(!client.has_oauth_session().await);
+
+        assert!(
+            secrets.asked.lock().is_empty(),
+            "{backend}: se consultó el llavero"
+        );
+        let seen = broker.seen.lock();
+        assert_eq!(seen[0].request, BrokerRequest::HasOauthSession);
+        assert_eq!(seen[0].api_key, None, "{backend}");
+        // La dirección sí viaja, como en todo pedido.
+        assert_eq!(
+            seen[0].key_base_url.as_deref(),
+            Some("http://127.0.0.1:9/v1/"),
+            "{backend}"
+        );
+    }
+}
