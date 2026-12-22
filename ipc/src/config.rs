@@ -439,11 +439,26 @@ pub fn provider_as_settings(provider: &Provider) -> Settings {
 /// `systemctl --user restart vasak-assistant` para surtir efecto (lo dispara
 /// Configuración aparte). El motivo no repite secretos (una dirección con
 /// usuario o contraseña se rechaza sin echarla al texto).
+///
+/// La URL se guarda **normalizada** (la que produjo [`select_backend`]: sin
+/// consulta ni fragmento, sin credenciales, con barra final), nunca la cruda que
+/// mandó quien llama: una clave pegada en la consulta (`?key=sk-…`) no debe
+/// quedar en `provider.json` ni volver por `GetProvider`. Si no se dio URL, se
+/// omite (toma la de por omisión del backend); no se persiste esa por omisión.
 pub fn write_provider(provider: &Provider) -> Result<(), String> {
-    select_backend(&provider_as_settings(provider)).map_err(|rejection| rejection.reason)?;
+    let selection = select_backend(&provider_as_settings(provider)).map_err(|r| r.reason)?;
+    let mut provider = provider.clone();
+    if provider
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| !url.is_empty())
+    {
+        provider.url = Some(selection.url.to_string());
+    }
     let path =
         provider_path().ok_or_else(|| "no se pudo resolver la ruta de provider.json".to_owned())?;
-    let json = serde_json::to_vec_pretty(provider)
+    let json = serde_json::to_vec_pretty(&provider)
         .map_err(|error| format!("no se pudo serializar provider.json: {error}"))?;
     write_state_file(&path, &json)
         .map_err(|error| format!("no se pudo escribir provider.json: {error}"))
@@ -1479,8 +1494,13 @@ mod tests {
     #[test]
     fn lo_que_se_guarda_con_write_provider_se_lee_igual_con_read_provider() {
         let dir = temp_dir();
+        // La ida y vuelta es con la URL ya normalizada (con barra final): es la
+        // forma en que `write_provider` la persiste, así que es estable.
         let casos = [
-            remote("gpt-4o-mini"),
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            },
             Provider {
                 backend: Some("anthropic".into()),
                 url: None,
@@ -1489,7 +1509,7 @@ mod tests {
             },
             Provider {
                 backend: Some("ollama".into()),
-                url: Some("http://127.0.0.1:11434".into()),
+                url: Some("http://127.0.0.1:11434/".into()),
                 model: None,
                 allow_remote: false,
             },
@@ -1691,7 +1711,14 @@ mod tests {
             .is_file();
         let _ = std::fs::remove_dir_all(&home);
         assert!(existe);
-        assert_eq!(read, provider);
+        // La URL vuelve normalizada (con barra final): es como se persiste.
+        assert_eq!(
+            read,
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            }
+        );
     }
 
     // ── motivos sin secretos y carpeta de estado ausente ────────────────────
@@ -1743,7 +1770,14 @@ mod tests {
         let provider = remote("gpt-4o-mini");
         with_state_dir(&state, || {
             write_provider(&provider).unwrap();
-            assert_eq!(read_provider(), provider);
+            // La URL vuelve normalizada (con barra final): es como se persiste.
+            assert_eq!(
+                read_provider(),
+                Provider {
+                    url: Some("https://api.openai.com/v1/".into()),
+                    ..remote("gpt-4o-mini")
+                }
+            );
         });
         let mode = std::fs::metadata(&state).unwrap().mode() & 0o777;
         let _ = std::fs::remove_dir_all(&root);
@@ -1763,7 +1797,14 @@ mod tests {
             .is_file();
         let _ = std::fs::remove_dir_all(&home);
         assert!(existe);
-        assert_eq!(read, provider);
+        // La URL vuelve normalizada (con barra final): es como se persiste.
+        assert_eq!(
+            read,
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            }
+        );
     }
 
     #[test]

@@ -2,6 +2,26 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.40
+
+El panel de Configuración puede fijar y leer la selección de proveedor del
+asistente —con qué modelo responder, en qué dirección y si la conversación puede
+salir de la máquina— por D-Bus, sin editar `provider.json` a mano (#77).
+
+- **`daemon`** — métodos `SetProvider(backend, url, model, allow_remote)` y
+  `GetProvider() → (backend, url, model, allow_remote)` en la interfaz
+  `ar.net.vasak.os.Assistant`. `SetProvider` valida con las mismas reglas que al
+  elegir el backend (un remoto pide `allow_remote`, `https` y modelo), escribe
+  `provider.json` de forma atómica y sin seguir symlinks, y guarda la URL ya
+  normalizada —sin consulta ni fragmento—, así una clave pegada en la dirección
+  no queda en el archivo. Sólo escribe: el cambio surte efecto al reiniciar el
+  servicio. Una aplicación confinada no puede usar `SetProvider` (`AccessDenied`);
+  `GetProvider`, de sólo lectura y sin secretos, queda abierto. La clave sigue
+  yendo al llavero (`SetProviderKey`), nunca a `provider.json`.
+- **`ipc`** — `write_provider`/`read_provider`: la selección de proveedor se
+  escribe y se lee de `provider.json`, con la carpeta de estado creada en `0700`
+  si falta, todo sin seguir symlinks.
+
 ## vasak-assistant 0.3.33
 
 Se puede usar Claude (Anthropic) como modelo del asistente, con la cuenta propia

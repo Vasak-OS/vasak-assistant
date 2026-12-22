@@ -396,10 +396,12 @@ impl AssistantService {
     /// La selección de proveedor guardada en `provider.json`, tal cual: `(backend,
     /// url, model, allow_remote)`, con cadenas vacías para los campos omitidos.
     /// Refleja lo guardado aunque sea una configuración que el servicio
-    /// rechazaría, para que el formulario de Configuración muestre lo que hay. La
-    /// clave nunca está acá (va en el llavero). Sólo lectura y sin secretos: no
-    /// se gatea a confinados, igual que `Models` —la selección de proveedor no es
-    /// un secreto—.
+    /// rechazaría, para que el formulario de Configuración muestre lo que hay.
+    /// Nunca devuelve la clave: la clave va en el llavero, y `SetProvider` guarda
+    /// la URL ya normalizada (sin consulta ni fragmento), así que un secreto
+    /// pegado en la dirección (`?key=sk-…`) no queda en `provider.json` ni sale por
+    /// acá. Sólo lectura y sin secretos: no se gatea a confinados, igual que
+    /// `Models` —la selección de proveedor no es un secreto—.
     async fn get_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -1084,14 +1086,21 @@ impl AssistantService {
         model: &str,
         allow_remote: bool,
     ) -> Result<(), Error> {
-        let provider = crate::config::Provider {
+        let mut provider = crate::config::Provider {
             backend: clean_arg(backend),
             url: clean_arg(url),
             model: clean_arg(model),
             allow_remote,
         };
-        crate::config::select_backend(&crate::config::provider_as_settings(&provider))
-            .map_err(|rejection| Error::InvalidArgs(rejection.reason))?;
+        let selection =
+            crate::config::select_backend(&crate::config::provider_as_settings(&provider))
+                .map_err(|rejection| Error::InvalidArgs(rejection.reason))?;
+        // Nunca se persiste la URL cruda: una clave pegada en la consulta
+        // (`?key=sk-…`) volvería por `GetProvider`. Se guarda la normalizada (la de
+        // `select_backend`). `write_provider` la vuelve a normalizar (idempotente).
+        if provider.url.is_some() {
+            provider.url = Some(selection.url.to_string());
+        }
         // `write_provider` revalida por su cuenta antes de tocar el archivo.
         tokio::task::spawn_blocking(move || crate::config::write_provider(&provider))
             .await
@@ -5835,11 +5844,13 @@ mod provider_tests {
         rig.set("openai", "https://api.openai.com/v1", "gpt-4o-mini", true)
             .await
             .unwrap();
+        // La URL vuelve normalizada (con barra final): `SetProvider` la guarda así,
+        // nunca la cruda, para no persistir un secreto pegado en la consulta.
         assert_eq!(
             rig.get().await.unwrap(),
             (
                 "openai".into(),
-                "https://api.openai.com/v1".into(),
+                "https://api.openai.com/v1/".into(),
                 "gpt-4o-mini".into(),
                 true
             )
@@ -5885,9 +5896,10 @@ mod provider_tests {
         .await
         .unwrap();
         let (_, url, model, _) = rig.get().await.unwrap();
+        // La URL se recorta y se guarda normalizada (con barra final).
         assert_eq!(
             (url.as_str(), model.as_str()),
-            ("https://api.openai.com/v1", "gpt-4o-mini")
+            ("https://api.openai.com/v1/", "gpt-4o-mini")
         );
     }
 
