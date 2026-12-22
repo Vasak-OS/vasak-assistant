@@ -246,10 +246,11 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
     }
     if !settings.allow_remote {
         let reason = if cloud {
-            format!(
-                "El modelo «{}» de Ollama corre en la nube: la conversación saldría de la máquina. Para usarlo hay que permitirlo con «allow_remote».",
-                selection.model.as_deref().unwrap_or_default()
-            )
+            // No se ecoa el modelo crudo del llamador (podría ser una clave pegada
+            // en el campo): mismo criterio «motivo sin secretos» que el backend
+            // desconocido. El dato estructurado (`info`) lo sigue llevando.
+            "Ese modelo de Ollama corre en la nube: la conversación saldría de la máquina. Para usarlo hay que permitirlo con «allow_remote»."
+                .to_owned()
         } else {
             let host = selection.url.host_str().unwrap_or_default();
             format!(
