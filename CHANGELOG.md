@@ -2,6 +2,27 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.43
+
+El panel de Configuración puede elegir el login web (OAuth) del asistente y ver si
+hay una sesión iniciada, por D-Bus (#75).
+
+- **`daemon`** — `SetProvider` y `GetProvider` suman el campo `auth_method`
+  (`api_key` u `oauth`): `SetProvider(backend, url, model, allow_remote, auth_method)`
+  y `GetProvider() → (backend, url, model, allow_remote, auth_method)`. El método se
+  sanea al elegir el backend —sólo Anthropic puede quedar en `oauth`; para los demás
+  vuelve a `api_key`—, así no queda un login web latente para otro proveedor. Método
+  nuevo `HasProviderSession() → b`: dice si hay una sesión de login web iniciada
+  (según el token de `ant`), independiente del proveedor configurado; sin broker con
+  quien hablar, `false`. Una aplicación confinada no puede usar `HasProviderSession`
+  (`AccessDenied`), igual que `HasProviderKey`.
+- **`broker`** — atiende `HasOauthSession` por el socket: responde si hay un token de
+  `ant` disponible, antes de resolver el backend del modelo (como `WebFetch`), así se
+  puede consultar aunque la configuración del modelo esté rechazada.
+- **`ipc`** — el protocolo del puente suma el pedido `HasOauthSession` y la respuesta
+  `OauthSession(bool)`; `auth_method` viaja por la firma de `SetProvider`/`GetProvider`
+  como texto, con parseo tolerante (lo desconocido cae a `api_key`).
+
 ## vasak-assistant 0.3.40
 
 El panel de Configuración puede fijar y leer la selección de proveedor del
