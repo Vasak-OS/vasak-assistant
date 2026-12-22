@@ -541,3 +541,65 @@ async fn el_login_web_pedido_para_openai_se_ignora_y_sigue_yendo_la_clave() {
     assert_eq!(seen[0].api_key.as_deref(), Some("sk-openai"));
     assert_eq!(secrets.asked.lock().len(), 1);
 }
+
+// ── HasOauthSession (#75) ────────────────────────────────────────────────────
+
+#[tokio::test]
+async fn has_oauth_session_viaja_como_has_oauth_session_y_devuelve_lo_que_contesta_el_broker() {
+    for contestado in [true, false] {
+        let broker =
+            FakeBrokerSocket::start(move |_| BrokerResponse::OauthSession(contestado)).await;
+        let client = broker.client("anthropic", None);
+
+        assert_eq!(client.has_oauth_session().await, contestado);
+
+        assert_eq!(broker.requests(), [BrokerRequest::HasOauthSession]);
+    }
+}
+
+#[tokio::test]
+async fn has_oauth_session_con_el_puente_caido_da_false_y_no_falla() {
+    let dir = TempDir::new();
+    let sin_socket = client_at(&dir.path().join("no-hay.sock"), "anthropic", None);
+    assert!(!sin_socket.has_oauth_session().await, "socket inexistente");
+
+    let colgado = FakeBrokerSocket::hanging_up().await;
+    assert!(
+        !colgado.client("anthropic", None).has_oauth_session().await,
+        "cerrado a media conversación"
+    );
+
+    let cortado = FakeBrokerSocket::raw(|mut stream| async move {
+        let _ = read_frame::<_, BrokerEnvelope>(&mut stream).await;
+        let _ = stream.write_all(&[0, 0, 0, 100, b'{', b'"', b'a']).await;
+    })
+    .await;
+    assert!(
+        !cortado.client("anthropic", None).has_oauth_session().await,
+        "respuesta cortada"
+    );
+}
+
+#[tokio::test]
+async fn has_oauth_session_ante_una_respuesta_de_otra_variante_da_false() {
+    let broker = FakeBrokerSocket::start(|_| BrokerResponse::Text(Ok("x".into()))).await;
+    assert!(!broker.client("anthropic", None).has_oauth_session().await);
+}
+
+#[tokio::test]
+async fn has_oauth_session_con_login_web_sale_marcado_oauth_sin_clave_y_sin_tocar_el_llavero() {
+    let broker = FakeBrokerSocket::start(|_| BrokerResponse::OauthSession(true)).await;
+    let (client, secrets) = client_with_auth(
+        &broker.path,
+        "anthropic",
+        AuthMethod::Oauth,
+        Some("sk-ant-del-llavero"),
+    );
+
+    assert!(client.has_oauth_session().await);
+
+    assert!(secrets.asked.lock().is_empty(), "se consultó el llavero");
+    let seen = broker.seen.lock();
+    assert_eq!(seen[0].api_key, None);
+    assert_eq!(seen[0].auth_method, Some(AuthMethod::Oauth));
+}

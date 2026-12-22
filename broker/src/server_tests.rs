@@ -670,3 +670,85 @@ async fn el_webfetch_se_atiende_aunque_la_config_del_modelo_este_rechazada() {
         "{response:?}"
     );
 }
+
+// ── HasOauthSession (#75) ─────────────────────────────────────────────────────
+
+use crate::token::TokenSource;
+use vasak_assistant_ipc::BoxFuture;
+
+/// Una fuente de token de mentira: con o sin sesión.
+struct FixedToken(Option<&'static str>);
+
+impl TokenSource for FixedToken {
+    fn access_token(&self) -> BoxFuture<'_, Option<crate::keyring::ApiKey>> {
+        let token = self
+            .0
+            .and_then(|token| crate::keyring::ApiKey::parse(token.as_bytes()));
+        Box::pin(async move { token })
+    }
+}
+
+async fn has_session(state: &State) -> BrokerResponse {
+    state
+        .handle(BrokerRequest::HasOauthSession, None, None, None, None)
+        .await
+}
+
+#[tokio::test]
+async fn has_oauth_session_responde_true_si_la_fuente_de_tokens_tiene_un_token() {
+    let (_server, state) = ready().await;
+    let state = state.with_token_source(Arc::new(FixedToken(Some("sk-ant-oat-de-prueba"))));
+    assert_eq!(
+        has_session(&state).await,
+        BrokerResponse::OauthSession(true)
+    );
+}
+
+#[tokio::test]
+async fn has_oauth_session_responde_false_sin_token() {
+    let (_server, state) = ready().await;
+    let state = state.with_token_source(Arc::new(FixedToken(None)));
+    assert_eq!(
+        has_session(&state).await,
+        BrokerResponse::OauthSession(false)
+    );
+}
+
+#[tokio::test]
+async fn has_oauth_session_se_atiende_aunque_la_config_del_modelo_este_rechazada() {
+    // Igual que `WebFetch`: se atiende antes de `backend()`, así que no hay «no
+    // disponible» del modelo ni se pierde la sesión por una config rechazada.
+    let (state, _) = rejected();
+    let state = state.with_token_source(Arc::new(FixedToken(Some("sk-ant-oat-de-prueba"))));
+    assert_eq!(
+        has_session(&state).await,
+        BrokerResponse::OauthSession(true)
+    );
+}
+
+#[tokio::test]
+async fn has_oauth_session_no_depende_del_proveedor_ni_de_la_direccion_del_sobre() {
+    // El demonio apunta a otro proveedor que el que sirve el broker: para un pedido de
+    // modelo eso se rechaza, pero la consulta de sesión no.
+    let (_server, state) = ready().await;
+    let state = state.with_token_source(Arc::new(FixedToken(Some("sk-ant-oat-de-prueba"))));
+    let response = state
+        .handle(
+            BrokerRequest::HasOauthSession,
+            Some("anthropic".into()),
+            Some("https://otro.example.com/v1/".into()),
+            None,
+            Some(vasak_assistant_ipc::config::AuthMethod::ApiKey),
+        )
+        .await;
+    assert_eq!(response, BrokerResponse::OauthSession(true));
+}
+
+#[test]
+fn el_rechazo_de_has_oauth_session_si_llegara_a_rejected_response_es_sin_sesion() {
+    let (_, rejection) = rejected();
+    assert_eq!(
+        rejected_response(&BrokerRequest::HasOauthSession, &rejection),
+        BrokerResponse::OauthSession(false)
+    );
+}

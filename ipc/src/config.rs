@@ -2143,4 +2143,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!texto.contains("\"url\""), "{texto}");
     }
+
+    // ── auth_method por la firma D-Bus (#75) ────────────────────────────────
+
+    #[test]
+    fn el_metodo_de_autenticacion_se_escribe_igual_que_lo_serializa_serde() {
+        assert_eq!(AuthMethod::ApiKey.as_str(), "api_key");
+        assert_eq!(AuthMethod::Oauth.as_str(), "oauth");
+        for method in [AuthMethod::ApiKey, AuthMethod::Oauth] {
+            assert_eq!(
+                serde_json::to_string(&method).unwrap(),
+                format!("\"{}\"", method.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn el_metodo_de_autenticacion_se_parsea_con_tolerancia() {
+        for texto in ["oauth", "OAuth", "OAUTH", "  oauth\t"] {
+            assert_eq!(AuthMethod::from_arg(texto), AuthMethod::Oauth, "{texto:?}");
+        }
+        for texto in ["api_key", "", "   ", "oauth2", "login", "cualquier-cosa"] {
+            assert_eq!(AuthMethod::from_arg(texto), AuthMethod::ApiKey, "{texto:?}");
+        }
+    }
+
+    #[test]
+    fn provider_as_settings_copia_el_metodo_y_select_backend_lo_sanea() {
+        let provider = |backend: &str, url: Option<&str>| Provider {
+            backend: Some(backend.into()),
+            url: url.map(str::to_owned),
+            model: Some("m".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::Oauth,
+        };
+        let anthropic = provider_as_settings(&provider("anthropic", None));
+        assert_eq!(anthropic.auth_method, AuthMethod::Oauth);
+        assert_eq!(
+            select_backend(&anthropic).unwrap().auth_method,
+            AuthMethod::Oauth
+        );
+        let openai = provider_as_settings(&provider("openai", Some("https://api.openai.com/v1")));
+        assert_eq!(openai.auth_method, AuthMethod::Oauth, "se copia tal cual");
+        assert_eq!(
+            select_backend(&openai).unwrap().auth_method,
+            AuthMethod::ApiKey,
+            "con otro backend se fuerza a api_key"
+        );
+    }
 }
