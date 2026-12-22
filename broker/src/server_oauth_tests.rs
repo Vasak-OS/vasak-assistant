@@ -227,7 +227,7 @@ async fn el_login_web_no_cambia_como_se_le_habla_a_openai() {
 }
 
 #[tokio::test]
-async fn con_oauth_y_sin_sesion_el_pedido_sale_sin_credencial_y_se_informa_no_disponible() {
+async fn con_oauth_y_sin_sesion_no_se_manda_el_pedido_y_se_informa_no_disponible() {
     let server = FakeServer::start(|_| Reply::status(401)).await;
     let tokens = FakeTokens::new(None);
     let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
@@ -242,8 +242,12 @@ async fn con_oauth_y_sin_sesion_el_pedido_sale_sin_credencial_y_se_informa_no_di
         )
         .await;
 
-    assert_eq!(header_of(&server, "authorization"), [None]);
-    assert_eq!(header_of(&server, "x-api-key"), [None]);
+    // En modo login web, sin token no se manda ningún pedido: se corta antes de
+    // salir en vez de postear sin autorización sólo para cosechar un 401.
+    assert!(
+        server.captured().is_empty(),
+        "no se debió mandar ningún pedido"
+    );
     let BrokerResponse::Text(Err(BackendError::Unavailable(reason))) = response else {
         panic!("se esperaba «no disponible», llegó {response:?}");
     };
@@ -385,17 +389,20 @@ fn state_on_host(host: &str, server: &FakeServer, tokens: &Arc<FakeTokens>) -> S
 }
 
 #[tokio::test]
-async fn con_oauth_y_un_host_remoto_que_no_es_anthropic_el_pedido_sale_sin_bearer() {
+async fn con_oauth_y_un_host_remoto_que_no_es_anthropic_no_se_manda_el_pedido() {
     let server = FakeServer::start(|_| Reply::status(401)).await;
     let tokens = FakeTokens::new(Some(TOKEN));
     let state = state_on_host("evil.example.com", &server, &tokens);
 
     let response = state.handle(chat(), None, None, None, None).await;
 
-    let sent = server.captured();
-    assert_eq!(sent.len(), 1, "el pedido debió salir (sin credencial)");
-    assert_eq!(sent[0].header("authorization"), None);
-    assert_eq!(sent[0].header("x-api-key"), None);
+    // El host no es el de Anthropic: no se adjunta el token (defensa en
+    // profundidad) y, al no haber credencial en modo login web, el pedido ni
+    // siquiera sale: no se le lleva un request a un tercero.
+    assert!(
+        server.captured().is_empty(),
+        "no se debió mandar ningún pedido a un host de terceros"
+    );
     assert_eq!(tokens.asked(), 0, "no se debe ni pedir el token");
     let BrokerResponse::Text(Err(BackendError::Unavailable(reason))) = response else {
         panic!("se esperaba «no disponible», llegó {response:?}");
