@@ -316,6 +316,19 @@ mod tests {
         api_server("/v1/messages", MODELS, chat).await
     }
 
+    #[tokio::test]
+    async fn un_410_en_messages_da_no_disponible_con_el_modelo() {
+        let server = FakeServer::start(|_| Reply::status(410)).await;
+        let (backend, _) = backend(&server, Some("claude-vieja"), Some("sk-prueba"));
+        match backend.chat(&[user_message("hola")]).await {
+            Err(BackendError::Unavailable(text)) => {
+                assert!(text.contains("claude-vieja"), "{text}");
+                assert!(!text.contains("sk-prueba"), "{text}");
+            }
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
     #[test]
     fn parse_chat_une_el_texto_de_los_bloques_de_texto() {
         let body = r#"{"content":[{"type":"text","text":"uno "},{"type":"thinking","thinking":"x"},{"type":"text","text":"dos"}]}"#;

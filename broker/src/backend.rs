@@ -520,6 +520,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn un_404_o_un_410_en_el_chat_dan_no_disponible_con_el_modelo() {
+        for status in [404, 410] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("meta/llama-3.1-8b-instruct"), None);
+            match backend.chat(&[user_message("hola")]).await {
+                Err(BackendError::Unavailable(text)) => {
+                    assert!(
+                        text.contains("meta/llama-3.1-8b-instruct"),
+                        "{status}: {text}"
+                    );
+                    assert!(text.contains("Configuración"), "{status}: {text}");
+                }
+                other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn un_404_o_un_410_en_chat_tools_dan_no_disponible_con_el_modelo() {
+        for status in [404, 410] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("meta/llama-3.1-8b-instruct"), None);
+            match backend.chat_tools(&user_thread(), &[search_tool()]).await {
+                Err(BackendError::Unavailable(text)) => {
+                    assert!(
+                        text.contains("meta/llama-3.1-8b-instruct"),
+                        "{status}: {text}"
+                    );
+                    assert!(text.contains("Configuración"), "{status}: {text}");
+                }
+                other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn el_aviso_de_modelo_retirado_no_filtra_el_cuerpo_del_servidor() {
+        let server = FakeServer::start(|_| Reply::new(410, "SECRETO-DEL-SERVIDOR")).await;
+        match backend(&server, Some("m"), None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Unavailable(text)) => {
+                assert!(!text.contains("SECRETO-DEL-SERVIDOR"), "{text}");
+            }
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn un_404_en_el_listado_de_modelos_sigue_siendo_fallo_con_el_estado() {
+        let server = FakeServer::start(|_| Reply::status(404)).await;
+        match backend(&server, Some("m"), None).models().await {
+            Err(BackendError::Failed(text)) => assert!(text.contains("404"), "{text}"),
+            other => panic!("se esperaba Failed, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn una_respuesta_con_json_invalido_da_fallo() {
         let server = server(|| Reply::json("<html>no es json</html>")).await;
         match backend(&server, Some("m"), None)
