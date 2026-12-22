@@ -675,6 +675,51 @@ fn read_provider_text() -> Option<String> {
     Some(content)
 }
 
+/// Como [`read_provider_text`] pero **distingue «no está» de «no se pudo leer»**:
+/// `Ok(None)` si el archivo (o su carpeta) no existe, `Err` ante cualquier otro
+/// fallo al abrir o al leer (permiso, symlink plantado, E/S). No traga el error,
+/// para que quien escribe pueda negarse a reemplazar un `provider.json` que existe
+/// pero no se puede leer.
+fn read_provider_text_result() -> std::io::Result<Option<String>> {
+    let Some(path) = provider_path() else {
+        return Ok(None);
+    };
+    let opened = match home_relative(&path) {
+        Some((home, relative)) => crate::pathsafe::open_read_beneath(&home, &relative),
+        None => std::fs::File::open(&path),
+    };
+    let mut file = match opened {
+        Ok(file) => file,
+        // «No está» es el caso normal (instalación limpia, o uso sólo con clave).
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)?;
+    Ok(Some(content))
+}
+
+/// Lee `provider.json` **distinguiendo «no está» de «ilegible»**. `Ok(None)`: no
+/// hay archivo (proveedor local por omisión). `Ok(Some(provider))`: se leyó —un
+/// JSON inválido cae al proveedor por omisión con un `warn!`, igual que
+/// [`read_provider_opt`]; lo que importa acá es el fallo de E/S, no el JSON roto—.
+/// `Err`: el archivo existe pero no se pudo leer; quien escribe debe negarse a
+/// reemplazarlo para no perder en silencio la selección guardada (p. ej. el login
+/// web OAuth). A diferencia de [`read_provider`], no es para mostrar: es para
+/// decidir con seguridad antes de sobrescribir.
+pub fn read_provider_result() -> std::io::Result<Option<Provider>> {
+    let Some(content) = read_provider_text_result()? else {
+        return Ok(None);
+    };
+    match provider_from_json(&content) {
+        Ok(provider) => Ok(Some(provider)),
+        Err(reason) => {
+            tracing::warn!("{reason}; se usa el backend local por omisión");
+            Ok(Some(Provider::default()))
+        }
+    }
+}
+
 /// Si `path` cuelga del home, devuelve el home y la parte relativa; si no (o si
 /// no hay home), `None`.
 fn home_relative(path: &Path) -> Option<(PathBuf, PathBuf)> {

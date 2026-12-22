@@ -375,6 +375,11 @@ impl AssistantService {
     /// vasak-assistant`), que dispara Configuración aparte; no se reinicia acá,
     /// que mataría la conexión que responde. `AccessDenied` para un llamador
     /// confinado: no puede cambiar a dónde van las conversaciones.
+    ///
+    /// `auth_method` queda **a propósito** fuera de la firma D-Bus (acá y en
+    /// `GetProvider`, que siguen con 4 campos): el login web (OAuth) se conserva si ya
+    /// estaba y se vuelve a `api_key` al cambiar a otro backend (ver `store_provider`).
+    /// Exponerlo para que el panel lo elija es trabajo cross-repo en vasak-settings.
     async fn set_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -1091,10 +1096,9 @@ impl AssistantService {
             url: clean_arg(url),
             model: clean_arg(model),
             allow_remote,
-            // `SetProvider` sólo trae backend/url/model/allow_remote: el método de
-            // autenticación no viaja por el D-Bus. Se conserva el que ya hay en
-            // `provider.json` (se lee abajo, en el hilo de disco), para no pisar una
-            // elección de login web (OAuth) al guardar un preset de proveedor.
+            // `SetProvider` no trae `auth_method` en su firma D-Bus (queda a propósito
+            // fuera de la interfaz; ver `set_provider`/`get_provider`). Se decide abajo
+            // según el backend elegido.
             auth_method: crate::config::AuthMethod::default(),
         };
         let selection =
@@ -1106,12 +1110,31 @@ impl AssistantService {
         if provider.url.is_some() {
             provider.url = Some(selection.url.to_string());
         }
+        // El login web (OAuth) es sólo de Anthropic: si el preset nuevo es Anthropic se
+        // conserva el `auth_method` ya persistido (`SetProvider` no lo trae); con
+        // cualquier otro backend se vuelve a `api_key`, para no dejar un `oauth` latente
+        // en `provider.json` que reaparezca al volver a Anthropic.
+        let keep_oauth = selection.kind == crate::config::BackendKind::Anthropic;
         // `write_provider` revalida por su cuenta antes de tocar el archivo.
         tokio::task::spawn_blocking(move || {
-            // Se conserva el `auth_method` ya persistido: `SetProvider` no lo trae,
-            // así que guardar un preset no debe borrar el login web (OAuth) elegido.
-            let mut provider = provider;
-            provider.auth_method = crate::config::read_provider().auth_method;
+            // Asume un único escritor de `provider.json`: `set_provider` está detrás de
+            // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
+            if keep_oauth {
+                // Se conserva el `auth_method` ya persistido. Se usa la lectura falible:
+                // si el archivo existe pero no se puede leer, se rechaza en vez de
+                // reemplazarlo, para no perder en silencio una selección de login web
+                // (OAuth) guardada. Si no hay archivo, no hay nada que conservar y queda
+                // en `api_key`.
+                match crate::config::read_provider_result() {
+                    Ok(Some(previous)) => provider.auth_method = previous.auth_method,
+                    Ok(None) => {}
+                    Err(error) => {
+                        return Err(format!(
+                            "no se pudo leer la configuración del proveedor para conservar el método de autenticación: {error}"
+                        ));
+                    }
+                }
+            }
             crate::config::write_provider(&provider)
         })
         .await
