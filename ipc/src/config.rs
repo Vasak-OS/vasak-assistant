@@ -71,6 +71,17 @@ pub enum AuthMethod {
     Oauth,
 }
 
+impl AuthMethod {
+    /// Para `skip_serializing_if` en [`Provider`]: el valor por omisión (la clave)
+    /// no se escribe en `provider.json`, para que el archivo quede como el ejemplo
+    /// documentado (sólo `oauth`, que no es el default, aparece). Al leerlo, un
+    /// campo ausente vuelve a `ApiKey` (`serde(default)`), así que el viaje de ida y
+    /// vuelta se conserva.
+    fn is_default(&self) -> bool {
+        matches!(self, AuthMethod::ApiKey)
+    }
+}
+
 /// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
 /// decisión de proveedor (`backend`, `url`, `model`, `allow_remote`,
 /// `auth_method`) sale de `provider.json` (ver [`read_settings`]); el resto, de la
@@ -446,7 +457,10 @@ pub struct Provider {
     pub model: Option<String>,
     pub allow_remote: bool,
     /// Cómo autenticar: `api_key` (por omisión) u `oauth` (login web vía `ant`).
-    /// Un `provider.json` viejo sin el campo queda en `ApiKey`.
+    /// Un `provider.json` viejo sin el campo queda en `ApiKey`. Como los demás
+    /// campos, el valor por omisión (`api_key`) no se serializa (ver
+    /// [`AuthMethod::is_default`]): sólo `oauth` queda escrito, y se lee igual.
+    #[serde(skip_serializing_if = "AuthMethod::is_default")]
     pub auth_method: AuthMethod,
 }
 
@@ -1569,6 +1583,7 @@ mod tests {
             url: Some("https://api.openai.com/v1".into()),
             model: (!model.is_empty()).then(|| model.to_owned()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         }
     }
 
@@ -1587,12 +1602,14 @@ mod tests {
                 url: None,
                 model: Some("claude-sonnet".into()),
                 allow_remote: true,
+                auth_method: AuthMethod::default(),
             },
             Provider {
                 backend: Some("ollama".into()),
                 url: Some("http://127.0.0.1:11434/".into()),
                 model: None,
                 allow_remote: false,
+                auth_method: AuthMethod::default(),
             },
             Provider::default(),
         ];
@@ -1613,6 +1630,7 @@ mod tests {
             url: None,
             model: Some("claude-sonnet".into()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         };
         with_state_dir(&dir, || write_provider(&provider).unwrap());
         let text = std::fs::read_to_string(dir.join("provider.json")).unwrap();
@@ -1696,6 +1714,7 @@ mod tests {
                 ),
                 model: Some("m".into()),
                 allow_remote: true,
+                auth_method: AuthMethod::default(),
             },
             Provider {
                 url: Some("http://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
@@ -1735,6 +1754,7 @@ mod tests {
                 url: Some("http://api.ejemplo.com/v1".into()),
                 model: None,
                 allow_remote: false,
+                auth_method: AuthMethod::default(),
             }
         );
     }
@@ -1983,6 +2003,7 @@ mod tests {
             url: None,
             model: Some("claude-sonnet".into()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         };
         let texto = with_state_dir(&dir, || {
             write_provider(&provider).unwrap();
