@@ -580,10 +580,8 @@ mod tests {
         {
             Err(BackendError::Unavailable(text)) => {
                 assert!(text.contains("Configuración"), "{text}");
-                assert!(
-                    text.contains(server.url("/v1").trim_end_matches("/v1")),
-                    "{text}"
-                );
+                let base = Url::parse(&server.url("/v1")).unwrap();
+                assert!(text.contains(&http::origin(&base)), "{text}");
                 assert!(!text.contains('«'), "{text}");
                 assert!(!text.contains("modelo-a"), "{text}");
             }
