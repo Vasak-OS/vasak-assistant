@@ -80,6 +80,27 @@ impl AuthMethod {
     fn is_default(&self) -> bool {
         matches!(self, AuthMethod::ApiKey)
     }
+
+    /// El método como cadena, la misma que serializa `serde` (`snake_case`): para
+    /// cruzar la firma D-Bus de `GetProvider`, donde viaja como texto.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMethod::ApiKey => "api_key",
+            AuthMethod::Oauth => "oauth",
+        }
+    }
+
+    /// Parsea el método que llega por la firma D-Bus de `SetProvider`. Tolerante:
+    /// `oauth` (sin importar mayúsculas ni espacios) es el login web; cualquier otra
+    /// cosa —incluida la cadena vacía o un valor desconocido— cae a `ApiKey`, igual
+    /// que un `provider.json` sin el campo (`serde(default)`).
+    pub fn from_arg(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("oauth") {
+            AuthMethod::Oauth
+        } else {
+            AuthMethod::ApiKey
+        }
+    }
 }
 
 /// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
@@ -482,6 +503,11 @@ pub fn provider_as_settings(provider: &Provider) -> Settings {
         url: provider.url.clone(),
         model: provider.model.clone(),
         allow_remote: provider.allow_remote,
+        // El método de autenticación también se copia, para que [`select_backend`] lo
+        // saneé (lo fuerza a `ApiKey` salvo que el backend sea Anthropic): así quien
+        // escribe `provider.json` puede tomar de `selection.auth_method` un método ya
+        // sin un `oauth` latente para un backend que no es Anthropic.
+        auth_method: provider.auth_method,
         ..Settings::default()
     }
 }

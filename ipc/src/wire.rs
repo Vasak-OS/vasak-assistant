@@ -55,6 +55,13 @@ pub enum BrokerRequest {
     WebFetch {
         url: String,
     },
+    /// Si hay una sesión de login web (OAuth) activa contra Anthropic. **No es un
+    /// pedido de modelo**: no pasa por ningún `ModelBackend` ni depende de la config
+    /// del modelo (el broker lo atiende antes de `backend()`, igual que `WebFetch`).
+    /// Sólo el broker lo sabe, porque es el único que corre `ant`; el demonio se lo
+    /// pregunta para que Configuración muestre si hay login web. No lleva datos: la
+    /// respuesta es un booleano ([`BrokerResponse::OauthSession`]).
+    HasOauthSession,
 }
 
 /// Lo que trae una lectura web: la dirección final (sin redirecciones, igual a la
@@ -141,4 +148,8 @@ pub enum BrokerResponse {
     /// `web_fetch`: el contenido de la página, o por qué no se pudo (host fuera del
     /// allowlist, IP interna, esquema inválido, el servidor falló).
     Web(Result<WebContent, BackendError>),
+    /// `has_oauth_session`: si hay una sesión de login web (OAuth) activa. Infalible,
+    /// como [`BrokerResponse::SupportsTools`]: sin sesión, sin `ant` o ante cualquier
+    /// error el broker responde `false` («no disponible, nunca roto»), no un error.
+    OauthSession(bool),
 }
