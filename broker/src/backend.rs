@@ -163,11 +163,12 @@ impl<P: Provider> HttpBackend<P> {
         }
     }
 
-    /// Si la dirección del modelo puede recibir el token del login web: el host
-    /// oficial de Anthropic, o un loopback (la propia máquina, de donde no sale). Otro
-    /// host remoto, no.
+    /// Si la dirección del modelo puede recibir el token del login web: sólo el host
+    /// oficial de Anthropic. El login web es de Anthropic y no tiene otro destino
+    /// legítimo —tampoco un loopback—, así que cualquier otro host no recibe el token
+    /// (el pedido queda «no disponible»). Defensa en profundidad.
     fn oauth_host_allowed(&self) -> bool {
-        self.base().host_str() == Some(ANTHROPIC_HOST) || crate::config::is_local(self.base())
+        self.base().host_str() == Some(ANTHROPIC_HOST)
     }
 
     /// `operation` es el nombre de lo que se pide (`models`, el endpoint de chat):

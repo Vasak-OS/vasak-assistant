@@ -55,6 +55,13 @@ fn state_for(
     // El broker decide el método por su config PROPIA (`selection.auth_method`), no
     // por el sobre (ver `State::backend`): por eso la selección se arma con el método
     // acá, y el `auth_method` que las pruebas pasan a `handle` queda sólo por compat.
+    //
+    // Con login web el token sólo se adjunta al host oficial de Anthropic (defensa en
+    // profundidad; ver `oauth_host_allowed`): la selección usa ese host, resuelto al
+    // servidor de mentira. Con clave, el loopback del servidor de mentira alcanza.
+    if auth_method == AuthMethod::Oauth {
+        return state_on_host("api.anthropic.com", server, tokens);
+    }
     let mut selection = local_selection(backend, &server.url("/v1"), Some("claude-a"));
     selection.auth_method = auth_method;
     State::from_resolved(
@@ -94,13 +101,7 @@ async fn con_oauth_el_pedido_a_messages_lleva_bearer_y_no_x_api_key() {
     let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     let response = state
-        .handle(
-            chat(),
-            None,
-            Some(base_of(&server)),
-            None,
-            Some(AuthMethod::Oauth),
-        )
+        .handle(chat(), None, None, None, Some(AuthMethod::Oauth))
         .await;
 
     assert_eq!(
@@ -129,7 +130,7 @@ async fn con_oauth_tambien_la_lista_de_modelos_sale_con_bearer() {
         .handle(
             BrokerRequest::Models,
             None,
-            Some(base_of(&server)),
+            None,
             None,
             Some(AuthMethod::Oauth),
         )
@@ -152,7 +153,7 @@ async fn con_oauth_una_clave_que_viaje_en_el_sobre_se_ignora() {
         .handle(
             chat(),
             Some("sk-ant-del-sobre".into()),
-            Some(base_of(&server)),
+            None,
             None,
             Some(AuthMethod::Oauth),
         )
@@ -233,13 +234,7 @@ async fn con_oauth_y_sin_sesion_no_se_manda_el_pedido_y_se_informa_no_disponible
     let state = state_for("anthropic", &server, &tokens, AuthMethod::Oauth);
 
     let response = state
-        .handle(
-            chat(),
-            None,
-            Some(base_of(&server)),
-            None,
-            Some(AuthMethod::Oauth),
-        )
+        .handle(chat(), None, None, None, Some(AuthMethod::Oauth))
         .await;
 
     // En modo login web, sin token no se manda ningún pedido: se corta antes de
@@ -317,13 +312,7 @@ async fn un_sobre_que_dice_oauth_no_fuerza_el_bearer_si_la_config_del_broker_dic
         .await;
     // Sin clave: va sin credencial. En ningún caso se adjunta el token.
     state
-        .handle(
-            chat(),
-            None,
-            Some(base_of(&server)),
-            None,
-            Some(AuthMethod::Oauth),
-        )
+        .handle(chat(), None, None, None, Some(AuthMethod::Oauth))
         .await;
 
     assert_eq!(
@@ -349,7 +338,7 @@ async fn con_oauth_en_la_config_del_broker_un_sobre_que_dice_clave_o_nada_no_lo_
             .handle(
                 chat(),
                 Some("sk-ant-del-sobre".into()),
-                Some(base_of(&server)),
+                None,
                 None,
                 auth_method,
             )
