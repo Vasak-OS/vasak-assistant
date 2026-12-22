@@ -138,18 +138,20 @@ impl<P: Provider> HttpBackend<P> {
         }
     }
 
-    /// El modelo configurado ya no está disponible en el proveedor (contestó 404
-    /// o 410 al chat). Nombra NUESTRO modelo (dato propio), nunca el cuerpo del
-    /// servidor, y sólo el origen: la ruta de una pasarela puede llevar un id de
-    /// cuenta o un token, y este texto se registra.
+    /// El proveedor contestó 404 o 410 al chat: no reconoce el modelo. Puede ser
+    /// que lo haya retirado, o que la dirección base esté mal (p. ej. falta
+    /// `/v1`); se dicen las dos causas sin perder lo accionable. Nombra NUESTRO
+    /// modelo (dato propio), nunca el cuerpo del servidor, y sólo el origen: la
+    /// ruta de una pasarela puede llevar un id de cuenta o un token, y este texto
+    /// se registra.
     fn model_gone(&self) -> BackendError {
         match &self.selection.model {
             Some(model) => BackendError::Unavailable(format!(
-                "El modelo «{model}» ya no está disponible en {}. Elegí otro en Configuración → Asistente.",
+                "El proveedor {} no reconoce el modelo «{model}»: puede que ya no esté disponible o que la dirección sea incorrecta. Elegí otro en Configuración → Asistente.",
                 http::origin(self.base())
             )),
             None => BackendError::Unavailable(format!(
-                "El modelo que usa {} ya no está disponible. Elegí otro en Configuración → Asistente.",
+                "El proveedor {} no reconoce el modelo configurado: puede que ya no esté disponible o que la dirección sea incorrecta. Elegí otro en Configuración → Asistente.",
                 http::origin(self.base())
             )),
         }
