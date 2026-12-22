@@ -18,9 +18,9 @@
 //! no puede renombrar porque no escribe en `/home`) sí se abre siguiendo
 //! symlinks; sólo se verifican los componentes *por debajo* de ella.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -212,6 +212,127 @@ pub fn verify_tree_beneath(base: &Path, relative: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Escribe `content` en `base`/`relative` de forma **atómica** (un temporal en la
+/// misma carpeta y luego `rename`) y **sin seguir symlinks** en los componentes
+/// de `relative`. `base` es la raíz de confianza (se sigue), igual que en
+/// [`open_read_beneath`]; los directorios intermedios se abren con `O_NOFOLLOW` y
+/// el temporal se crea con `O_EXCL | O_NOFOLLOW`, así un symlink plantado por una
+/// app confinada no redirige la escritura (#51). El `rename` se hace dentro del
+/// mismo descriptor de directorio ya verificado, de modo que no vuelve a resolver
+/// la ruta. La carpeta que contiene el archivo final tiene que existir.
+pub fn write_beneath(base: &Path, relative: &Path, content: &[u8]) -> io::Result<()> {
+    let (dir, file_name) = walk_to_parent(base, relative)?;
+    write_in_dir(&dir, file_name, content)
+}
+
+/// Crea un temporal en `dir` (sin seguir symlinks y fallando si el nombre ya
+/// existe), escribe `content`, lo sincroniza y lo mueve al nombre final con un
+/// `rename` atómico dentro del mismo directorio. Ante cualquier error borra el
+/// temporal para no dejar basura.
+fn write_in_dir(dir: &OwnedFd, file_name: &OsStr, content: &[u8]) -> io::Result<()> {
+    let final_name = to_cstring(file_name)?;
+    let tmp_name = temp_name(file_name);
+    let tmp = to_cstring(&tmp_name)?;
+    // `O_EXCL | O_NOFOLLOW`: si alguien plantó ese nombre (symlink o no), falla en
+    // vez de escribir donde apunta. Modo `0600` (la carpeta de estado ya es 0700).
+    // SAFETY: `dir` es un fd de directorio válido; `tmp` es una cadena C válida.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido; tomamos su propiedad.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    // Sincronizar antes del `rename`: un corte no deja el archivo final a medias.
+    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlink_in_dir(dir, &tmp);
+        return Err(error);
+    }
+    drop(file);
+    // SAFETY: `dir` es un fd de directorio válido; `tmp` y `final_name` son
+    // cadenas C válidas.
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            dir.as_raw_fd(),
+            final_name.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        let _ = unlink_in_dir(dir, &tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Borra `name` dentro de `dir` (para limpiar el temporal).
+fn unlink_in_dir(dir: &OwnedFd, name: &CString) -> io::Result<()> {
+    // SAFETY: `dir` es un fd de directorio válido; `name` es una cadena C válida.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Crea `base`/`relative` como directorio —y los intermedios que falten— **sin
+/// seguir symlinks** en ningún componente de `relative`, en modo `0700`. `base`
+/// es la raíz de confianza (se sigue), igual que en [`open_read_beneath`] y
+/// [`write_beneath`]. Cada componente se crea con `mkdirat` y se reabre con
+/// `O_NOFOLLOW | O_DIRECTORY`: uno que ya exista como symlink hace fallar
+/// (`ENOTDIR`/`ELOOP`) en vez de seguirlo; uno que ya exista como directorio
+/// común se reutiliza. Cierra, del lado de la creación de la carpeta de estado,
+/// el mismo hueco que la lectura y la escritura ya cubren (#51).
+pub fn create_dir_beneath(base: &Path, relative: &Path) -> io::Result<()> {
+    let components = normal_components(relative)?;
+    let mut dir = open_base_dir(base)?;
+    for name in components {
+        dir = make_or_open_dir_component(&dir, name)?;
+    }
+    Ok(())
+}
+
+/// Crea `name` como subdirectorio de `parent` en modo `0700` y lo abre sin seguir
+/// symlinks; si ya existe, abre lo que haya (un symlink lo rechaza el `openat`
+/// con `O_NOFOLLOW`). Una carrera entre el `mkdirat` y el `openat` queda cubierta:
+/// se abre el componente resultante, que si es un symlink igual se rechaza.
+fn make_or_open_dir_component(parent: &OwnedFd, name: &OsStr) -> io::Result<OwnedFd> {
+    let c = to_cstring(name)?;
+    // SAFETY: `parent` es un fd de directorio válido; `c` es una cadena C válida.
+    let rc = unsafe { libc::mkdirat(parent.as_raw_fd(), c.as_ptr(), 0o700) };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        // `EEXIST` no es error: ya está; se abre lo que haya (un symlink falla).
+        if error.kind() != io::ErrorKind::AlreadyExists {
+            return Err(error);
+        }
+    }
+    open_dir_component(parent, name)
+}
+
+/// Un nombre temporal en la misma carpeta que el archivo final: un punto
+/// inicial, el nombre, y un sufijo con el pid y el instante para no chocar con
+/// otra escritura en curso.
+fn temp_name(file_name: &OsStr) -> OsString {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let mut name = OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".tmp.{}.{nanos}", std::process::id()));
+    name
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -373,6 +494,190 @@ mod tests {
             io::Error::last_os_error()
         );
         assert!(open_read_beneath(&t.0, Path::new("f")).is_err());
+    }
+
+    // ── write_beneath ────────────────────────────────────────────────────────
+
+    /// Lo que hay en una carpeta, ordenado: para ver que no queda un temporal.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn escribir_crea_el_archivo_con_su_contenido_y_sin_dejar_temporales() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("estado")).unwrap();
+        write_beneath(&t.0, Path::new("estado/provider.json"), b"{\"a\":1}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("estado/provider.json")).unwrap(),
+            "{\"a\":1}"
+        );
+        assert_eq!(names(&t.0.join("estado")), ["provider.json"]);
+    }
+
+    #[test]
+    fn escribir_reemplaza_el_contenido_anterior_entero() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("f"), "un contenido anterior bastante más largo").unwrap();
+        write_beneath(&t.0, Path::new("f"), b"corto").unwrap();
+        assert_eq!(std::fs::read_to_string(t.0.join("f")).unwrap(), "corto");
+        assert_eq!(names(&t.0), ["f"]);
+    }
+
+    #[test]
+    fn el_archivo_escrito_es_privado_del_usuario() {
+        let t = Tmp::new();
+        write_beneath(&t.0, Path::new("f"), b"x").unwrap();
+        let mode = std::fs::metadata(t.0.join("f")).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn un_lector_concurrente_ve_el_contenido_viejo_o_el_nuevo_nunca_a_medias() {
+        let t = Tmp::new();
+        let viejo = "a".repeat(256 * 1024);
+        let nuevo = "b".repeat(256 * 1024);
+        std::fs::write(t.0.join("f"), &viejo).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (dir, viejo, nuevo, done) =
+                (t.0.clone(), viejo.clone(), nuevo.clone(), done.clone());
+            std::thread::spawn(move || {
+                for round in 0..200 {
+                    let content = if round % 2 == 0 { &nuevo } else { &viejo };
+                    write_beneath(&dir, Path::new("f"), content.as_bytes()).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut reads = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let seen = std::fs::read_to_string(t.0.join("f")).unwrap();
+            assert!(
+                seen == viejo || seen == nuevo,
+                "contenido a medias: {} bytes",
+                seen.len()
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
+        assert!(reads > 0);
+    }
+
+    #[test]
+    fn escribir_no_sigue_un_directorio_intermedio_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("atacante")).unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("atacante"), t.0.join("home/estado")).unwrap();
+        let error =
+            write_beneath(&t.0.join("home"), Path::new("estado/provider.json"), b"x").unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
+        assert!(names(&t.0.join("atacante")).is_empty());
+    }
+
+    #[test]
+    fn un_archivo_final_symlink_se_reemplaza_sin_escribir_donde_apunta() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("secreto"), "intacto").unwrap();
+        symlink(t.0.join("secreto"), t.0.join("provider.json")).unwrap();
+        write_beneath(&t.0, Path::new("provider.json"), b"nuevo").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("secreto")).unwrap(),
+            "intacto"
+        );
+        let meta = std::fs::symlink_metadata(t.0.join("provider.json")).unwrap();
+        assert!(meta.file_type().is_file(), "el symlink quedó en pie");
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("provider.json")).unwrap(),
+            "nuevo"
+        );
+    }
+
+    #[test]
+    fn la_base_de_escritura_si_se_sigue_aunque_sea_un_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("real")).unwrap();
+        symlink(t.0.join("real"), t.0.join("home")).unwrap();
+        write_beneath(&t.0.join("home"), Path::new("f"), b"ok").unwrap();
+        assert_eq!(std::fs::read_to_string(t.0.join("real/f")).unwrap(), "ok");
+    }
+
+    #[test]
+    fn escribir_rechaza_rutas_con_punto_punto_o_vacias() {
+        let t = Tmp::new();
+        for bad in ["../f", "a/../f", "./f", "", "/f"] {
+            let error = write_beneath(&t.0, Path::new(bad), b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn escribir_en_una_carpeta_que_no_existe_falla_sin_crearla() {
+        let t = Tmp::new();
+        assert!(write_beneath(&t.0, Path::new("falta/f"), b"x").is_err());
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn si_el_rename_falla_no_queda_el_temporal() {
+        // El nombre final es una carpeta con contenido: el `rename` no puede.
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("f/dentro")).unwrap();
+        assert!(write_beneath(&t.0, Path::new("f"), b"x").is_err());
+        assert_eq!(names(&t.0), ["f"]);
+    }
+
+    #[test]
+    fn crear_carpetas_crea_los_intermedios_en_modo_0700_y_reutiliza_las_que_hay() {
+        let t = Tmp::new();
+        create_dir_beneath(&t.0, Path::new("a/b/c")).unwrap();
+        create_dir_beneath(&t.0, Path::new("a/b/c")).unwrap();
+        for dir in ["a", "a/b", "a/b/c"] {
+            let meta = std::fs::metadata(t.0.join(dir)).unwrap();
+            assert!(meta.is_dir(), "{dir}");
+            assert_eq!(meta.mode() & 0o777, 0o700, "{dir}");
+        }
+    }
+
+    #[test]
+    fn crear_carpetas_no_sigue_un_symlink_ni_crea_en_su_destino() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("atacante")).unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("atacante"), t.0.join("home/estado")).unwrap();
+        let error = create_dir_beneath(&t.0.join("home"), Path::new("estado/vasak")).unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
+        assert!(names(&t.0.join("atacante")).is_empty());
+    }
+
+    #[test]
+    fn crear_carpetas_rechaza_rutas_con_punto_punto_o_vacias() {
+        let t = Tmp::new();
+        for bad in ["../f", "a/../f", "./f", "", "/f"] {
+            let error = create_dir_beneath(&t.0, Path::new(bad)).unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn crear_carpetas_donde_hay_un_archivo_comun_falla() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("f"), "x").unwrap();
+        assert!(create_dir_beneath(&t.0, Path::new("f/sub")).is_err());
     }
 
     // Sin prueba: "el archivo es de otro uid" (`PermissionDenied`). Hace falta

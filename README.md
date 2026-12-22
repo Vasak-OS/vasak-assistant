@@ -63,8 +63,8 @@ El **proveedor remoto** —`backend`, `url`, `model`, `allow_remote`: qué model
 en qué dirección, y si la conversación puede salir de la máquina— vive en
 `provider.json`, dentro de la carpeta de estado que systemd crea con
 `StateDirectory=` (modo `0700`). Es un objeto JSON plano. Todo es opcional; sin el
-archivo, Ollama local. Lo va a escribir el panel de Configuración (fase 3); hasta
-entonces se edita a mano.
+archivo, Ollama local. Lo escribe el panel de Configuración por D-Bus
+(`SetProvider`, con `GetProvider` para leerlo): ya no se edita a mano.
 
 **No** va en `vasak.conf`: ese archivo lo puede escribir cualquier aplicación con
 acceso al home (una AppImage), y poniendo `allow_remote: true` y su propia URL
@@ -149,8 +149,10 @@ paquete instalado; no hay una excepción de desarrollo en el llavero.
 **Aplicaciones confinadas.** La memoria y las claves son de la persona, no de
 cada aplicación. Si quien llama está confinado por AppArmor (el bus informa su
 `LinuxSecurityLabel` y no es `unconfined`), `SetProviderKey`, `HasProviderKey`,
-`MemoryStatus`, `SetMemoryEnabled` y `ClearMemory` contestan
-`ar.net.vasak.os.Assistant.Error.AccessDenied`, y su `Chat` va sin memoria: no
+`SetProvider`, `MemoryStatus`, `SetMemoryEnabled` y `ClearMemory` contestan
+`ar.net.vasak.os.Assistant.Error.AccessDenied` —`SetProvider` porque no puede
+cambiar a dónde van las conversaciones; `GetProvider`, de sólo lectura y sin
+secretos, sigue abierto, igual que `Models`—, y su `Chat` va sin memoria: no
 se le pasan notas ni se aprende de lo que dice. `MemoryStatus` está cerrado
 porque lo que ocupa la memoria crece con el uso. `Capabilities` sigue abierto,
 pero a un confinado le informa `memory` como no disponible con un motivo fijo
@@ -184,6 +186,8 @@ viene apagada y queda para quien la encienda sabiendo este límite.
 |---|---|
 | `SetProviderKey(s url, s key) → ()` | Guarda la clave de esa dirección en la colección por omisión del llavero, reemplazando la anterior. La dirección se normaliza como la de `vasak.conf` (con `/` final); un host remoto tiene que ser `https`. La clave se recorta y va de 1 a 4096 bytes sin caracteres de control. `InvalidArgs` si algo no vale; `Unavailable` si el llavero está bloqueado (no abre ningún diálogo) o no responde. La clave nunca vuelve en un error ni va al registro. |
 | `HasProviderKey(s url) → b` | Si hay una clave guardada para esa dirección (aunque el llavero esté bloqueado). Con más de una para la misma dirección da `false`, porque el servicio no usa ninguna. Nunca devuelve la clave. |
+| `SetProvider(s backend, s url, s model, b allow_remote) → ()` | Escribe la selección de proveedor en `provider.json` (atómicamente y sin seguir symlinks). Una cadena vacía es un campo omitido (toma el default del backend). Valida con las mismas reglas que al elegir el backend (un remoto pide `allow_remote`, `https` y modelo); si no pasan, `InvalidArgs` con el motivo, sin tocar el archivo. La URL se guarda **normalizada** (sin consulta ni fragmento): una clave pegada en la dirección no queda en `provider.json` ni vuelve por `GetProvider`. Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte. La clave va en el llavero (`SetProviderKey`), no acá. |
+| `GetProvider() → (s backend, s url, s model, b allow_remote)` | La selección guardada en `provider.json`, tal cual, con cadenas vacías para los campos omitidos. Refleja lo guardado aunque sea una configuración que el servicio rechazaría, para que el formulario muestre lo que hay. Nunca devuelve la clave. |
 
 La clave queda atada a esa dirección: si la configuración cambia de servidor, la
 clave de antes no viaja al nuevo.
@@ -362,8 +366,9 @@ busctl --user call $d $p $d Chat ss "$id" "Hola, ¿quién sos?"
 
 Con AppArmor, `busctl` tiene perfil (en modo complain), así que cuenta como
 confinado: el `Chat` de arriba va **sin memoria** y `MemoryStatus`,
-`SetMemoryEnabled`, `ClearMemory`, `SetProviderKey` y `HasProviderKey` le contestan
-`AccessDenied`. Para la memoria y las claves, Configuración.
+`SetMemoryEnabled`, `ClearMemory`, `SetProviderKey`, `HasProviderKey` y
+`SetProvider` le contestan `AccessDenied` (`GetProvider` no: es de sólo lectura).
+Para la memoria, las claves y el proveedor, Configuración.
 
 Instalado, lo arranca systemd como servicio de usuario
 (`packaging/vasak-assistant.service`, parte de `graphical-session.target`) o
