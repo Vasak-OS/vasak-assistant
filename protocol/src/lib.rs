@@ -592,6 +592,15 @@ pub trait Assistant {
     /// `AccessDenied` si quien llama es una aplicación confinada (AppArmor).
     fn has_provider_key(&self, url: &str) -> Result<bool, Error>;
 
+    /// Si hay una sesión de login web (OAuth) activa contra Anthropic. Es lo que el
+    /// panel de Configuración consulta para mostrar si hay login web, al lado de
+    /// [`Self::has_provider_key`]. La sabe el broker (el único que corre `ant`); el
+    /// servicio se la pregunta. Nunca falla por el broker: si no se lo puede alcanzar
+    /// (no corre, socket caído, configuración rechazada) devuelve `false`.
+    ///
+    /// `AccessDenied` si quien llama es una aplicación confinada (AppArmor).
+    fn has_provider_session(&self) -> Result<bool, Error>;
+
     /// Cómo está la memoria. Para quien puede preguntar no falla (salvo el
     /// bus): cualquier problema llega como `available: false` con el motivo
     /// (también el de un proveedor remoto sin permiso, o el de un modelo por

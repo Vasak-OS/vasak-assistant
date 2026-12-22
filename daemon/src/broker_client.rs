@@ -232,6 +232,20 @@ impl ModelBackend for BrokerClient {
         })
     }
 
+    /// Le pregunta al broker (el único que corre `ant`) si hay una sesión de login web
+    /// (OAuth) activa. El pedido no es de modelo: el broker lo atiende antes de mirar la
+    /// config del modelo, así que los campos del sobre (proveedor, dirección) no influyen.
+    /// Ante cualquier falla —broker caído, socket que no responde, respuesta inesperada—
+    /// se degrada a `false`: la capacidad se ve «no disponible», nunca rota.
+    fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async move {
+            matches!(
+                self.request(BrokerRequest::HasOauthSession).await,
+                Ok(BrokerResponse::OauthSession(true))
+            )
+        })
+    }
+
     fn chat_tools<'a>(
         &'a self,
         messages: &'a [ChatMessage],

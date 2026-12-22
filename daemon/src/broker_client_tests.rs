@@ -152,6 +152,7 @@ async fn well_behaved() -> FakeBrokerSocket {
             content_type: "text/html".into(),
             body: "web".into(),
         })),
+        BrokerRequest::HasOauthSession => BrokerResponse::OauthSession(true),
     })
     .await
 }

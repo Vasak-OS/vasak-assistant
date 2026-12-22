@@ -376,10 +376,15 @@ impl AssistantService {
     /// que mataría la conexión que responde. `AccessDenied` para un llamador
     /// confinado: no puede cambiar a dónde van las conversaciones.
     ///
-    /// `auth_method` queda **a propósito** fuera de la firma D-Bus (acá y en
-    /// `GetProvider`, que siguen con 4 campos): el login web (OAuth) se conserva si ya
-    /// estaba y se vuelve a `api_key` al cambiar a otro backend (ver `store_provider`).
-    /// Exponerlo para que el panel lo elija es trabajo cross-repo en vasak-settings.
+    /// `auth_method` viaja como 5º campo (`api_key` por omisión, u `oauth` para el
+    /// login web de Anthropic): es lo que el panel de Configuración elige. El parseo es
+    /// tolerante (lo desconocido cae a `api_key`); `store_provider` lo saneá con
+    /// `select_backend`, que lo fuerza a `api_key` salvo que el backend sea Anthropic,
+    /// así no queda un `oauth` latente para otro proveedor.
+    // Cinco argumentos de la interfaz (`backend`, `url`, `model`, `allow_remote`,
+    // `auth_method`) más el `header` y la `connection` que inyecta zbus pasan el tope de
+    // clippy; son todos campos del contrato D-Bus, no hay nada que agrupar.
+    #[allow(clippy::too_many_arguments)]
     async fn set_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -388,32 +393,53 @@ impl AssistantService {
         url: &str,
         model: &str,
         allow_remote: bool,
+        auth_method: &str,
     ) -> Result<(), Error> {
         let call = Call::new("SetProvider", &header);
         let result = async {
             self.deny_confined(connection, &header).await?;
-            self.store_provider(backend, url, model, allow_remote).await
+            self.store_provider(backend, url, model, allow_remote, auth_method)
+                .await
         }
         .await;
         call.finish(result)
     }
 
     /// La selección de proveedor guardada en `provider.json`, tal cual: `(backend,
-    /// url, model, allow_remote)`, con cadenas vacías para los campos omitidos.
-    /// Refleja lo guardado aunque sea una configuración que el servicio
-    /// rechazaría, para que el formulario de Configuración muestre lo que hay.
-    /// Nunca devuelve la clave: la clave va en el llavero, y `SetProvider` guarda
-    /// la URL ya normalizada (sin consulta ni fragmento), así que un secreto
-    /// pegado en la dirección (`?key=sk-…`) no queda en `provider.json` ni sale por
-    /// acá. Sólo lectura y sin secretos: no se gatea a confinados, igual que
-    /// `Models` —la selección de proveedor no es un secreto—.
+    /// url, model, allow_remote, auth_method)`, con cadenas vacías para los campos de
+    /// texto omitidos (y `api_key` para el método por omisión). Refleja lo guardado
+    /// aunque sea una configuración que el servicio rechazaría, para que el formulario
+    /// de Configuración muestre lo que hay. Nunca devuelve la clave: la clave va en el
+    /// llavero, y `SetProvider` guarda la URL ya normalizada (sin consulta ni
+    /// fragmento), así que un secreto pegado en la dirección (`?key=sk-…`) no queda en
+    /// `provider.json` ni sale por acá. Sólo lectura y sin secretos: no se gatea a
+    /// confinados, igual que `Models` —la selección de proveedor no es un secreto—.
     async fn get_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<(String, String, String, bool), Error> {
+    ) -> Result<(String, String, String, bool, String), Error> {
         let call = Call::new("GetProvider", &header);
         let result = self.read_provider_selection().await;
         call.finish(Ok(result))
+    }
+
+    /// Si hay una sesión de login web (OAuth) activa contra Anthropic. Espejo de
+    /// `HasProviderKey` (misma puerta: `AccessDenied` para un llamador confinado), pero
+    /// la respuesta la sabe el broker, el único que corre `ant`. Nunca falla por el
+    /// broker: si no se lo puede alcanzar (no corre, socket caído, config rechazada), se
+    /// responde `false` —la capacidad se ve «no disponible», nunca rota—.
+    async fn has_provider_session(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, Error> {
+        let call = Call::new("HasProviderSession", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            Ok(self.provider_session_active().await)
+        }
+        .await;
+        call.finish(result)
     }
 
     /// Cómo está la memoria. Fuera de la puerta no falla: el problema va en el
@@ -1090,16 +1116,16 @@ impl AssistantService {
         url: &str,
         model: &str,
         allow_remote: bool,
+        auth_method: &str,
     ) -> Result<(), Error> {
         let mut provider = crate::config::Provider {
             backend: clean_arg(backend),
             url: clean_arg(url),
             model: clean_arg(model),
             allow_remote,
-            // `SetProvider` no trae `auth_method` en su firma D-Bus (queda a propósito
-            // fuera de la interfaz; ver `set_provider`/`get_provider`). Se decide abajo
-            // según el backend elegido.
-            auth_method: crate::config::AuthMethod::default(),
+            // El método llega por la firma D-Bus (parseo tolerante: lo desconocido cae a
+            // `api_key`). `select_backend`, abajo, lo saneá según el backend elegido.
+            auth_method: crate::config::AuthMethod::from_arg(auth_method),
         };
         let selection =
             crate::config::select_backend(&crate::config::provider_as_settings(&provider))
@@ -1110,31 +1136,15 @@ impl AssistantService {
         if provider.url.is_some() {
             provider.url = Some(selection.url.to_string());
         }
-        // El login web (OAuth) es sólo de Anthropic: si el preset nuevo es Anthropic se
-        // conserva el `auth_method` ya persistido (`SetProvider` no lo trae); con
-        // cualquier otro backend se vuelve a `api_key`, para no dejar un `oauth` latente
-        // en `provider.json` que reaparezca al volver a Anthropic.
-        let keep_oauth = selection.kind == crate::config::BackendKind::Anthropic;
+        // El método se toma ya saneado de la selección: `select_backend` fuerza `api_key`
+        // salvo que el backend sea Anthropic, así nunca queda un `oauth` latente en
+        // `provider.json` para un backend que no es Anthropic (ni hace falta leer el
+        // archivo previo: el método llega entero por la firma).
+        provider.auth_method = selection.auth_method;
         // `write_provider` revalida por su cuenta antes de tocar el archivo.
         tokio::task::spawn_blocking(move || {
             // Asume un único escritor de `provider.json`: `set_provider` está detrás de
             // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
-            if keep_oauth {
-                // Se conserva el `auth_method` ya persistido. Se usa la lectura falible:
-                // si el archivo existe pero no se puede leer, se rechaza en vez de
-                // reemplazarlo, para no perder en silencio una selección de login web
-                // (OAuth) guardada. Si no hay archivo, no hay nada que conservar y queda
-                // en `api_key`.
-                match crate::config::read_provider_result() {
-                    Ok(Some(previous)) => provider.auth_method = previous.auth_method,
-                    Ok(None) => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "no se pudo leer la configuración del proveedor para conservar el método de autenticación: {error}"
-                        ));
-                    }
-                }
-            }
             crate::config::write_provider(&provider)
         })
         .await
@@ -1147,10 +1157,11 @@ impl AssistantService {
     }
 
     /// La selección de proveedor guardada, tal cual: `(backend, url, model,
-    /// allow_remote)`, con cadenas vacías para los campos omitidos. La lectura
-    /// toca el disco, así que va por `spawn_blocking`; un fallo del hilo deja la
-    /// selección por omisión (local).
-    pub async fn read_provider_selection(&self) -> (String, String, String, bool) {
+    /// allow_remote, auth_method)`, con cadenas vacías para los campos de texto
+    /// omitidos y `api_key` para el método por omisión. La lectura toca el disco, así
+    /// que va por `spawn_blocking`; un fallo del hilo deja la selección por omisión
+    /// (local, `api_key`).
+    pub async fn read_provider_selection(&self) -> (String, String, String, bool, String) {
         tokio::task::spawn_blocking(|| {
             let provider = crate::config::read_provider();
             (
@@ -1158,10 +1169,19 @@ impl AssistantService {
                 provider.url.unwrap_or_default(),
                 provider.model.unwrap_or_default(),
                 provider.allow_remote,
+                provider.auth_method.as_str().to_owned(),
             )
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Si hay una sesión de login web (OAuth) activa. Se lo pregunta al backend, que en
+    /// producción es el puente al broker (el único que corre `ant`); un backend
+    /// rechazado —config no usable o sin socket— responde `false` por omisión. Nunca
+    /// propaga un error: la capacidad se ve «no disponible», nunca rota.
+    pub async fn provider_session_active(&self) -> bool {
+        self.backend.has_oauth_session().await
     }
 }
 
@@ -4096,7 +4116,7 @@ mod no_sender_tests {
                     "SetProvider",
                     // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
                     // escribiría nada en la carpeta de estado de quien corre la prueba.
-                    &("openai", "https://api.openai.com/v1", "m", false),
+                    &("openai", "https://api.openai.com/v1", "m", false, "api_key"),
                 )
                 .await
                 .map_err(Error::from),
@@ -4640,7 +4660,7 @@ mod log_tests {
                 "SetProvider",
                 // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
                 // escribiría nada en la carpeta de estado de quien corre la prueba.
-                &("openai", "https://api.openai.com/v1", "m", false),
+                &("openai", "https://api.openai.com/v1", "m", false, "api_key"),
             )
             .await;
 
@@ -6030,7 +6050,7 @@ mod provider_tests {
         let rig = rig(FixedLabel::none()).await;
         std::fs::create_dir_all(rig.file().join("dentro")).unwrap();
         let result = bare_service()
-            .store_provider("openai", "https://api.openai.com/v1", "m", true)
+            .store_provider("openai", "https://api.openai.com/v1", "m", true, "api_key")
             .await;
         assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
     }

@@ -184,6 +184,12 @@ impl ModelBackend for Limited {
         self.inner.supports_tools()
     }
 
+    fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+        // Sin cupo: es una consulta barata (el broker cachea el token de `ant`) y rara,
+        // de Configuración. No compite con los chats ni con los metadatos.
+        Box::pin(async move { self.inner.has_oauth_session().await })
+    }
+
     fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
         // Sin lugar libre, `Busy`: la consulta del modelo va con el cupo de
         // metadatos, no con el de los chats (#3).
