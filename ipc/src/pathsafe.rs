@@ -461,6 +461,147 @@ mod tests {
         assert!(open_read_beneath(&t.0, Path::new("f")).is_err());
     }
 
+    // ── write_beneath ────────────────────────────────────────────────────────
+
+    /// Lo que hay en una carpeta, ordenado: para ver que no queda un temporal.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn escribir_crea_el_archivo_con_su_contenido_y_sin_dejar_temporales() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("estado")).unwrap();
+        write_beneath(&t.0, Path::new("estado/provider.json"), b"{\"a\":1}").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("estado/provider.json")).unwrap(),
+            "{\"a\":1}"
+        );
+        assert_eq!(names(&t.0.join("estado")), ["provider.json"]);
+    }
+
+    #[test]
+    fn escribir_reemplaza_el_contenido_anterior_entero() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("f"), "un contenido anterior bastante más largo").unwrap();
+        write_beneath(&t.0, Path::new("f"), b"corto").unwrap();
+        assert_eq!(std::fs::read_to_string(t.0.join("f")).unwrap(), "corto");
+        assert_eq!(names(&t.0), ["f"]);
+    }
+
+    #[test]
+    fn el_archivo_escrito_es_privado_del_usuario() {
+        let t = Tmp::new();
+        write_beneath(&t.0, Path::new("f"), b"x").unwrap();
+        let mode = std::fs::metadata(t.0.join("f")).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    #[test]
+    fn un_lector_concurrente_ve_el_contenido_viejo_o_el_nuevo_nunca_a_medias() {
+        let t = Tmp::new();
+        let viejo = "a".repeat(256 * 1024);
+        let nuevo = "b".repeat(256 * 1024);
+        std::fs::write(t.0.join("f"), &viejo).unwrap();
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let writer = {
+            let (dir, viejo, nuevo, done) =
+                (t.0.clone(), viejo.clone(), nuevo.clone(), done.clone());
+            std::thread::spawn(move || {
+                for round in 0..200 {
+                    let content = if round % 2 == 0 { &nuevo } else { &viejo };
+                    write_beneath(&dir, Path::new("f"), content.as_bytes()).unwrap();
+                }
+                done.store(true, std::sync::atomic::Ordering::SeqCst);
+            })
+        };
+        let mut reads = 0;
+        while !done.load(std::sync::atomic::Ordering::SeqCst) {
+            let seen = std::fs::read_to_string(t.0.join("f")).unwrap();
+            assert!(
+                seen == viejo || seen == nuevo,
+                "contenido a medias: {} bytes",
+                seen.len()
+            );
+            reads += 1;
+        }
+        writer.join().unwrap();
+        assert!(reads > 0);
+    }
+
+    #[test]
+    fn escribir_no_sigue_un_directorio_intermedio_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("atacante")).unwrap();
+        std::fs::create_dir_all(t.0.join("home")).unwrap();
+        symlink(t.0.join("atacante"), t.0.join("home/estado")).unwrap();
+        let error =
+            write_beneath(&t.0.join("home"), Path::new("estado/provider.json"), b"x").unwrap_err();
+        assert!(matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP)
+        ));
+        assert!(names(&t.0.join("atacante")).is_empty());
+    }
+
+    #[test]
+    fn un_archivo_final_symlink_se_reemplaza_sin_escribir_donde_apunta() {
+        let t = Tmp::new();
+        std::fs::write(t.0.join("secreto"), "intacto").unwrap();
+        symlink(t.0.join("secreto"), t.0.join("provider.json")).unwrap();
+        write_beneath(&t.0, Path::new("provider.json"), b"nuevo").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("secreto")).unwrap(),
+            "intacto"
+        );
+        let meta = std::fs::symlink_metadata(t.0.join("provider.json")).unwrap();
+        assert!(meta.file_type().is_file(), "el symlink quedó en pie");
+        assert_eq!(
+            std::fs::read_to_string(t.0.join("provider.json")).unwrap(),
+            "nuevo"
+        );
+    }
+
+    #[test]
+    fn la_base_de_escritura_si_se_sigue_aunque_sea_un_symlink() {
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("real")).unwrap();
+        symlink(t.0.join("real"), t.0.join("home")).unwrap();
+        write_beneath(&t.0.join("home"), Path::new("f"), b"ok").unwrap();
+        assert_eq!(std::fs::read_to_string(t.0.join("real/f")).unwrap(), "ok");
+    }
+
+    #[test]
+    fn escribir_rechaza_rutas_con_punto_punto_o_vacias() {
+        let t = Tmp::new();
+        for bad in ["../f", "a/../f", "./f", "", "/f"] {
+            let error = write_beneath(&t.0, Path::new(bad), b"x").unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::InvalidInput, "{bad:?}");
+        }
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn escribir_en_una_carpeta_que_no_existe_falla_sin_crearla() {
+        let t = Tmp::new();
+        assert!(write_beneath(&t.0, Path::new("falta/f"), b"x").is_err());
+        assert!(names(&t.0).is_empty());
+    }
+
+    #[test]
+    fn si_el_rename_falla_no_queda_el_temporal() {
+        // El nombre final es una carpeta con contenido: el `rename` no puede.
+        let t = Tmp::new();
+        std::fs::create_dir_all(t.0.join("f/dentro")).unwrap();
+        assert!(write_beneath(&t.0, Path::new("f"), b"x").is_err());
+        assert_eq!(names(&t.0), ["f"]);
+    }
+
     // Sin prueba: "el archivo es de otro uid" (`PermissionDenied`). Hace falta
     // otro uid real para crearlo; un `chown` no se puede sin privilegios.
 }

@@ -1411,4 +1411,253 @@ mod tests {
         assert_eq!(ok.backend.as_deref(), Some("openai"));
         assert!(ok.allow_remote);
     }
+
+    // ── write_provider / read_provider ──────────────────────────────────────
+
+    /// Una carpeta de estado temporal como `$STATE_DIRECTORY` (fuera del home);
+    /// toma el entorno y lo restaura al terminar.
+    fn with_state_dir<T>(state: &std::path::Path, body: impl FnOnce() -> T) -> T {
+        let _env = ENV_LOCK.lock();
+        let old_state = std::env::var_os("STATE_DIRECTORY");
+        std::env::set_var("STATE_DIRECTORY", state);
+        let out = body();
+        match old_state {
+            Some(v) => std::env::set_var("STATE_DIRECTORY", v),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        out
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remote(model: &str) -> Provider {
+        Provider {
+            backend: Some("openai".into()),
+            url: Some("https://api.openai.com/v1".into()),
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            allow_remote: true,
+        }
+    }
+
+    #[test]
+    fn lo_que_se_guarda_con_write_provider_se_lee_igual_con_read_provider() {
+        let dir = temp_dir();
+        let casos = [
+            remote("gpt-4o-mini"),
+            Provider {
+                backend: Some("anthropic".into()),
+                url: None,
+                model: Some("claude-sonnet".into()),
+                allow_remote: true,
+            },
+            Provider {
+                backend: Some("ollama".into()),
+                url: Some("http://127.0.0.1:11434".into()),
+                model: None,
+                allow_remote: false,
+            },
+            Provider::default(),
+        ];
+        for provider in casos {
+            with_state_dir(&dir, || {
+                write_provider(&provider).unwrap();
+                assert_eq!(read_provider(), provider);
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_campo_omitido_se_guarda_sin_null_como_el_ejemplo_documentado() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+        };
+        with_state_dir(&dir, || write_provider(&provider).unwrap());
+        let text = std::fs::read_to_string(dir.join("provider.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!text.contains("null"), "{text}");
+        assert!(!text.contains("\"url\""), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"backend":"anthropic","model":"claude-sonnet","allow_remote":true})
+        );
+    }
+
+    #[test]
+    fn write_provider_rechaza_un_remoto_invalido_y_no_deja_archivo() {
+        let casos = [
+            (
+                "sin allow_remote",
+                Provider {
+                    allow_remote: false,
+                    ..remote("gpt-4o-mini")
+                },
+                "allow_remote",
+            ),
+            (
+                "por http",
+                Provider {
+                    url: Some("http://api.ejemplo.com/v1".into()),
+                    ..remote("m")
+                },
+                "https",
+            ),
+            ("sin modelo", remote(""), "elegir el modelo"),
+            (
+                "backend desconocido",
+                Provider {
+                    backend: Some("otro".into()),
+                    ..Provider::default()
+                },
+                "no existe",
+            ),
+        ];
+        for (name, provider, motivo) in casos {
+            let dir = temp_dir();
+            let result = with_state_dir(&dir, || write_provider(&provider));
+            let reason = result.expect_err(name);
+            assert!(reason.contains(motivo), "{name}: {reason}");
+            assert!(
+                std::fs::read_dir(&dir).unwrap().next().is_none(),
+                "{name}: no tenía que quedar nada en la carpeta"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn un_rechazo_no_toca_el_provider_json_que_ya_habia() {
+        let dir = temp_dir();
+        with_state_dir(&dir, || {
+            write_provider(&remote("gpt-4o-mini")).unwrap();
+            let antes = std::fs::read(dir.join("provider.json")).unwrap();
+            let sin_permiso = Provider {
+                allow_remote: false,
+                ..remote("gpt-4o-mini")
+            };
+            assert!(write_provider(&sin_permiso).is_err());
+            assert_eq!(std::fs::read(dir.join("provider.json")).unwrap(), antes);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_rechazo_de_write_provider_no_repite_la_clave_ni_la_direccion_con_credenciales() {
+        let dir = temp_dir();
+        let casos = [
+            Provider {
+                backend: Some("openai".into()),
+                url: Some(
+                    "https://usuario:sk-clavecanariaqzx@api.ejemplo.com/v1?k=sk-clavecanariaqzx"
+                        .into(),
+                ),
+                model: Some("m".into()),
+                allow_remote: true,
+            },
+            Provider {
+                url: Some("http://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
+                ..remote("m")
+            },
+            Provider {
+                allow_remote: false,
+                url: Some("https://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
+                ..remote("m")
+            },
+        ];
+        for provider in casos {
+            let reason = with_state_dir(&dir, || write_provider(&provider)).unwrap_err();
+            assert!(!reason.contains("clavecanariaqzx"), "{reason}");
+            assert!(!reason.contains("usuario:"), "{reason}");
+            assert!(!reason.contains("@"), "{reason}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_provider_devuelve_una_configuracion_invalida_guardada_tal_cual() {
+        // Una remota sin allow_remote: el servicio la rechazaría al arrancar,
+        // pero el formulario tiene que mostrar lo que hay, no «corregirla».
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join("provider.json"),
+            r#"{"backend":"openai","url":"http://api.ejemplo.com/v1","allow_remote":false}"#,
+        )
+        .unwrap();
+        let read = with_state_dir(&dir, read_provider);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            read,
+            Provider {
+                backend: Some("openai".into()),
+                url: Some("http://api.ejemplo.com/v1".into()),
+                model: None,
+                allow_remote: false,
+            }
+        );
+    }
+
+    #[test]
+    fn read_provider_sin_archivo_o_con_basura_devuelve_el_local_por_omision() {
+        let dir = temp_dir();
+        assert_eq!(with_state_dir(&dir, read_provider), Provider::default());
+        std::fs::write(dir.join("provider.json"), "{esto no es json").unwrap();
+        assert_eq!(with_state_dir(&dir, read_provider), Provider::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_as_settings_pasa_los_cuatro_campos_y_deja_el_resto_por_omision() {
+        let settings = provider_as_settings(&remote("gpt-4o-mini"));
+        assert_eq!(settings.backend.as_deref(), Some("openai"));
+        assert_eq!(settings.url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(settings.model.as_deref(), Some("gpt-4o-mini"));
+        assert!(settings.allow_remote);
+        assert!(!settings.share_memory_with_remote);
+        assert!(settings.web_allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_no_sigue_un_symlink_plantado_en_la_carpeta_de_estado() {
+        // Una app confinada renombra `~/.local/state` y deja un symlink a una
+        // carpeta suya (#51): la escritura no puede ir a parar allá.
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(atacante.join("vasak-assistant")).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(std::fs::read_dir(atacante.join("vasak-assistant"))
+            .unwrap()
+            .next()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_escribe_en_la_carpeta_de_estado_real() {
+        let home = temp_dir();
+        std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
+        let provider = remote("gpt-4o-mini");
+        let read = with_home(&home, || {
+            write_provider(&provider).unwrap();
+            read_provider()
+        });
+        let existe = home
+            .join(".local/state/vasak-assistant/provider.json")
+            .is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(existe);
+        assert_eq!(read, provider);
+    }
 }
