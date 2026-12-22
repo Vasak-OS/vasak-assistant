@@ -378,7 +378,7 @@ impl AssistantService {
     ///
     /// `auth_method` viaja como 5º campo (`api_key` por omisión, u `oauth` para el
     /// login web de Anthropic): es lo que el panel de Configuración elige. El parseo es
-    /// tolerante (lo desconocido cae a `api_key`); `store_provider` lo saneá con
+    /// tolerante (lo desconocido cae a `api_key`); `store_provider` lo sanea con
     /// `select_backend`, que lo fuerza a `api_key` salvo que el backend sea Anthropic,
     /// así no queda un `oauth` latente para otro proveedor.
     // Cinco argumentos de la interfaz (`backend`, `url`, `model`, `allow_remote`,
@@ -423,11 +423,14 @@ impl AssistantService {
         call.finish(Ok(result))
     }
 
-    /// Si hay una sesión de login web (OAuth) activa contra Anthropic. Espejo de
-    /// `HasProviderKey` (misma puerta: `AccessDenied` para un llamador confinado), pero
-    /// la respuesta la sabe el broker, el único que corre `ant`. Nunca falla por el
-    /// broker: si no se lo puede alcanzar (no corre, socket caído, config rechazada), se
-    /// responde `false` —la capacidad se ve «no disponible», nunca rota—.
+    /// Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible
+    /// por `ant`. El login web es de Anthropic, pero la respuesta es independiente del
+    /// proveedor configurado: dice si el login web está disponible, no contra qué backend
+    /// se usaría. Espejo de `HasProviderKey` (misma puerta: `AccessDenied` para un
+    /// llamador confinado), pero la respuesta la sabe el broker, el único que corre
+    /// `ant`. Nunca falla por el broker: si no se lo puede alcanzar (no corre, socket
+    /// caído, config rechazada), se responde `false` —la capacidad se ve «no
+    /// disponible», nunca rota—.
     async fn has_provider_session(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -1124,7 +1127,7 @@ impl AssistantService {
             model: clean_arg(model),
             allow_remote,
             // El método llega por la firma D-Bus (parseo tolerante: lo desconocido cae a
-            // `api_key`). `select_backend`, abajo, lo saneá según el backend elegido.
+            // `api_key`). `select_backend`, abajo, lo sanea según el backend elegido.
             auth_method: crate::config::AuthMethod::from_arg(auth_method),
         };
         let selection =
