@@ -431,6 +431,48 @@ mod tests {
         assert_eq!(inner.active_calls.load(Ordering::SeqCst), 1);
     }
 
+    /// Un backend que sólo sabe si hay sesión de login web.
+    struct WithSession(bool);
+
+    impl ModelBackend for WithSession {
+        fn info(&self) -> ModelInfo {
+            model_info("gpt")
+        }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn active_model(&self) -> BoxFuture<'_, Result<ModelInfo, BackendError>> {
+            Box::pin(async { Ok(model_info("gpt")) })
+        }
+        fn chat<'a>(&'a self, _: &'a [Message]) -> BoxFuture<'a, Result<String, BackendError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+            let session = self.0;
+            Box::pin(async move { session })
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_deja_pasar_si_hay_sesion_de_login_web() {
+        assert!(
+            Limited::new(Arc::new(WithSession(true)))
+                .has_oauth_session()
+                .await
+        );
+        assert!(
+            !Limited::new(Arc::new(WithSession(false)))
+                .has_oauth_session()
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn el_backend_rechazado_y_el_de_mentira_no_tienen_sesion_de_login_web() {
+        assert!(!rejected().has_oauth_session().await);
+        assert!(!Limited::new(Arc::new(rejected())).has_oauth_session().await);
+    }
+
     #[tokio::test]
     async fn limited_deja_pasar_la_info_y_los_errores_del_backend() {
         let rejected = Limited::new(Arc::new(rejected()));
