@@ -184,6 +184,16 @@ impl ModelBackend for Limited {
         self.inner.supports_tools()
     }
 
+    fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+        // Sin cupo: es una consulta puntual de Configuración, no en bucle, y no compite
+        // con los chats ni con los metadatos. Con sesión, el broker sirve el token de
+        // `ant` desde su caché corta (barata); sin sesión no cachea el negativo, así que
+        // puede spawnear `ant` hasta su timeout. Es tolerable para una llamada puntual;
+        // si Configuración llegara a sondearla seguido, conviene cachear el negativo en
+        // `AntTokenSource` antes que meter un cupo acá.
+        self.inner.has_oauth_session()
+    }
+
     fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
         // Sin lugar libre, `Busy`: la consulta del modelo va con el cupo de
         // metadatos, no con el de los chats (#3).
@@ -423,6 +433,48 @@ mod tests {
         let segundo = limited.active_model().await.unwrap();
         assert_eq!(primero, segundo);
         assert_eq!(inner.active_calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Un backend que sólo sabe si hay sesión de login web.
+    struct WithSession(bool);
+
+    impl ModelBackend for WithSession {
+        fn info(&self) -> ModelInfo {
+            model_info("gpt")
+        }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn active_model(&self) -> BoxFuture<'_, Result<ModelInfo, BackendError>> {
+            Box::pin(async { Ok(model_info("gpt")) })
+        }
+        fn chat<'a>(&'a self, _: &'a [Message]) -> BoxFuture<'a, Result<String, BackendError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+            let session = self.0;
+            Box::pin(async move { session })
+        }
+    }
+
+    #[tokio::test]
+    async fn limited_deja_pasar_si_hay_sesion_de_login_web() {
+        assert!(
+            Limited::new(Arc::new(WithSession(true)))
+                .has_oauth_session()
+                .await
+        );
+        assert!(
+            !Limited::new(Arc::new(WithSession(false)))
+                .has_oauth_session()
+                .await
+        );
+    }
+
+    #[tokio::test]
+    async fn el_backend_rechazado_y_el_de_mentira_no_tienen_sesion_de_login_web() {
+        assert!(!rejected().has_oauth_session().await);
+        assert!(!Limited::new(Arc::new(rejected())).has_oauth_session().await);
     }
 
     #[tokio::test]

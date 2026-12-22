@@ -376,10 +376,15 @@ impl AssistantService {
     /// que mataría la conexión que responde. `AccessDenied` para un llamador
     /// confinado: no puede cambiar a dónde van las conversaciones.
     ///
-    /// `auth_method` queda **a propósito** fuera de la firma D-Bus (acá y en
-    /// `GetProvider`, que siguen con 4 campos): el login web (OAuth) se conserva si ya
-    /// estaba y se vuelve a `api_key` al cambiar a otro backend (ver `store_provider`).
-    /// Exponerlo para que el panel lo elija es trabajo cross-repo en vasak-settings.
+    /// `auth_method` viaja como 5º campo (`api_key` por omisión, u `oauth` para el
+    /// login web de Anthropic): es lo que el panel de Configuración elige. El parseo es
+    /// tolerante (lo desconocido cae a `api_key`); `store_provider` lo sanea con
+    /// `select_backend`, que lo fuerza a `api_key` salvo que el backend sea Anthropic,
+    /// así no queda un `oauth` latente para otro proveedor.
+    // Cinco argumentos de la interfaz (`backend`, `url`, `model`, `allow_remote`,
+    // `auth_method`) más el `header` y la `connection` que inyecta zbus pasan el tope de
+    // clippy; son todos campos del contrato D-Bus, no hay nada que agrupar.
+    #[allow(clippy::too_many_arguments)]
     async fn set_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
@@ -388,32 +393,56 @@ impl AssistantService {
         url: &str,
         model: &str,
         allow_remote: bool,
+        auth_method: &str,
     ) -> Result<(), Error> {
         let call = Call::new("SetProvider", &header);
         let result = async {
             self.deny_confined(connection, &header).await?;
-            self.store_provider(backend, url, model, allow_remote).await
+            self.store_provider(backend, url, model, allow_remote, auth_method)
+                .await
         }
         .await;
         call.finish(result)
     }
 
     /// La selección de proveedor guardada en `provider.json`, tal cual: `(backend,
-    /// url, model, allow_remote)`, con cadenas vacías para los campos omitidos.
-    /// Refleja lo guardado aunque sea una configuración que el servicio
-    /// rechazaría, para que el formulario de Configuración muestre lo que hay.
-    /// Nunca devuelve la clave: la clave va en el llavero, y `SetProvider` guarda
-    /// la URL ya normalizada (sin consulta ni fragmento), así que un secreto
-    /// pegado en la dirección (`?key=sk-…`) no queda en `provider.json` ni sale por
-    /// acá. Sólo lectura y sin secretos: no se gatea a confinados, igual que
-    /// `Models` —la selección de proveedor no es un secreto—.
+    /// url, model, allow_remote, auth_method)`, con cadenas vacías para los campos de
+    /// texto omitidos (y `api_key` para el método por omisión). Refleja lo guardado
+    /// aunque sea una configuración que el servicio rechazaría, para que el formulario
+    /// de Configuración muestre lo que hay. Nunca devuelve la clave: la clave va en el
+    /// llavero, y `SetProvider` guarda la URL ya normalizada (sin consulta ni
+    /// fragmento), así que un secreto pegado en la dirección (`?key=sk-…`) no queda en
+    /// `provider.json` ni sale por acá. Sólo lectura y sin secretos: no se gatea a
+    /// confinados, igual que `Models` —la selección de proveedor no es un secreto—.
     async fn get_provider(
         &self,
         #[zbus(header)] header: Header<'_>,
-    ) -> Result<(String, String, String, bool), Error> {
+    ) -> Result<(String, String, String, bool, String), Error> {
         let call = Call::new("GetProvider", &header);
         let result = self.read_provider_selection().await;
         call.finish(Ok(result))
+    }
+
+    /// Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible
+    /// por `ant`. El login web es de Anthropic, pero la respuesta es independiente del
+    /// proveedor configurado: dice si el login web está disponible, no contra qué backend
+    /// se usaría. Espejo de `HasProviderKey` (misma puerta: `AccessDenied` para un
+    /// llamador confinado), pero la respuesta la sabe el broker, el único que corre
+    /// `ant`. Nunca falla por el broker: si no se lo puede alcanzar (no corre, socket
+    /// caído, config rechazada), se responde `false` —la capacidad se ve «no
+    /// disponible», nunca rota—.
+    async fn has_provider_session(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<bool, Error> {
+        let call = Call::new("HasProviderSession", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            Ok(self.provider_session_active().await)
+        }
+        .await;
+        call.finish(result)
     }
 
     /// Cómo está la memoria. Fuera de la puerta no falla: el problema va en el
@@ -1090,16 +1119,16 @@ impl AssistantService {
         url: &str,
         model: &str,
         allow_remote: bool,
+        auth_method: &str,
     ) -> Result<(), Error> {
         let mut provider = crate::config::Provider {
             backend: clean_arg(backend),
             url: clean_arg(url),
             model: clean_arg(model),
             allow_remote,
-            // `SetProvider` no trae `auth_method` en su firma D-Bus (queda a propósito
-            // fuera de la interfaz; ver `set_provider`/`get_provider`). Se decide abajo
-            // según el backend elegido.
-            auth_method: crate::config::AuthMethod::default(),
+            // El método llega por la firma D-Bus (parseo tolerante: lo desconocido cae a
+            // `api_key`). `select_backend`, abajo, lo sanea según el backend elegido.
+            auth_method: crate::config::AuthMethod::from_arg(auth_method),
         };
         let selection =
             crate::config::select_backend(&crate::config::provider_as_settings(&provider))
@@ -1110,31 +1139,15 @@ impl AssistantService {
         if provider.url.is_some() {
             provider.url = Some(selection.url.to_string());
         }
-        // El login web (OAuth) es sólo de Anthropic: si el preset nuevo es Anthropic se
-        // conserva el `auth_method` ya persistido (`SetProvider` no lo trae); con
-        // cualquier otro backend se vuelve a `api_key`, para no dejar un `oauth` latente
-        // en `provider.json` que reaparezca al volver a Anthropic.
-        let keep_oauth = selection.kind == crate::config::BackendKind::Anthropic;
+        // El método se toma ya saneado de la selección: `select_backend` fuerza `api_key`
+        // salvo que el backend sea Anthropic, así nunca queda un `oauth` latente en
+        // `provider.json` para un backend que no es Anthropic (ni hace falta leer el
+        // archivo previo: el método llega entero por la firma).
+        provider.auth_method = selection.auth_method;
         // `write_provider` revalida por su cuenta antes de tocar el archivo.
         tokio::task::spawn_blocking(move || {
             // Asume un único escritor de `provider.json`: `set_provider` está detrás de
             // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
-            if keep_oauth {
-                // Se conserva el `auth_method` ya persistido. Se usa la lectura falible:
-                // si el archivo existe pero no se puede leer, se rechaza en vez de
-                // reemplazarlo, para no perder en silencio una selección de login web
-                // (OAuth) guardada. Si no hay archivo, no hay nada que conservar y queda
-                // en `api_key`.
-                match crate::config::read_provider_result() {
-                    Ok(Some(previous)) => provider.auth_method = previous.auth_method,
-                    Ok(None) => {}
-                    Err(error) => {
-                        return Err(format!(
-                            "no se pudo leer la configuración del proveedor para conservar el método de autenticación: {error}"
-                        ));
-                    }
-                }
-            }
             crate::config::write_provider(&provider)
         })
         .await
@@ -1147,10 +1160,11 @@ impl AssistantService {
     }
 
     /// La selección de proveedor guardada, tal cual: `(backend, url, model,
-    /// allow_remote)`, con cadenas vacías para los campos omitidos. La lectura
-    /// toca el disco, así que va por `spawn_blocking`; un fallo del hilo deja la
-    /// selección por omisión (local).
-    pub async fn read_provider_selection(&self) -> (String, String, String, bool) {
+    /// allow_remote, auth_method)`, con cadenas vacías para los campos de texto
+    /// omitidos y `api_key` para el método por omisión. La lectura toca el disco, así
+    /// que va por `spawn_blocking`; un fallo del hilo deja la selección por omisión
+    /// (local, `api_key`).
+    pub async fn read_provider_selection(&self) -> (String, String, String, bool, String) {
         tokio::task::spawn_blocking(|| {
             let provider = crate::config::read_provider();
             (
@@ -1158,10 +1172,19 @@ impl AssistantService {
                 provider.url.unwrap_or_default(),
                 provider.model.unwrap_or_default(),
                 provider.allow_remote,
+                provider.auth_method.as_str().to_owned(),
             )
         })
         .await
         .unwrap_or_default()
+    }
+
+    /// Si hay una sesión de login web (OAuth) activa. Se lo pregunta al backend, que en
+    /// producción es el puente al broker (el único que corre `ant`); un backend
+    /// rechazado —config no usable o sin socket— responde `false` por omisión. Nunca
+    /// propaga un error: la capacidad se ve «no disponible», nunca rota.
+    pub async fn provider_session_active(&self) -> bool {
+        self.backend.has_oauth_session().await
     }
 }
 
@@ -4096,7 +4119,7 @@ mod no_sender_tests {
                     "SetProvider",
                     // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
                     // escribiría nada en la carpeta de estado de quien corre la prueba.
-                    &("openai", "https://api.openai.com/v1", "m", false),
+                    &("openai", "https://api.openai.com/v1", "m", false, "api_key"),
                 )
                 .await
                 .map_err(Error::from),
@@ -4640,7 +4663,7 @@ mod log_tests {
                 "SetProvider",
                 // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
                 // escribiría nada en la carpeta de estado de quien corre la prueba.
-                &("openai", "https://api.openai.com/v1", "m", false),
+                &("openai", "https://api.openai.com/v1", "m", false, "api_key"),
             )
             .await;
 
@@ -5791,14 +5814,29 @@ mod provider_tests {
             model: &str,
             allow_remote: bool,
         ) -> Result<(), Error> {
+            self.set_with(backend, url, model, allow_remote, "api_key")
+                .await
+        }
+
+        async fn set_with(
+            &self,
+            backend: &str,
+            url: &str,
+            model: &str,
+            allow_remote: bool,
+            auth_method: &str,
+        ) -> Result<(), Error> {
             self.proxy
                 .inner()
-                .call::<_, _, ()>("SetProvider", &(backend, url, model, allow_remote))
+                .call::<_, _, ()>(
+                    "SetProvider",
+                    &(backend, url, model, allow_remote, auth_method),
+                )
                 .await
                 .map_err(Error::from)
         }
 
-        async fn get(&self) -> Result<(String, String, String, bool), Error> {
+        async fn get(&self) -> Result<(String, String, String, bool, String), Error> {
             self.proxy
                 .inner()
                 .call("GetProvider", &())
@@ -5808,6 +5846,39 @@ mod provider_tests {
     }
 
     async fn rig(label: Arc<FixedLabel>) -> Rig {
+        rig_with_backend(label, Arc::new(FakeBackend::replying("hola"))).await
+    }
+
+    /// Un backend que sólo sabe si hay sesión de login web (el resto, lo de siempre).
+    struct SessionBackend {
+        session: bool,
+    }
+
+    impl ModelBackend for SessionBackend {
+        fn info(&self) -> vasak_assistant_protocol::ModelInfo {
+            FakeBackend::replying("").info()
+        }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn active_model(
+            &self,
+        ) -> BoxFuture<'_, Result<vasak_assistant_protocol::ModelInfo, BackendError>> {
+            Box::pin(async { Err(BackendError::Unavailable("x".into())) })
+        }
+        fn chat<'a>(
+            &'a self,
+            _: &'a [vasak_assistant_protocol::Message],
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
+            Box::pin(async { Ok(String::new()) })
+        }
+        fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+            let session = self.session;
+            Box::pin(async move { session })
+        }
+    }
+
+    async fn rig_with_backend(label: Arc<FixedLabel>, backend: Arc<dyn ModelBackend>) -> Rig {
         let env = ENV.lock().await;
         let state = TempDir::new();
         let old_state = std::env::var_os("STATE_DIRECTORY");
@@ -5816,7 +5887,7 @@ mod provider_tests {
         let memory = Arc::new(Memory::new(Some(state.memory_dir()), keys.clone()));
         let service = AssistantService {
             mail: Default::default(),
-            backend: Arc::new(FakeBackend::replying("hola")),
+            backend,
             conversations: Arc::default(),
             remote_allowed: false,
             secrets: keys,
@@ -5886,7 +5957,8 @@ mod provider_tests {
                 "openai".into(),
                 "https://api.openai.com/v1/".into(),
                 "gpt-4o-mini".into(),
-                true
+                true,
+                "api_key".into()
             )
         );
     }
@@ -5914,7 +5986,13 @@ mod provider_tests {
         rig.set(" ollama ", "   ", "", false).await.unwrap();
         assert_eq!(
             rig.get().await.unwrap(),
-            ("ollama".into(), String::new(), String::new(), false)
+            (
+                "ollama".into(),
+                String::new(),
+                String::new(),
+                false,
+                "api_key".into()
+            )
         );
         let text = rig.stored().unwrap();
         assert!(
@@ -5929,7 +6007,7 @@ mod provider_tests {
         )
         .await
         .unwrap();
-        let (_, url, model, _) = rig.get().await.unwrap();
+        let (_, url, model, _, _) = rig.get().await.unwrap();
         // La URL se recorta y se guarda normalizada (con barra final).
         assert_eq!(
             (url.as_str(), model.as_str()),
@@ -5942,7 +6020,13 @@ mod provider_tests {
         let rig = rig(FixedLabel::none()).await;
         assert_eq!(
             rig.get().await.unwrap(),
-            (String::new(), String::new(), String::new(), false)
+            (
+                String::new(),
+                String::new(),
+                String::new(),
+                false,
+                "api_key".into()
+            )
         );
     }
 
@@ -5960,7 +6044,8 @@ mod provider_tests {
                 "openai".into(),
                 "http://api.ejemplo.com/v1".into(),
                 String::new(),
-                false
+                false,
+                "api_key".into()
             )
         );
     }
@@ -6030,7 +6115,7 @@ mod provider_tests {
         let rig = rig(FixedLabel::none()).await;
         std::fs::create_dir_all(rig.file().join("dentro")).unwrap();
         let result = bare_service()
-            .store_provider("openai", "https://api.openai.com/v1", "m", true)
+            .store_provider("openai", "https://api.openai.com/v1", "m", true, "api_key")
             .await;
         assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
     }
@@ -6048,94 +6133,192 @@ mod provider_tests {
             rig.set("openai", &url, "gpt-4o-mini", true).await.unwrap();
             let texto = rig.stored().unwrap();
             assert!(!texto.contains(CANARY), "{url}: {texto}");
-            let (_, devuelta, _, _) = rig.get().await.unwrap();
+            let (_, devuelta, _, _, _) = rig.get().await.unwrap();
             assert_eq!(devuelta, "https://api.openai.com/v1/", "{url}");
         }
     }
 
+    // ── auth_method por la firma D-Bus (#75) ────────────────────────────────
+
+    fn stored_json(rig: &Rig) -> serde_json::Value {
+        serde_json::from_str(&rig.stored().expect("se escribió provider.json")).unwrap()
+    }
+
     #[tokio::test]
-    async fn guardar_un_preset_por_set_provider_conserva_el_login_web_ya_elegido() {
+    async fn el_login_web_de_anthropic_va_y_vuelve_por_set_y_get_provider() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set_with("anthropic", "", "claude-b", true, "oauth")
+            .await
+            .unwrap();
+        assert_eq!(stored_json(&rig)["auth_method"], "oauth");
+        let (backend, _, model, _, auth_method) = rig.get().await.unwrap();
+        assert_eq!(
+            (backend.as_str(), model.as_str(), auth_method.as_str()),
+            ("anthropic", "claude-b", "oauth")
+        );
+    }
+
+    #[tokio::test]
+    async fn la_clave_de_anthropic_va_y_vuelve_como_api_key_sin_escribir_el_campo() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set_with("anthropic", "", "claude-b", true, "api_key")
+            .await
+            .unwrap();
+        let texto = rig.stored().unwrap();
+        assert!(!texto.contains("auth_method"), "{texto}");
+        assert_eq!(rig.get().await.unwrap().4, "api_key");
+    }
+
+    #[tokio::test]
+    async fn el_metodo_de_autenticacion_se_lee_con_tolerancia() {
+        for (llega, queda) in [
+            ("oauth", "oauth"),
+            ("  OAuth ", "oauth"),
+            ("OAUTH", "oauth"),
+            ("api_key", "api_key"),
+            ("", "api_key"),
+            ("cualquier-cosa", "api_key"),
+            ("oauth2", "api_key"),
+        ] {
+            let rig = rig(FixedLabel::none()).await;
+            rig.set_with("anthropic", "", "claude-b", true, llega)
+                .await
+                .unwrap();
+            assert_eq!(rig.get().await.unwrap().4, queda, "llegó {llega:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_oauth_con_un_backend_que_no_es_anthropic_queda_en_api_key() {
+        for (backend, url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("ollama", "http://127.0.0.1:11434"),
+        ] {
+            let rig = rig(FixedLabel::none()).await;
+            rig.set_with(backend, url, "m", true, "oauth")
+                .await
+                .unwrap();
+            let texto = rig.stored().unwrap();
+            assert!(!texto.contains("oauth"), "{backend}: {texto}");
+            assert!(!texto.contains("auth_method"), "{backend}: {texto}");
+            assert_eq!(rig.get().await.unwrap().4, "api_key", "{backend}");
+        }
+    }
+
+    #[tokio::test]
+    async fn cambiar_de_anthropic_con_login_web_a_otro_backend_no_deja_oauth_latente() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set_with("anthropic", "", "claude-b", true, "oauth")
+            .await
+            .unwrap();
+        rig.set_with("openai", "https://api.openai.com/v1", "m", true, "api_key")
+            .await
+            .unwrap();
+        assert!(!rig.stored().unwrap().contains("oauth"));
+        // Volver a Anthropic sin pedir oauth no lo resucita: el método viene entero por
+        // la firma, no del archivo previo.
+        rig.set_with("anthropic", "", "claude-b", true, "api_key")
+            .await
+            .unwrap();
+        assert_eq!(rig.get().await.unwrap().4, "api_key");
+    }
+
+    #[tokio::test]
+    async fn el_metodo_viene_de_la_firma_y_no_del_provider_json_previo() {
+        // Antes se conservaba el `oauth` del archivo; ahora manda lo que llega.
         let rig = rig(FixedLabel::none()).await;
         std::fs::write(
             rig.file(),
             r#"{"backend":"anthropic","model":"claude-a","auth_method":"oauth","allow_remote":true}"#,
         )
         .unwrap();
-
-        // La firma D-Bus de `SetProvider` no trae `auth_method`.
-        rig.set("anthropic", "", "claude-b", true).await.unwrap();
-
-        let texto = rig.stored().unwrap();
-        let value: serde_json::Value = serde_json::from_str(&texto).unwrap();
-        assert_eq!(value["auth_method"], "oauth", "{texto}");
-        assert_eq!(value["model"], "claude-b", "{texto}");
-    }
-
-    #[tokio::test]
-    async fn guardar_un_preset_sin_login_web_previo_no_escribe_auth_method() {
-        let rig = rig(FixedLabel::none()).await;
-        rig.set("openai", "https://api.openai.com/v1", "m", true)
+        rig.set_with("anthropic", "", "claude-b", true, "api_key")
             .await
             .unwrap();
         let texto = rig.stored().unwrap();
-        assert!(!texto.contains("auth_method"), "{texto}");
+        assert!(!texto.contains("oauth"), "{texto}");
     }
 
     #[tokio::test]
-    async fn si_provider_json_existe_pero_no_se_puede_leer_guardar_anthropic_es_unavailable_y_no_lo_reemplaza(
-    ) {
-        use std::os::unix::fs::PermissionsExt;
+    async fn get_provider_devuelve_el_login_web_guardado_a_mano() {
         let rig = rig(FixedLabel::none()).await;
-        let original = r#"{"backend":"anthropic","auth_method":"oauth","allow_remote":true}"#;
-        std::fs::write(rig.file(), original).unwrap();
-        std::fs::set_permissions(rig.file(), std::fs::Permissions::from_mode(0o000)).unwrap();
-        // Con privilegios de root el 000 no impide leer: no se puede forzar el error
-        // de E/S y no hay nada que probar.
-        if std::fs::read(rig.file()).is_ok() {
-            return;
+        std::fs::write(
+            rig.file(),
+            r#"{"backend":"anthropic","auth_method":"oauth","allow_remote":true}"#,
+        )
+        .unwrap();
+        assert_eq!(rig.get().await.unwrap().4, "oauth");
+    }
+
+    // ── HasProviderSession (#75) ────────────────────────────────────────────
+
+    async fn session_of(rig: &Rig) -> Result<bool, Error> {
+        rig.proxy.has_provider_session().await
+    }
+
+    #[tokio::test]
+    async fn has_provider_session_dice_true_si_el_backend_tiene_sesion() {
+        let rig = rig_with_backend(
+            FixedLabel::none(),
+            Arc::new(SessionBackend { session: true }),
+        )
+        .await;
+        assert!(session_of(&rig).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn has_provider_session_dice_false_si_el_backend_no_tiene_sesion() {
+        let rig = rig_with_backend(
+            FixedLabel::none(),
+            Arc::new(SessionBackend { session: false }),
+        )
+        .await;
+        assert!(!session_of(&rig).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn has_provider_session_con_un_backend_sin_puente_o_rechazado_da_false_y_no_falla() {
+        // El de mentira de siempre no sabe de sesiones (default `false`).
+        {
+            // El `Rig` toma el candado del entorno hasta soltarse: se suelta antes del
+            // siguiente.
+            let sin_puente = rig(FixedLabel::none()).await;
+            assert!(!session_of(&sin_puente).await.unwrap());
         }
-
-        let result = rig.set("anthropic", "", "claude-b", true).await;
-
-        std::fs::set_permissions(rig.file(), std::fs::Permissions::from_mode(0o600)).unwrap();
-        assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
-        assert_eq!(
-            rig.stored().as_deref(),
-            Some(original),
-            "no debe reemplazarse lo que no se pudo leer"
-        );
+        // El rechazado (config no usable o sin socket) también: nunca propaga error.
+        let rechazado = rig_with_backend(
+            FixedLabel::none(),
+            Arc::new(crate::backend::RejectedBackend {
+                info: crate::test_support::model_info("gpt"),
+                reason: "No se puede usar esta configuración.".into(),
+            }),
+        )
+        .await;
+        assert!(!session_of(&rechazado).await.unwrap());
     }
 
     #[tokio::test]
-    async fn guardar_anthropic_sin_provider_json_previo_queda_con_clave_y_sin_el_campo() {
-        let rig = rig(FixedLabel::none()).await;
-        assert!(rig.stored().is_none());
-
-        rig.set("anthropic", "", "claude-b", true).await.unwrap();
-
-        let texto = rig.stored().unwrap();
-        assert!(!texto.contains("auth_method"), "{texto}");
-    }
-
-    #[tokio::test]
-    async fn guardar_otro_backend_con_login_web_previo_lo_vuelve_a_clave() {
-        for (backend, url) in [
-            ("openai", "https://api.openai.com/v1"),
-            ("ollama", "http://127.0.0.1:11434"),
+    async fn un_llamador_confinado_no_puede_preguntar_por_la_sesion() {
+        for (name, label) in [
+            ("confinado", FixedLabel::of(CONFINED)),
+            ("el bus no contesta", FixedLabel::failing()),
         ] {
-            let rig = rig(FixedLabel::none()).await;
-            std::fs::write(
-                rig.file(),
-                r#"{"backend":"anthropic","model":"claude-a","auth_method":"oauth","allow_remote":true}"#,
-            )
-            .unwrap();
-
-            rig.set(backend, url, "m", true).await.unwrap();
-
-            let texto = rig.stored().unwrap();
-            assert!(!texto.contains("auth_method"), "{backend}: {texto}");
-            assert!(!texto.contains("oauth"), "{backend}: {texto}");
+            // Con sesión activa: si la puerta faltara, el confinado vería `true`.
+            let rig = rig_with_backend(label, Arc::new(SessionBackend { session: true })).await;
+            let result = session_of(&rig).await;
+            assert!(
+                matches!(result, Err(Error::AccessDenied(_))),
+                "{name}: {result:?}"
+            );
         }
+    }
+
+    #[tokio::test]
+    async fn provider_session_active_pregunta_al_backend() {
+        let mut service = bare_service();
+        assert!(!service.provider_session_active().await);
+        service.backend = Arc::new(SessionBackend { session: true });
+        assert!(service.provider_session_active().await);
     }
 
     #[tokio::test]
@@ -6194,7 +6377,8 @@ mod provider_tests {
                 "openai".into(),
                 "https://api.openai.com/v1".into(),
                 "m".into(),
-                true
+                true,
+                "api_key".into()
             )
         );
         assert_eq!(

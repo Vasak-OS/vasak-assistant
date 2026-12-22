@@ -156,7 +156,8 @@ paquete instalado; no hay una excepción de desarrollo en el llavero.
 **Aplicaciones confinadas.** La memoria y las claves son de la persona, no de
 cada aplicación. Si quien llama está confinado por AppArmor (el bus informa su
 `LinuxSecurityLabel` y no es `unconfined`), `SetProviderKey`, `HasProviderKey`,
-`SetProvider`, `MemoryStatus`, `SetMemoryEnabled` y `ClearMemory` contestan
+`SetProvider`, `HasProviderSession`, `MemoryStatus`, `SetMemoryEnabled` y
+`ClearMemory` contestan
 `ar.net.vasak.os.Assistant.Error.AccessDenied` —`SetProvider` porque no puede
 cambiar a dónde van las conversaciones; `GetProvider`, de sólo lectura y sin
 secretos, sigue abierto, igual que `Models`—, y su `Chat` va sin memoria: no
@@ -193,8 +194,9 @@ viene apagada y queda para quien la encienda sabiendo este límite.
 |---|---|
 | `SetProviderKey(s url, s key) → ()` | Guarda la clave de esa dirección en la colección por omisión del llavero, reemplazando la anterior. La dirección se normaliza como la de `vasak.conf` (con `/` final); un host remoto tiene que ser `https`. La clave se recorta y va de 1 a 4096 bytes sin caracteres de control. `InvalidArgs` si algo no vale; `Unavailable` si el llavero está bloqueado (no abre ningún diálogo) o no responde. La clave nunca vuelve en un error ni va al registro. |
 | `HasProviderKey(s url) → b` | Si hay una clave guardada para esa dirección (aunque el llavero esté bloqueado). Con más de una para la misma dirección da `false`, porque el servicio no usa ninguna. Nunca devuelve la clave. |
-| `SetProvider(s backend, s url, s model, b allow_remote) → ()` | Escribe la selección de proveedor en `provider.json` (atómicamente y sin seguir symlinks). Una cadena vacía es un campo omitido (toma el default del backend). Valida con las mismas reglas que al elegir el backend (un remoto pide `allow_remote`, `https` y modelo); si no pasan, `InvalidArgs` con el motivo, sin tocar el archivo. La URL se guarda **normalizada** (sin consulta ni fragmento): una clave pegada en la dirección no queda en `provider.json` ni vuelve por `GetProvider`. Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte. La clave va en el llavero (`SetProviderKey`), no acá. |
-| `GetProvider() → (s backend, s url, s model, b allow_remote)` | La selección guardada en `provider.json`, tal cual, con cadenas vacías para los campos omitidos. Refleja lo guardado aunque sea una configuración que el servicio rechazaría, para que el formulario muestre lo que hay. Nunca devuelve la clave. |
+| `SetProvider(s backend, s url, s model, b allow_remote, s auth_method) → ()` | Escribe la selección de proveedor en `provider.json` (atómicamente y sin seguir symlinks). Una cadena vacía es un campo omitido (toma el default del backend). `auth_method` es `api_key` (por omisión) u `oauth` (login web); el parseo es tolerante (lo desconocido cae a `api_key`) y se sanea según el backend (sólo Anthropic puede quedar en `oauth`; para los demás vuelve a `api_key`). Valida con las mismas reglas que al elegir el backend (un remoto pide `allow_remote`, `https` y modelo); si no pasan, `InvalidArgs` con el motivo, sin tocar el archivo. La URL se guarda **normalizada** (sin consulta ni fragmento): una clave pegada en la dirección no queda en `provider.json` ni vuelve por `GetProvider`. Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte. La clave va en el llavero (`SetProviderKey`), no acá. |
+| `GetProvider() → (s backend, s url, s model, b allow_remote, s auth_method)` | La selección guardada en `provider.json`, tal cual, con cadenas vacías para los campos de texto omitidos y `api_key` para el método por omisión. Refleja lo guardado aunque sea una configuración que el servicio rechazaría, para que el formulario muestre lo que hay. Nunca devuelve la clave. |
+| `HasProviderSession() → b` | Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible por `ant`. **Es independiente del proveedor configurado**: dice si el login web está disponible, no contra qué backend se usaría. La respuesta la sabe el broker (el único que corre `ant`); si no se lo puede alcanzar (no corre, socket caído, configuración rechazada) devuelve `false`. Nunca devuelve el token. |
 
 La clave queda atada a esa dirección: si la configuración cambia de servidor, la
 clave de antes no viaja al nuevo.
@@ -373,8 +375,9 @@ busctl --user call $d $p $d Chat ss "$id" "Hola, ¿quién sos?"
 
 Con AppArmor, `busctl` tiene perfil (en modo complain), así que cuenta como
 confinado: el `Chat` de arriba va **sin memoria** y `MemoryStatus`,
-`SetMemoryEnabled`, `ClearMemory`, `SetProviderKey`, `HasProviderKey` y
-`SetProvider` le contestan `AccessDenied` (`GetProvider` no: es de sólo lectura).
+`SetMemoryEnabled`, `ClearMemory`, `SetProviderKey`, `HasProviderKey`,
+`SetProvider` y `HasProviderSession` le contestan `AccessDenied` (`GetProvider`
+no: es de sólo lectura).
 Para la memoria, las claves y el proveedor, Configuración.
 
 Instalado, lo arranca systemd como servicio de usuario

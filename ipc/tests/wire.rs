@@ -42,6 +42,7 @@ fn every_variant() -> Vec<BrokerRequest> {
         BrokerRequest::WebFetch {
             url: "https://ejemplo.com/pagina".into(),
         },
+        BrokerRequest::HasOauthSession,
     ];
     for request in &all {
         match request {
@@ -54,18 +55,25 @@ fn every_variant() -> Vec<BrokerRequest> {
             | BrokerRequest::ChatLocalOnly { .. }
             | BrokerRequest::ChatTools { .. }
             | BrokerRequest::ChatToolsLocalOnly { .. }
-            | BrokerRequest::WebFetch { .. } => {}
+            | BrokerRequest::WebFetch { .. }
+            | BrokerRequest::HasOauthSession => {}
         }
     }
     all
 }
 
-/// Los pedidos de **modelo**: todas las variantes menos `WebFetch`, la excepción
-/// sancionada. Ninguno de estos puede nombrar un destino.
+/// Los pedidos de **modelo**: todas las variantes menos `WebFetch` y
+/// `HasOauthSession`, las dos que no pasan por un `ModelBackend`. Ninguno de estos
+/// puede nombrar un destino.
 fn model_requests() -> Vec<BrokerRequest> {
     every_variant()
         .into_iter()
-        .filter(|request| !matches!(request, BrokerRequest::WebFetch { .. }))
+        .filter(|request| {
+            !matches!(
+                request,
+                BrokerRequest::WebFetch { .. } | BrokerRequest::HasOauthSession
+            )
+        })
         .collect()
 }
 

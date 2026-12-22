@@ -80,6 +80,27 @@ impl AuthMethod {
     fn is_default(&self) -> bool {
         matches!(self, AuthMethod::ApiKey)
     }
+
+    /// El método como cadena, la misma que serializa `serde` (`snake_case`): para
+    /// cruzar la firma D-Bus de `GetProvider`, donde viaja como texto.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            AuthMethod::ApiKey => "api_key",
+            AuthMethod::Oauth => "oauth",
+        }
+    }
+
+    /// Parsea el método que llega por la firma D-Bus de `SetProvider`. Tolerante:
+    /// `oauth` (sin importar mayúsculas ni espacios) es el login web; cualquier otra
+    /// cosa —incluida la cadena vacía o un valor desconocido— cae a `ApiKey`, igual
+    /// que un `provider.json` sin el campo (`serde(default)`).
+    pub fn from_arg(value: &str) -> Self {
+        if value.trim().eq_ignore_ascii_case("oauth") {
+            AuthMethod::Oauth
+        } else {
+            AuthMethod::ApiKey
+        }
+    }
 }
 
 /// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
@@ -482,6 +503,11 @@ pub fn provider_as_settings(provider: &Provider) -> Settings {
         url: provider.url.clone(),
         model: provider.model.clone(),
         allow_remote: provider.allow_remote,
+        // El método de autenticación también se copia, para que [`select_backend`] lo
+        // sanee (lo fuerza a `ApiKey` salvo que el backend sea Anthropic): así quien
+        // escribe `provider.json` puede tomar de `selection.auth_method` un método ya
+        // sin un `oauth` latente para un backend que no es Anthropic.
+        auth_method: provider.auth_method,
         ..Settings::default()
     }
 }
@@ -673,51 +699,6 @@ fn read_provider_text() -> Option<String> {
     let mut content = String::new();
     std::io::Read::read_to_string(&mut file, &mut content).ok()?;
     Some(content)
-}
-
-/// Como [`read_provider_text`] pero **distingue «no está» de «no se pudo leer»**:
-/// `Ok(None)` si el archivo (o su carpeta) no existe, `Err` ante cualquier otro
-/// fallo al abrir o al leer (permiso, symlink plantado, E/S). No traga el error,
-/// para que quien escribe pueda negarse a reemplazar un `provider.json` que existe
-/// pero no se puede leer.
-fn read_provider_text_result() -> std::io::Result<Option<String>> {
-    let Some(path) = provider_path() else {
-        return Ok(None);
-    };
-    let opened = match home_relative(&path) {
-        Some((home, relative)) => crate::pathsafe::open_read_beneath(&home, &relative),
-        None => std::fs::File::open(&path),
-    };
-    let mut file = match opened {
-        Ok(file) => file,
-        // «No está» es el caso normal (instalación limpia, o uso sólo con clave).
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error),
-    };
-    let mut content = String::new();
-    std::io::Read::read_to_string(&mut file, &mut content)?;
-    Ok(Some(content))
-}
-
-/// Lee `provider.json` **distinguiendo «no está» de «ilegible»**. `Ok(None)`: no
-/// hay archivo (proveedor local por omisión). `Ok(Some(provider))`: se leyó —un
-/// JSON inválido cae al proveedor por omisión con un `warn!`, igual que
-/// [`read_provider_opt`]; lo que importa acá es el fallo de E/S, no el JSON roto—.
-/// `Err`: el archivo existe pero no se pudo leer; quien escribe debe negarse a
-/// reemplazarlo para no perder en silencio la selección guardada (p. ej. el login
-/// web OAuth). A diferencia de [`read_provider`], no es para mostrar: es para
-/// decidir con seguridad antes de sobrescribir.
-pub fn read_provider_result() -> std::io::Result<Option<Provider>> {
-    let Some(content) = read_provider_text_result()? else {
-        return Ok(None);
-    };
-    match provider_from_json(&content) {
-        Ok(provider) => Ok(Some(provider)),
-        Err(reason) => {
-            tracing::warn!("{reason}; se usa el backend local por omisión");
-            Ok(Some(Provider::default()))
-        }
-    }
 }
 
 /// Si `path` cuelga del home, devuelve el home y la parte relativa; si no (o si
@@ -2116,5 +2097,53 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         assert!(!texto.contains("\"url\""), "{texto}");
+    }
+
+    // ── auth_method por la firma D-Bus (#75) ────────────────────────────────
+
+    #[test]
+    fn el_metodo_de_autenticacion_se_escribe_igual_que_lo_serializa_serde() {
+        assert_eq!(AuthMethod::ApiKey.as_str(), "api_key");
+        assert_eq!(AuthMethod::Oauth.as_str(), "oauth");
+        for method in [AuthMethod::ApiKey, AuthMethod::Oauth] {
+            assert_eq!(
+                serde_json::to_string(&method).unwrap(),
+                format!("\"{}\"", method.as_str())
+            );
+        }
+    }
+
+    #[test]
+    fn el_metodo_de_autenticacion_se_parsea_con_tolerancia() {
+        for texto in ["oauth", "OAuth", "OAUTH", "  oauth\t"] {
+            assert_eq!(AuthMethod::from_arg(texto), AuthMethod::Oauth, "{texto:?}");
+        }
+        for texto in ["api_key", "", "   ", "oauth2", "login", "cualquier-cosa"] {
+            assert_eq!(AuthMethod::from_arg(texto), AuthMethod::ApiKey, "{texto:?}");
+        }
+    }
+
+    #[test]
+    fn provider_as_settings_copia_el_metodo_y_select_backend_lo_sanea() {
+        let provider = |backend: &str, url: Option<&str>| Provider {
+            backend: Some(backend.into()),
+            url: url.map(str::to_owned),
+            model: Some("m".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::Oauth,
+        };
+        let anthropic = provider_as_settings(&provider("anthropic", None));
+        assert_eq!(anthropic.auth_method, AuthMethod::Oauth);
+        assert_eq!(
+            select_backend(&anthropic).unwrap().auth_method,
+            AuthMethod::Oauth
+        );
+        let openai = provider_as_settings(&provider("openai", Some("https://api.openai.com/v1")));
+        assert_eq!(openai.auth_method, AuthMethod::Oauth, "se copia tal cual");
+        assert_eq!(
+            select_backend(&openai).unwrap().auth_method,
+            AuthMethod::ApiKey,
+            "con otro backend se fuerza a api_key"
+        );
     }
 }

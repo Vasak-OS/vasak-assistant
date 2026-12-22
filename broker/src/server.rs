@@ -215,6 +215,16 @@ impl State {
         if let BrokerRequest::WebFetch { url } = request {
             return BrokerResponse::Web(crate::web::fetch(&self.web_allowed, &url).await);
         }
+        // La sesión del login web tampoco es un pedido de modelo: la sabe sólo el
+        // broker (el único que corre `ant`), independiente de la config del modelo. Se
+        // atiende acá, antes de `backend()` y de los chequeos de proveedor/dirección,
+        // para que Configuración pueda consultarla aunque el backend del modelo esté
+        // rechazado o apunte a otro proveedor. Sin sesión, sin `ant` o ante cualquier
+        // error, `access_token()` da `None`: se responde `false` («no disponible, nunca
+        // roto»).
+        if let BrokerRequest::HasOauthSession = request {
+            return BrokerResponse::OauthSession(self.tokens.access_token().await.is_some());
+        }
         // Si el demonio resolvió un proveedor y no es el que sirve el broker, la
         // config cambió y se reinició uno solo de los dos procesos: se rechaza el
         // pedido en vez de mandarlo, para que la conversación no salga hacia el
@@ -296,10 +306,13 @@ async fn dispatch(backend: &dyn ModelBackend, request: BrokerRequest) -> BrokerR
         BrokerRequest::ChatToolsLocalOnly { messages, tools } => {
             BrokerResponse::Turn(backend.chat_tools_local_only(&messages, &tools).await)
         }
-        // `WebFetch` no es un pedido de modelo: `handle` lo atiende antes de llegar
-        // acá (no usa un `ModelBackend`).
+        // `WebFetch` y `HasOauthSession` no son pedidos de modelo: `handle` los atiende
+        // antes de llegar acá (no usan un `ModelBackend`).
         BrokerRequest::WebFetch { .. } => {
             unreachable!("WebFetch se atiende en handle, antes del despacho al modelo")
+        }
+        BrokerRequest::HasOauthSession => {
+            unreachable!("HasOauthSession se atiende en handle, antes del despacho al modelo")
         }
     }
 }
@@ -321,9 +334,11 @@ fn rejected_response(request: &BrokerRequest, rejection: &Rejection) -> BrokerRe
         BrokerRequest::ChatTools { .. } | BrokerRequest::ChatToolsLocalOnly { .. } => {
             BrokerResponse::Turn(Err(unavailable()))
         }
-        // `WebFetch` no llega acá (lo atiende `handle` antes de `backend()`); el
-        // brazo existe para el `match` exhaustivo. Si llegara, «no disponible».
+        // `WebFetch` y `HasOauthSession` no llegan acá (los atiende `handle` antes de
+        // `backend()`); los brazos existen para el `match` exhaustivo. Si llegaran: web
+        // «no disponible», y la sesión como no activa (`false`).
         BrokerRequest::WebFetch { .. } => BrokerResponse::Web(Err(unavailable())),
+        BrokerRequest::HasOauthSession => BrokerResponse::OauthSession(false),
     }
 }
 

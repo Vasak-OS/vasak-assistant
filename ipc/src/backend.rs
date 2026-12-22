@@ -175,6 +175,15 @@ pub trait ModelBackend: Send + Sync {
         false
     }
 
+    /// Si hay una sesión de login web (OAuth) activa contra el proveedor. Por omisión
+    /// `false`: sólo el cliente del broker lo sabe de verdad (es el único que llega al
+    /// broker, el único que corre `ant`). Un backend rechazado, o cualquiera que no sea
+    /// el puente de red, responde `false` —no hay sesión que mostrar—, que es también el
+    /// resultado seguro cuando no se puede consultar («no disponible, nunca roto»).
+    fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { false })
+    }
+
     /// Si el **modelo efectivo** admite herramientas: no alcanza con que el
     /// backend las hable (Ollama), el modelo instalado tiene que tener la
     /// capacidad `tools`. Por omisión responde [`Self::supports_tools`], para
