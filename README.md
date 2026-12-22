@@ -33,6 +33,13 @@ El servicio y el contrato:
     renovar a mano. El login web es sólo para Anthropic; los demás backends usan
     siempre clave.
 
+    > El login web necesita la CLI de Anthropic (`ant`) instalada en
+    > **`/usr/bin/ant`** —la que trae el paquete del sistema—. El broker la ejecuta
+    > por esa ruta absoluta (por seguridad: no busca en el `PATH`), así que una
+    > instalación en otra ruta (`GOPATH/bin`, `~/go/bin`, `~/.local/bin`…) **no la
+    > usa**: con `auth_method: oauth` y sin `ant` en `/usr/bin/ant`, Anthropic queda
+    > no disponible con el motivo. El `api_key` no necesita `ant`.
+
   Las conversaciones viven en memoria y se pierden al cerrar el servicio.
 
 Todavía no tiene ninguna capacidad sobre datos del usuario —correo, calendario,

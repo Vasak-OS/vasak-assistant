@@ -108,6 +108,16 @@ ProtectHome=read-only
 # (instalación limpia, o uso sólo con api_key): sin él, un dir ausente haría fallar el
 # namespace (226/NAMESPACE) y el broker no arrancaría —rompiendo TODO el acceso a
 # modelos, no sólo OAuth—.
+#
+# Pero ese guion tiene un costo: si la carpeta no existe al armar el namespace, el
+# bind se salta, y un `ant auth login` posterior la crea FUERA del servicio —el
+# broker, con su namespace ya armado, no la ve como escribible y no persiste el token
+# rotado—. Por eso se crea acá, antes de que systemd arme el sandbox. El prefijo `+`
+# corre el mkdir fuera del sandbox (si no, `ProtectHome=read-only` haría fallar la
+# escritura en el home); el `-` no aborta el arranque si no se pudiera crear (no
+# romper TODO el acceso a modelos por esto). Cada comando Exec* arma su namespace al
+# lanzarse, así que para cuando arranca el broker la carpeta ya existe y el bind toma.
+ExecStartPre=+-/usr/bin/mkdir -p %h/.config/anthropic
 ReadWritePaths=-%h/.config/anthropic
 RuntimeDirectory=vasak-assistant
 RuntimeDirectoryMode=0700

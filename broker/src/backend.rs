@@ -182,6 +182,14 @@ impl<P: Provider> HttpBackend<P> {
         operation: &'static str,
     ) -> Result<Response, BackendError> {
         let credential = self.credential().await;
+        // En modo login web, sin token no hay a quién pedirle (falta `ant` o no hay
+        // sesión): se devuelve «no disponible» con la guía de login en vez de mandar
+        // el pedido sin autorización, que sólo volvería 401. En modo clave, en
+        // cambio, un endpoint local sin clave sigue estando disponible, así que ahí
+        // no se corta: se deja que el pedido salga.
+        if self.auth_method == AuthMethod::Oauth && credential.is_none() {
+            return Err(self.key_missing());
+        }
         let response = self
             .provider
             .authorize(
