@@ -27,7 +27,7 @@ use vasak_assistant_ipc::{
 use vasak_assistant_protocol::{Message, ModelInfo};
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolDef};
-use crate::config::{provider_name, BackendKind, Selection};
+use crate::config::{provider_name, AuthMethod, BackendKind, Selection};
 use crate::keyring::SecretSource;
 use crate::skills::web::WebFetcher;
 
@@ -72,8 +72,15 @@ impl BrokerClient {
     ///
     /// La **clave** sólo viaja para los remotos (OpenAI y Anthropic) y sólo si está
     /// en el llavero, leída por esa misma dirección base.
+    ///
+    /// Con **login web** (`auth_method == Oauth`, sólo Anthropic) el demonio no toca
+    /// ninguna credencial: no consulta el llavero y el sobre va sin clave. El token
+    /// lo obtiene el broker (`ant`); la dirección sí viaja, como siempre.
     async fn envelope_key(&self) -> (Option<String>, Option<String>) {
         let base = Some(self.selection.url.as_str().to_owned());
+        if self.selection.auth_method == AuthMethod::Oauth {
+            return (None, base);
+        }
         if !matches!(
             self.selection.kind,
             BackendKind::OpenAi | BackendKind::Anthropic
@@ -94,10 +101,17 @@ impl BrokerClient {
     /// llamada ni retiene el permiso de `Limited`.
     async fn request(&self, request: BrokerRequest) -> Result<BrokerResponse, BackendError> {
         let (api_key, key_base_url) = self.envelope_key().await;
+        // Sólo se marca el login web; para la clave se manda `None`, que un broker de
+        // cualquier versión interpreta como el camino de siempre (`x-api-key`).
+        let auth_method = match self.selection.auth_method {
+            AuthMethod::Oauth => Some(AuthMethod::Oauth),
+            AuthMethod::ApiKey => None,
+        };
         let envelope = BrokerEnvelope {
             api_key,
             key_base_url,
             provider: Some(provider_name(self.selection.kind).to_string()),
+            auth_method,
             request,
         };
         let exchange = async {

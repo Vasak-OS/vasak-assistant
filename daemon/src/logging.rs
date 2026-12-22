@@ -384,6 +384,7 @@ mod startup_tests {
             url: Some("https://usuariocanario:clavecanaria@api.ejemplo.com/v1/cuentacanaria?token=consultacanaria".into()),
             model: Some("modelo-canario".into()),
             allow_remote,
+            auth_method: vasak_assistant_ipc::config::AuthMethod::default(),
             share_memory_with_remote: share,
             share_mail_with_remote: false,
             share_calendar_with_remote: false,

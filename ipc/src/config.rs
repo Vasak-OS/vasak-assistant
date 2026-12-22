@@ -51,10 +51,41 @@ pub const DEFAULT_OPENAI_URL: &str = "http://127.0.0.1:8080/v1";
 /// La Messages API de Anthropic. Es remoto: pide `allow_remote`, https y modelo.
 pub const DEFAULT_ANTHROPIC_URL: &str = "https://api.anthropic.com/v1";
 
+/// Cómo se autentica el pedido de modelo contra el proveedor.
+///
+/// - `ApiKey` (por omisión): una clave del llavero va en la cabecera del pedido
+///   (`x-api-key` en Anthropic, `Authorization: Bearer` en OpenAI). La lee el
+///   demonio y se la pasa al broker en el sobre.
+/// - `Oauth`: el login web de Anthropic (`ant auth login`). El token lo obtiene y
+///   refresca el **broker** corriendo `ant`; el demonio no toca ninguna credencial
+///   y el sobre no lleva ninguna. Sólo Anthropic la usa; en cualquier otro backend
+///   se fuerza `ApiKey`.
+///
+/// Serializa `api_key` / `oauth`. Un `provider.json` viejo sin el campo queda en
+/// `ApiKey`, igual que hoy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMethod {
+    #[default]
+    ApiKey,
+    Oauth,
+}
+
+impl AuthMethod {
+    /// Para `skip_serializing_if` en [`Provider`]: el valor por omisión (la clave)
+    /// no se escribe en `provider.json`, para que el archivo quede como el ejemplo
+    /// documentado (sólo `oauth`, que no es el default, aparece). Al leerlo, un
+    /// campo ausente vuelve a `ApiKey` (`serde(default)`), así que el viaje de ida y
+    /// vuelta se conserva.
+    fn is_default(&self) -> bool {
+        matches!(self, AuthMethod::ApiKey)
+    }
+}
+
 /// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
-/// decisión de proveedor (`backend`, `url`, `model`, `allow_remote`) sale de
-/// `provider.json` (ver [`read_settings`]); el resto, de la sección `assistant`
-/// de `vasak.conf`. Lo que falta toma el valor por omisión.
+/// decisión de proveedor (`backend`, `url`, `model`, `allow_remote`,
+/// `auth_method`) sale de `provider.json` (ver [`read_settings`]); el resto, de la
+/// sección `assistant` de `vasak.conf`. Lo que falta toma el valor por omisión.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -72,6 +103,11 @@ pub struct Settings {
     /// puede escribir): es el permiso que decide si la conversación sale de la
     /// caja, y por eso no se confía desde `vasak.conf`.
     pub allow_remote: bool,
+    /// Cómo se autentica contra el proveedor: `api_key` (por omisión) u `oauth`
+    /// (login web vía `ant`, sólo Anthropic). De `provider.json`, como el resto de
+    /// la decisión de proveedor: lo que diga `vasak.conf` se descarta.
+    /// [`select_backend`] lo fuerza a `ApiKey` salvo cuando el backend es Anthropic.
+    pub auth_method: AuthMethod,
     /// Si la memoria del asistente se usa también con un backend remoto (se
     /// manda en el contexto y se aprende de esas conversaciones). Por omisión
     /// no: con un remoto, la memoria no se lee ni se escribe.
@@ -133,6 +169,10 @@ pub struct Selection {
     /// El host es de loopback. Sale de la dirección, no de lo que alguien
     /// declare.
     pub local: bool,
+    /// Cómo autenticar: con clave del llavero (`ApiKey`) o con el token del login
+    /// web (`Oauth`). Sólo es `Oauth` cuando el backend es Anthropic; para los demás
+    /// [`select_backend`] lo deja en `ApiKey`.
+    pub auth_method: AuthMethod,
 }
 
 impl Selection {
@@ -235,11 +275,20 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
     // Ollama—, así que no se le exige https ni modelo explícito.
     let transport_local = is_local(&url);
     let cloud = kind == BackendKind::Ollama && model.as_deref().is_some_and(is_ollama_cloud_model);
+    // El método de autenticación sólo tiene sentido para Anthropic (el login web es
+    // suyo); OpenAI y Ollama usan siempre clave. Así un `auth_method: oauth` pegado
+    // en la config de otro backend no cambia cómo se le habla.
+    let auth_method = if kind == BackendKind::Anthropic {
+        settings.auth_method
+    } else {
+        AuthMethod::ApiKey
+    };
     let selection = Selection {
         kind,
         local: transport_local && !cloud,
         url,
         model,
+        auth_method,
     };
     if selection.local {
         return Ok(selection);
@@ -407,6 +456,12 @@ pub struct Provider {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub allow_remote: bool,
+    /// Cómo autenticar: `api_key` (por omisión) u `oauth` (login web vía `ant`).
+    /// Un `provider.json` viejo sin el campo queda en `ApiKey`. Como los demás
+    /// campos, el valor por omisión (`api_key`) no se serializa (ver
+    /// [`AuthMethod::is_default`]): sólo `oauth` queda escrito, y se lee igual.
+    #[serde(skip_serializing_if = "AuthMethod::is_default")]
+    pub auth_method: AuthMethod,
 }
 
 /// `provider.json` como [`Provider`]. Un archivo ilegible o con tipos que no
@@ -544,12 +599,14 @@ pub fn read_settings() -> Settings {
     settings.url = None;
     settings.model = None;
     settings.allow_remote = false;
+    settings.auth_method = AuthMethod::default();
     match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
             settings.url = provider.url;
             settings.model = provider.model;
             settings.allow_remote = provider.allow_remote;
+            settings.auth_method = provider.auth_method;
         }
         None if conf_had_provider => {
             let destino = provider_path()
@@ -618,6 +675,51 @@ fn read_provider_text() -> Option<String> {
     Some(content)
 }
 
+/// Como [`read_provider_text`] pero **distingue «no está» de «no se pudo leer»**:
+/// `Ok(None)` si el archivo (o su carpeta) no existe, `Err` ante cualquier otro
+/// fallo al abrir o al leer (permiso, symlink plantado, E/S). No traga el error,
+/// para que quien escribe pueda negarse a reemplazar un `provider.json` que existe
+/// pero no se puede leer.
+fn read_provider_text_result() -> std::io::Result<Option<String>> {
+    let Some(path) = provider_path() else {
+        return Ok(None);
+    };
+    let opened = match home_relative(&path) {
+        Some((home, relative)) => crate::pathsafe::open_read_beneath(&home, &relative),
+        None => std::fs::File::open(&path),
+    };
+    let mut file = match opened {
+        Ok(file) => file,
+        // «No está» es el caso normal (instalación limpia, o uso sólo con clave).
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content)?;
+    Ok(Some(content))
+}
+
+/// Lee `provider.json` **distinguiendo «no está» de «ilegible»**. `Ok(None)`: no
+/// hay archivo (proveedor local por omisión). `Ok(Some(provider))`: se leyó —un
+/// JSON inválido cae al proveedor por omisión con un `warn!`, igual que
+/// [`read_provider_opt`]; lo que importa acá es el fallo de E/S, no el JSON roto—.
+/// `Err`: el archivo existe pero no se pudo leer; quien escribe debe negarse a
+/// reemplazarlo para no perder en silencio la selección guardada (p. ej. el login
+/// web OAuth). A diferencia de [`read_provider`], no es para mostrar: es para
+/// decidir con seguridad antes de sobrescribir.
+pub fn read_provider_result() -> std::io::Result<Option<Provider>> {
+    let Some(content) = read_provider_text_result()? else {
+        return Ok(None);
+    };
+    match provider_from_json(&content) {
+        Ok(provider) => Ok(Some(provider)),
+        Err(reason) => {
+            tracing::warn!("{reason}; se usa el backend local por omisión");
+            Ok(Some(Provider::default()))
+        }
+    }
+}
+
 /// Si `path` cuelga del home, devuelve el home y la parte relativa; si no (o si
 /// no hay home), `None`.
 fn home_relative(path: &Path) -> Option<(PathBuf, PathBuf)> {
@@ -661,6 +763,7 @@ mod tests {
             url: some(url),
             model: some(model),
             allow_remote,
+            auth_method: AuthMethod::default(),
             share_memory_with_remote: false,
             share_mail_with_remote: false,
             share_calendar_with_remote: false,
@@ -1339,6 +1442,43 @@ mod tests {
     }
 
     #[test]
+    fn el_login_web_se_lee_de_provider_json() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("provider.json"),
+            r#"{"backend":"anthropic","model":"m","auth_method":"oauth","allow_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.auth_method, AuthMethod::Oauth);
+        assert_eq!(
+            select_backend(&read).unwrap().auth_method,
+            AuthMethod::Oauth
+        );
+    }
+
+    #[test]
+    fn el_login_web_no_se_puede_pedir_desde_vasak_conf() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"backend":"anthropic","auth_method":"oauth"}}"#,
+        )
+        .unwrap();
+        let state = root.join("estado-vacio");
+        std::fs::create_dir_all(&state).unwrap();
+        let read = with_env(Some(&state), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read.auth_method, AuthMethod::ApiKey);
+    }
+
+    #[test]
     fn el_proveedor_de_vasak_conf_se_ignora_y_queda_local() {
         let root = temp_root();
         let conf = root.join("vasak.conf");
@@ -1488,6 +1628,7 @@ mod tests {
             url: Some("https://api.openai.com/v1".into()),
             model: (!model.is_empty()).then(|| model.to_owned()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         }
     }
 
@@ -1506,12 +1647,14 @@ mod tests {
                 url: None,
                 model: Some("claude-sonnet".into()),
                 allow_remote: true,
+                auth_method: AuthMethod::default(),
             },
             Provider {
                 backend: Some("ollama".into()),
                 url: Some("http://127.0.0.1:11434/".into()),
                 model: None,
                 allow_remote: false,
+                auth_method: AuthMethod::default(),
             },
             Provider::default(),
         ];
@@ -1532,6 +1675,7 @@ mod tests {
             url: None,
             model: Some("claude-sonnet".into()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         };
         with_state_dir(&dir, || write_provider(&provider).unwrap());
         let text = std::fs::read_to_string(dir.join("provider.json")).unwrap();
@@ -1543,6 +1687,66 @@ mod tests {
             value,
             serde_json::json!({"backend":"anthropic","model":"claude-sonnet","allow_remote":true})
         );
+    }
+
+    #[test]
+    fn guardar_oauth_con_write_provider_y_releer_da_oauth() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::Oauth,
+        };
+        let (leido, texto) = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            (
+                read_provider(),
+                std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(leido, provider);
+        assert_eq!(leido.auth_method, AuthMethod::Oauth);
+        let value: serde_json::Value = serde_json::from_str(&texto).unwrap();
+        assert_eq!(value["auth_method"], "oauth", "{texto}");
+    }
+
+    #[test]
+    fn con_api_key_por_omision_el_campo_no_se_escribe_y_se_relee_como_api_key() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+            auth_method: AuthMethod::ApiKey,
+        };
+        let (leido, texto) = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            (
+                read_provider(),
+                std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!texto.contains("auth_method"), "{texto}");
+        assert_eq!(leido.auth_method, AuthMethod::ApiKey);
+    }
+
+    #[test]
+    fn un_provider_json_con_api_key_explicito_se_relee_como_api_key() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("provider.json"),
+            r#"{"backend":"anthropic","auth_method":"api_key","allow_remote":true}"#,
+        )
+        .unwrap();
+        let leido = with_state_dir(&dir, read_provider);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(leido.auth_method, AuthMethod::ApiKey);
     }
 
     #[test]
@@ -1615,6 +1819,7 @@ mod tests {
                 ),
                 model: Some("m".into()),
                 allow_remote: true,
+                auth_method: AuthMethod::default(),
             },
             Provider {
                 url: Some("http://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
@@ -1654,6 +1859,7 @@ mod tests {
                 url: Some("http://api.ejemplo.com/v1".into()),
                 model: None,
                 allow_remote: false,
+                auth_method: AuthMethod::default(),
             }
         );
     }
@@ -1902,6 +2108,7 @@ mod tests {
             url: None,
             model: Some("claude-sonnet".into()),
             allow_remote: true,
+            auth_method: AuthMethod::default(),
         };
         let texto = with_state_dir(&dir, || {
             write_provider(&provider).unwrap();

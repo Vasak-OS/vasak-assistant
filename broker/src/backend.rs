@@ -16,9 +16,10 @@ use vasak_assistant_protocol::{Message, ModelInfo};
 
 use vasak_assistant_ipc::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn, ToolDef};
 
-use crate::config::Selection;
+use crate::config::{AuthMethod, Selection};
 use crate::http::{self, CHAT_TIMEOUT, LIST_TIMEOUT};
-use crate::keyring::{SecretSource, ITEM_SERVICE};
+use crate::keyring::{ApiKey, RequestKey, SecretSource, ITEM_SERVICE};
+use crate::token::TokenSource;
 
 /// Tope de páginas al listar modelos: con la página máxima (1000) alcanza de
 /// sobra para cualquier proveedor real; es sólo una red de seguridad contra un
@@ -33,6 +34,11 @@ const MAX_MODEL_PAGES: usize = 50;
 /// respuesta buena). Se deja margen para el envoltorio JSON de la respuesta.
 const MAX_MODELS_BYTES: usize = vasak_assistant_ipc::MAX_FRAME_BYTES - 1024;
 
+/// El host oficial de la API de Anthropic. El token del login web (la credencial de
+/// la cuenta entera) sólo se adjunta a este host o a un loopback (ver
+/// [`HttpBackend::oauth_host_allowed`]).
+const ANTHROPIC_HOST: &str = "api.anthropic.com";
+
 /// Lo propio de cada proveedor HTTP: su nombre para el registro, cómo autoriza el
 /// pedido, la ruta y el cuerpo del chat (con y sin herramientas) y cómo lee cada
 /// respuesta. El resto lo pone [`HttpBackend`].
@@ -44,10 +50,18 @@ pub trait Provider: Default + Send + Sync + 'static {
     /// `messages`). Es también el nombre que va al registro de ese pedido.
     fn chat_endpoint(&self) -> &'static str;
 
-    /// Le agrega al pedido las cabeceras de autorización. `key` es la clave del
-    /// llavero ya expuesta, o `None` si no hay; marcarla como sensible para que no
-    /// aparezca en ningún `Debug` es cosa del proveedor.
-    fn authorize(&self, request: RequestBuilder, key: Option<&str>) -> RequestBuilder;
+    /// Le agrega al pedido las cabeceras de autorización. `credential` es la
+    /// credencial ya expuesta (la clave del llavero con `ApiKey`, o el token del
+    /// login web con `Oauth`), o `None` si no hay; marcarla como sensible para que no
+    /// aparezca en ningún `Debug` es cosa del proveedor. `auth_method` dice con qué
+    /// cabecera presentarla: sólo Anthropic la distingue (`x-api-key` vs
+    /// `Authorization: Bearer`); los demás backends la ignoran.
+    fn authorize(
+        &self,
+        request: RequestBuilder,
+        credential: Option<&str>,
+        auth_method: AuthMethod,
+    ) -> RequestBuilder;
 
     /// El cuerpo del `POST` de chat sin herramientas.
     fn chat_body(&self, model: &str, messages: &[Message]) -> serde_json::Value;
@@ -81,15 +95,39 @@ pub struct HttpBackend<P: Provider> {
     selection: Selection,
     secrets: Arc<dyn SecretSource>,
     provider: P,
+    /// Cómo autenticar los pedidos: con la clave del llavero (`ApiKey`, lo de
+    /// siempre) o con el token del login web (`Oauth`, que da [`Self::tokens`]).
+    auth_method: AuthMethod,
+    /// La fuente del token del login web. Sólo se usa con `auth_method == Oauth`
+    /// (sólo Anthropic); con `ApiKey` queda en `None`.
+    tokens: Option<Arc<dyn TokenSource>>,
 }
 
 impl<P: Provider> HttpBackend<P> {
+    /// Un backend que autentica con la clave del llavero (`x-api-key` /
+    /// `Authorization: Bearer`), el camino de siempre.
     pub fn new(client: Client, selection: Selection, secrets: Arc<dyn SecretSource>) -> Self {
         Self {
             client,
             selection,
             secrets,
             provider: P::default(),
+            auth_method: AuthMethod::ApiKey,
+            tokens: None,
+        }
+    }
+
+    /// Un backend que autentica con el token del login web (`Authorization: Bearer`,
+    /// sólo Anthropic): el token sale de `tokens` (el broker, vía `ant`), no del
+    /// llavero. No lleva clave; la fuente de secretos es una vacía.
+    pub fn new_oauth(client: Client, selection: Selection, tokens: Arc<dyn TokenSource>) -> Self {
+        Self {
+            client,
+            selection,
+            secrets: Arc::new(RequestKey::new(None)),
+            provider: P::default(),
+            auth_method: AuthMethod::Oauth,
+            tokens: Some(tokens),
         }
     }
 
@@ -97,20 +135,68 @@ impl<P: Provider> HttpBackend<P> {
         &self.selection.url
     }
 
+    /// La credencial para un pedido, según el método: la clave del llavero
+    /// (`ApiKey`) o el token del login web que da el broker (`Oauth`). Las dos son
+    /// un [`ApiKey`] ya validado; `None` si no hay.
+    async fn credential(&self) -> Option<ApiKey> {
+        match self.auth_method {
+            AuthMethod::ApiKey => self.secrets.api_key(self.base().as_str()).await,
+            AuthMethod::Oauth => {
+                // Defensa en profundidad: el token del login web es la credencial de la
+                // cuenta entera. Sólo se adjunta al host oficial de Anthropic; nunca a un
+                // loopback ni a otro host remoto, aunque la config (`provider.json`, ya
+                // protegida) apuntara a otro lado. Un destino que no cumple va sin
+                // credencial → 401 → «no disponible», en vez de llevarle el bearer a un
+                // tercero. Espeja el guard de `key_base_url` de la rama de clave.
+                if !self.oauth_host_allowed() {
+                    tracing::warn!(
+                        "no se adjunta el token del login web: la dirección del modelo no es la de Anthropic"
+                    );
+                    return None;
+                }
+                match &self.tokens {
+                    Some(tokens) => tokens.access_token().await,
+                    None => None,
+                }
+            }
+        }
+    }
+
+    /// Si la dirección del modelo puede recibir el token del login web: sólo el host
+    /// oficial de Anthropic. El login web es de Anthropic y no tiene otro destino
+    /// legítimo —tampoco un loopback—, así que cualquier otro host no recibe el token
+    /// (el pedido queda «no disponible»). Defensa en profundidad.
+    fn oauth_host_allowed(&self) -> bool {
+        self.base().host_str() == Some(ANTHROPIC_HOST)
+    }
+
     /// `operation` es el nombre de lo que se pide (`models`, el endpoint de chat):
     /// es lo que va al registro, y no la ruta, que en una pasarela puede llevar un
-    /// id de cuenta o un token. La clave sale del llavero en cada pedido, así una
-    /// clave nueva sirve sin reiniciar; si no hay, el pedido va sin autorización y
-    /// un servidor que la exige contesta 401, que se informa como «no disponible».
+    /// id de cuenta o un token. La credencial sale en cada pedido (ver
+    /// [`Self::credential`]): con `ApiKey`, del llavero —así una clave nueva sirve sin
+    /// reiniciar—; con `Oauth`, el token del broker. Si no hay, el pedido va sin
+    /// autorización y un 401 se informa como «no disponible».
     async fn send(
         &self,
         request: RequestBuilder,
         operation: &'static str,
     ) -> Result<Response, BackendError> {
-        let key = self.secrets.api_key(self.base().as_str()).await;
+        let credential = self.credential().await;
+        // En modo login web, sin token no hay a quién pedirle (falta `ant` o no hay
+        // sesión): se devuelve «no disponible» con la guía de login en vez de mandar
+        // el pedido sin autorización, que sólo volvería 401. En modo clave, en
+        // cambio, un endpoint local sin clave sigue estando disponible, así que ahí
+        // no se corta: se deja que el pedido salga.
+        if self.auth_method == AuthMethod::Oauth && credential.is_none() {
+            return Err(self.key_missing());
+        }
         let response = self
             .provider
-            .authorize(request, key.as_ref().map(|key| key.expose()))
+            .authorize(
+                request,
+                credential.as_ref().map(|credential| credential.expose()),
+                self.auth_method,
+            )
             .send()
             .await
             .map_err(|error| http::map_error(self.base(), error))?;
@@ -160,10 +246,18 @@ impl<P: Provider> HttpBackend<P> {
     fn key_missing(&self) -> BackendError {
         // Sólo el origen: la ruta de una pasarela puede llevar un id de cuenta
         // o un token, y este texto se registra.
-        BackendError::Unavailable(format!(
-            "{} pide una clave y en el llavero no hay ninguna válida para esa dirección: guardala desde Configuración → Asistente (llavero de {ITEM_SERVICE}).",
-            http::origin(self.base()),
-        ))
+        match self.auth_method {
+            // Login web: un 401/403 es que no hay sesión de `ant` (o el token no
+            // sirve). No hay clave que guardar; se inicia sesión con `ant auth login`.
+            AuthMethod::Oauth => BackendError::Unavailable(format!(
+                "{} rechazó el acceso: no hay una sesión de login web válida. Iniciá sesión con «ant auth login».",
+                http::origin(self.base()),
+            )),
+            AuthMethod::ApiKey => BackendError::Unavailable(format!(
+                "{} pide una clave y en el llavero no hay ninguna válida para esa dirección: guardala desde Configuración → Asistente (llavero de {ITEM_SERVICE}).",
+                http::origin(self.base()),
+            )),
+        }
     }
 
     /// La lista de modelos quedó cortada antes de terminar (`has_more` sin cursor,

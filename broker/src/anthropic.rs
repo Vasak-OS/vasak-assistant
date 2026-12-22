@@ -18,6 +18,7 @@ use vasak_assistant_protocol::{Message, Role};
 use vasak_assistant_ipc::{BackendError, ChatMessage, ModelTurn, ToolCall, ToolDef};
 
 use crate::backend::{HttpBackend, Provider};
+use crate::config::AuthMethod;
 
 pub use crate::backend::parse_models;
 
@@ -49,12 +50,30 @@ impl Provider for AnthropicProvider {
         "messages"
     }
 
-    /// Le pone la versión (siempre) y la clave (si hay) al pedido. La clave va
-    /// marcada como sensible: no aparece en ningún `Debug`.
-    fn authorize(&self, request: RequestBuilder, key: Option<&str>) -> RequestBuilder {
+    /// Le pone la versión (siempre) y la credencial (si hay) al pedido. Con `ApiKey`
+    /// va la clave en `x-api-key`; con `Oauth` (login web vía `ant`) va el token en
+    /// `Authorization: Bearer`. La credencial va marcada como sensible: no aparece en
+    /// ningún `Debug`.
+    ///
+    /// Riesgo localizado (login web): `POST /v1/messages` con un Bearer de `ant`
+    /// debería andar sin cabecera beta. Si en runtime Anthropic devuelve 400/403
+    /// pidiéndola, acá —y SÓLO en la rama `Oauth`— es trivial sumarla antes de poner
+    /// el token:
+    ///     let request = request.header("anthropic-beta", "oauth-2025-04-20");
+    /// No se agrega ahora porque no debería hacer falta y tocaría sólo el caso OAuth.
+    fn authorize(
+        &self,
+        request: RequestBuilder,
+        credential: Option<&str>,
+        auth_method: AuthMethod,
+    ) -> RequestBuilder {
         let request = request.header("anthropic-version", ANTHROPIC_VERSION);
-        match key {
-            Some(key) => match HeaderValue::from_str(key) {
+        match (auth_method, credential) {
+            // Login web: el token como Bearer. `bearer_auth` marca la cabecera como
+            // sensible. (Acá iría la cabecera beta si Anthropic la pidiera; ver arriba.)
+            (AuthMethod::Oauth, Some(token)) => request.bearer_auth(token),
+            // Clave de API: en `x-api-key`, no `Authorization`.
+            (AuthMethod::ApiKey, Some(key)) => match HeaderValue::from_str(key) {
                 Ok(mut value) => {
                     value.set_sensitive(true);
                     request.header("x-api-key", value)
@@ -63,7 +82,8 @@ impl Provider for AnthropicProvider {
                 // ella (Anthropic contesta 401, «no disponible» con el motivo).
                 Err(_) => request,
             },
-            None => request,
+            // Sin credencial: se manda sin autorización (Anthropic contesta 401).
+            (_, None) => request,
         }
     }
 

@@ -17,17 +17,27 @@ RestartSec=3
 # El registro va a stderr; journald le pone la hora. Se ve con
 # `journalctl --user -u vasak-assistant-broker`.
 StandardError=journal
-# El backend y su dirección (backend, URL, modelo, allow_remote) salen de
-# ~/.local/state/vasak-assistant/provider.json —la carpeta que las apps
+# El backend y su dirección (backend, URL, modelo, allow_remote, auth_method) salen
+# de ~/.local/state/vasak-assistant/provider.json —la carpeta que las apps
 # confinadas no pueden escribir—; las decisiones finas de compartir datos, de la
 # sección `assistant` de ~/.config/vasak/vasak.conf (ver el README). La clave del
-# proveedor NO va acá: en esta fase la lee el demonio y se la pasa por el socket.
+# proveedor NO va acá: con `auth_method: api_key` la lee el demonio y se la pasa por
+# el socket; con `auth_method: oauth` (login web de Anthropic) el token lo obtiene
+# este proceso corriendo `ant auth print-credentials --access-token`, y `ant`
+# refresca el token contra Anthropic por la red que este unit ya le da (#6).
 #
-# `VASAK_CONFIG_PATH` se borra del entorno heredado por la misma razón que en el
-# demonio: una app confinada podría plantar el override en ~/.config/environment.d
-# y el gestor de usuario lo metería en la sesión. La unidad de producción no lo
-# usa; un drop-in con `UnsetEnvironment=` vacío y luego `Environment=` lo repone.
-UnsetEnvironment=VASAK_CONFIG_PATH
+# `VASAK_CONFIG_PATH` y `VASAK_ANT_BIN` se borran del entorno heredado: una app
+# confinada podría plantar un override en ~/.config/environment.d y el gestor de
+# usuario lo metería en la sesión. `VASAK_CONFIG_PATH` redirigiría la config;
+# `VASAK_ANT_BIN` sólo se lee en pruebas, pero se borra igual por las dudas. La
+# unidad de producción no usa ninguna; un drop-in con `UnsetEnvironment=` vacío y
+# luego `Environment=` las repondría.
+UnsetEnvironment=VASAK_CONFIG_PATH VASAK_ANT_BIN
+# `PATH` acotado a las rutas del sistema: `ant` (login web) se spawnea con el entorno
+# vaciado desde el código (defensa principal), y esto es cinturón y tirantes para que
+# ni el broker ni sus hijos hereden un PATH de la sesión que una app confinada pudiera
+# torcer. `ant` se invoca por ruta absoluta, así que no depende de este PATH.
+Environment=PATH=/usr/bin:/bin
 
 # El broker lee `vasak.conf`, habla con un único servidor de modelo por TCP y
 # atiende el socket del demonio. No persiste nada. Se le saca todo lo demás.
@@ -55,9 +65,18 @@ RestrictNamespaces=yes
 RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
-# El broker no genera código en memoria ni lanza nada que lo haga.
+# El broker no genera código en memoria. Spawnea `ant` (login web/OAuth): el `ant`
+# que se evaluó es un binario Go estático —sin JIT, no mapea memoria W+X—, así que
+# corre bien con esta protección puesta y se deja activada (no se abre de más). OJO
+# para `security`: si el `ant` que se empaqueta llegara a ser un runtime con JIT
+# (Node/Bun), ese sub-proceso chocaría con esta regla (SIGSYS) y el token no se
+# obtendría —OAuth quedaría «no disponible», nunca roto (decisión 2)—; recién ahí
+# habría que relajarla a `no`, y sólo por eso.
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+# `@system-service` ya cubre fork/exec y lo que un `ant` Go necesita (hilos, futex,
+# mmap sin PROT_EXEC). Se mantiene. Si un `ant` con otro runtime fallara con EPERM
+# acá, `security` evalúa qué grupo mínimo sumar; no se abre preventivamente.
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 
@@ -77,6 +96,29 @@ TasksMax=256
 # (`$XDG_RUNTIME_DIR/vasak-assistant/vasak-assistant-broker.sock`).
 ProtectSystem=strict
 ProtectHome=read-only
+# Lo mínimo para el login web (OAuth): cuando el token venció, `ant` lo refresca
+# contra Anthropic y persiste el nuevo en su carpeta de config. Con
+# `ProtectHome=read-only` todo el home se lee pero no se escribe; esta única excepción
+# deja que `ant` guarde el token rotado, nada más. Sin esto, leer el token vigente
+# funciona igual (es sólo lectura), pero el refresco no podría persistir y a la
+# siguiente expiración OAuth quedaría «no disponible». OJO para `security`: confirmar
+# que el `ant` empaquetado persiste el token JUSTO en ~/.config/anthropic; si usara
+# otra ruta (p.ej. ~/.ant o ~/.config/claude), hay que apuntar `ReadWritePaths` ahí,
+# sin ensanchar de más. El guion inicial hace que systemd ignore el path si no existe
+# (instalación limpia, o uso sólo con api_key): sin él, un dir ausente haría fallar el
+# namespace (226/NAMESPACE) y el broker no arrancaría —rompiendo TODO el acceso a
+# modelos, no sólo OAuth—.
+#
+# Pero ese guion tiene un costo: si la carpeta no existe al armar el namespace, el
+# bind se salta, y un `ant auth login` posterior la crea FUERA del servicio —el
+# broker, con su namespace ya armado, no la ve como escribible y no persiste el token
+# rotado—. Por eso se crea acá, antes de que systemd arme el sandbox. El prefijo `+`
+# corre el mkdir fuera del sandbox (si no, `ProtectHome=read-only` haría fallar la
+# escritura en el home); el `-` no aborta el arranque si no se pudiera crear (no
+# romper TODO el acceso a modelos por esto). Cada comando Exec* arma su namespace al
+# lanzarse, así que para cuando arranca el broker la carpeta ya existe y el bind toma.
+ExecStartPre=+-/usr/bin/mkdir -p %h/.config/anthropic
+ReadWritePaths=-%h/.config/anthropic
 RuntimeDirectory=vasak-assistant
 RuntimeDirectoryMode=0700
 # `StateDirectory=` no es para persistir —el broker no escribe estado—, sino para

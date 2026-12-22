@@ -458,3 +458,85 @@ async fn web_fetch_devuelve_el_error_del_broker_y_trata_otra_variante_como_puent
             .await
     ));
 }
+
+// ── Login web (OAuth): el demonio no toca credenciales ───────────────────────
+
+use vasak_assistant_ipc::config::AuthMethod;
+
+/// Un cliente con el método de autenticación pedido, y el llavero con el que se armó.
+fn client_with_auth(
+    socket: &Path,
+    backend: &str,
+    auth_method: AuthMethod,
+    key: Option<&str>,
+) -> (BrokerClient, Arc<FixedKey>) {
+    let selection = select_backend(&Settings {
+        backend: Some(backend.into()),
+        url: Some("http://127.0.0.1:9/v1".into()),
+        auth_method,
+        ..Settings::default()
+    })
+    .expect("la selección local se acepta");
+    let secrets = FixedKey::new(key);
+    let client = BrokerClient::new(selection, secrets.clone(), socket.to_path_buf());
+    (client, secrets)
+}
+
+#[tokio::test]
+async fn con_login_web_el_sobre_sale_marcado_oauth_sin_clave_y_sin_consultar_el_llavero() {
+    let broker = well_behaved().await;
+    // El llavero tiene una clave: aun así no se debe ni mirar.
+    let (client, secrets) = client_with_auth(
+        &broker.path,
+        "anthropic",
+        AuthMethod::Oauth,
+        Some("sk-ant-del-llavero"),
+    );
+
+    client.models().await.unwrap();
+
+    let seen = broker.seen.lock();
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].auth_method, Some(AuthMethod::Oauth));
+    assert_eq!(seen[0].api_key, None);
+    // La dirección viaja igual, como siempre.
+    assert_eq!(
+        seen[0].key_base_url.as_deref(),
+        Some("http://127.0.0.1:9/v1/")
+    );
+    assert!(secrets.asked.lock().is_empty(), "se consultó el llavero");
+}
+
+#[tokio::test]
+async fn con_clave_el_llavero_se_consulta_y_el_sobre_viaja_con_la_clave() {
+    let broker = well_behaved().await;
+    let (client, secrets) = client_with_auth(
+        &broker.path,
+        "anthropic",
+        AuthMethod::ApiKey,
+        Some("sk-ant-del-llavero"),
+    );
+
+    client.models().await.unwrap();
+
+    let seen = broker.seen.lock();
+    assert_eq!(seen[0].api_key.as_deref(), Some("sk-ant-del-llavero"));
+    // Un demonio con clave no marca el método: un broker de cualquier versión lo
+    // lee como el camino de siempre.
+    assert_eq!(seen[0].auth_method, None);
+    assert_eq!(*secrets.asked.lock(), ["http://127.0.0.1:9/v1/".to_owned()]);
+}
+
+#[tokio::test]
+async fn el_login_web_pedido_para_openai_se_ignora_y_sigue_yendo_la_clave() {
+    let broker = well_behaved().await;
+    let (client, secrets) =
+        client_with_auth(&broker.path, "openai", AuthMethod::Oauth, Some("sk-openai"));
+
+    client.models().await.unwrap();
+
+    let seen = broker.seen.lock();
+    assert_eq!(seen[0].auth_method, None);
+    assert_eq!(seen[0].api_key.as_deref(), Some("sk-openai"));
+    assert_eq!(secrets.asked.lock().len(), 1);
+}
