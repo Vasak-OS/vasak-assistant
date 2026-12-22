@@ -366,6 +366,49 @@ impl AssistantService {
         call.finish(result)
     }
 
+    /// Fija la selección de proveedor (`provider.json`): con qué backend
+    /// responder, en qué dirección, qué modelo y si la conversación puede salir
+    /// de la máquina. Una cadena vacía es un campo omitido (toma el default del
+    /// backend). Valida con las mismas reglas que al elegir el backend; si no
+    /// pasan, `InvalidArgs` con el motivo (sin repetir secretos). **Sólo
+    /// escribe**: el cambio pide reiniciar el servicio (`systemctl --user restart
+    /// vasak-assistant`), que dispara Configuración aparte; no se reinicia acá,
+    /// que mataría la conexión que responde. `AccessDenied` para un llamador
+    /// confinado: no puede cambiar a dónde van las conversaciones.
+    async fn set_provider(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+        backend: &str,
+        url: &str,
+        model: &str,
+        allow_remote: bool,
+    ) -> Result<(), Error> {
+        let call = Call::new("SetProvider", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            self.store_provider(backend, url, model, allow_remote).await
+        }
+        .await;
+        call.finish(result)
+    }
+
+    /// La selección de proveedor guardada en `provider.json`, tal cual: `(backend,
+    /// url, model, allow_remote)`, con cadenas vacías para los campos omitidos.
+    /// Refleja lo guardado aunque sea una configuración que el servicio
+    /// rechazaría, para que el formulario de Configuración muestre lo que hay. La
+    /// clave nunca está acá (va en el llavero). Sólo lectura y sin secretos: no
+    /// se gatea a confinados, igual que `Models` —la selección de proveedor no es
+    /// un secreto—.
+    async fn get_provider(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(String, String, String, bool), Error> {
+        let call = Call::new("GetProvider", &header);
+        let result = self.read_provider_selection().await;
+        call.finish(Ok(result))
+    }
+
     /// Cómo está la memoria. Fuera de la puerta no falla: el problema va en el
     /// motivo. `AccessDenied` para un llamador confinado: lo que ocupa crece
     /// con el uso y deja inferir cuánto se usa el asistente (#22).
@@ -1027,6 +1070,56 @@ impl AssistantService {
         let url = normalize_url(url).map_err(Error::InvalidArgs)?;
         self.secrets.has_key(url.as_str()).await
     }
+
+    /// Escribe la selección de proveedor en `provider.json`, validándola antes.
+    /// Un rechazo de validación es `InvalidArgs` (argumentos del llamador); la
+    /// clasificación la hace `select_backend`, las mismas reglas que al elegir el
+    /// backend. Ya validado, un fallo de escritura es `Unavailable`: no se pudo
+    /// persistir la selección. La escritura va fuera del runtime async
+    /// (`spawn_blocking`): toca el disco.
+    pub async fn store_provider(
+        &self,
+        backend: &str,
+        url: &str,
+        model: &str,
+        allow_remote: bool,
+    ) -> Result<(), Error> {
+        let provider = crate::config::Provider {
+            backend: clean_arg(backend),
+            url: clean_arg(url),
+            model: clean_arg(model),
+            allow_remote,
+        };
+        crate::config::select_backend(&crate::config::provider_as_settings(&provider))
+            .map_err(|rejection| Error::InvalidArgs(rejection.reason))?;
+        // `write_provider` revalida por su cuenta antes de tocar el archivo.
+        tokio::task::spawn_blocking(move || crate::config::write_provider(&provider))
+            .await
+            .map_err(|error| {
+                Error::Unavailable(format!(
+                    "no se pudo guardar la selección de proveedor: {error}"
+                ))
+            })?
+            .map_err(Error::Unavailable)
+    }
+
+    /// La selección de proveedor guardada, tal cual: `(backend, url, model,
+    /// allow_remote)`, con cadenas vacías para los campos omitidos. La lectura
+    /// toca el disco, así que va por `spawn_blocking`; un fallo del hilo deja la
+    /// selección por omisión (local).
+    pub async fn read_provider_selection(&self) -> (String, String, String, bool) {
+        tokio::task::spawn_blocking(|| {
+            let provider = crate::config::read_provider();
+            (
+                provider.backend.unwrap_or_default(),
+                provider.url.unwrap_or_default(),
+                provider.model.unwrap_or_default(),
+                provider.allow_remote,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
 }
 
 /// Qué hacer con una conversación recién abierta según si su dueño sigue
@@ -1077,6 +1170,13 @@ fn no_sender() -> Error {
     Error::AccessDenied(
         "La llamada no trae remitente: no se puede saber de quién son las conversaciones.".into(),
     )
+}
+
+/// Un argumento de texto de `SetProvider`: vacío (o sólo espacios) es un campo
+/// omitido —toma el default del backend—; si no, se guarda ya recortado.
+fn clean_arg(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Cierra el turno pase lo que pase: con la respuesta si la hubo, y si no —un

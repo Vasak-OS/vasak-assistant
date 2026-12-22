@@ -18,9 +18,9 @@
 //! no puede renombrar porque no escribe en `/home`) sí se abre siguiendo
 //! symlinks; sólo se verifican los componentes *por debajo* de ella.
 
-use std::ffi::{CString, OsStr};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::File;
-use std::io;
+use std::io::{self, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -210,6 +210,92 @@ pub fn verify_tree_beneath(base: &Path, relative: &Path) -> io::Result<()> {
         ));
     }
     Ok(())
+}
+
+/// Escribe `content` en `base`/`relative` de forma **atómica** (un temporal en la
+/// misma carpeta y luego `rename`) y **sin seguir symlinks** en los componentes
+/// de `relative`. `base` es la raíz de confianza (se sigue), igual que en
+/// [`open_read_beneath`]; los directorios intermedios se abren con `O_NOFOLLOW` y
+/// el temporal se crea con `O_EXCL | O_NOFOLLOW`, así un symlink plantado por una
+/// app confinada no redirige la escritura (#51). El `rename` se hace dentro del
+/// mismo descriptor de directorio ya verificado, de modo que no vuelve a resolver
+/// la ruta. La carpeta que contiene el archivo final tiene que existir.
+pub fn write_beneath(base: &Path, relative: &Path, content: &[u8]) -> io::Result<()> {
+    let (dir, file_name) = walk_to_parent(base, relative)?;
+    write_in_dir(&dir, file_name, content)
+}
+
+/// Crea un temporal en `dir` (sin seguir symlinks y fallando si el nombre ya
+/// existe), escribe `content`, lo sincroniza y lo mueve al nombre final con un
+/// `rename` atómico dentro del mismo directorio. Ante cualquier error borra el
+/// temporal para no dejar basura.
+fn write_in_dir(dir: &OwnedFd, file_name: &OsStr, content: &[u8]) -> io::Result<()> {
+    let final_name = to_cstring(file_name)?;
+    let tmp_name = temp_name(file_name);
+    let tmp = to_cstring(&tmp_name)?;
+    // `O_EXCL | O_NOFOLLOW`: si alguien plantó ese nombre (symlink o no), falla en
+    // vez de escribir donde apunta. Modo `0600` (la carpeta de estado ya es 0700).
+    // SAFETY: `dir` es un fd de directorio válido; `tmp` es una cadena C válida.
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600 as libc::c_uint,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: `fd` es un descriptor recién abierto y válido; tomamos su propiedad.
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    // Sincronizar antes del `rename`: un corte no deja el archivo final a medias.
+    if let Err(error) = file.write_all(content).and_then(|()| file.sync_all()) {
+        drop(file);
+        let _ = unlink_in_dir(dir, &tmp);
+        return Err(error);
+    }
+    drop(file);
+    // SAFETY: `dir` es un fd de directorio válido; `tmp` y `final_name` son
+    // cadenas C válidas.
+    let rc = unsafe {
+        libc::renameat(
+            dir.as_raw_fd(),
+            tmp.as_ptr(),
+            dir.as_raw_fd(),
+            final_name.as_ptr(),
+        )
+    };
+    if rc < 0 {
+        let error = io::Error::last_os_error();
+        let _ = unlink_in_dir(dir, &tmp);
+        return Err(error);
+    }
+    Ok(())
+}
+
+/// Borra `name` dentro de `dir` (para limpiar el temporal).
+fn unlink_in_dir(dir: &OwnedFd, name: &CString) -> io::Result<()> {
+    // SAFETY: `dir` es un fd de directorio válido; `name` es una cadena C válida.
+    let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) };
+    if rc < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Un nombre temporal en la misma carpeta que el archivo final: un punto
+/// inicial, el nombre, y un sufijo con el pid y el instante para no chocar con
+/// otra escritura en curso.
+fn temp_name(file_name: &OsStr) -> OsString {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let mut name = OsString::from(".");
+    name.push(file_name);
+    name.push(format!(".tmp.{}.{nanos}", std::process::id()));
+    name
 }
 
 #[cfg(test)]

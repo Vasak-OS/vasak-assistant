@@ -11,8 +11,8 @@
 //!   `allow_remote: true` y su propia URL mandaría las conversaciones a su
 //!   servidor (#51). El perfil AppArmor `vasak-appimage` niega escribir la
 //!   carpeta de estado; el servicio, además, la lee sin seguir symlinks
-//!   ([`crate::pathsafe`]). Ese archivo lo escribe el panel de Configuración
-//!   (fase 3); hasta entonces se edita a mano.
+//!   ([`crate::pathsafe`]). Ese archivo lo escribe el panel de Configuración por
+//!   D-Bus (`SetProvider`, ver [`write_provider`]); ya no se edita a mano.
 //!
 //!   ```json
 //!   {
@@ -39,7 +39,7 @@
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use vasak_assistant_protocol::{ModelInfo, PROVIDER_ANTHROPIC, PROVIDER_OLLAMA, PROVIDER_OPENAI};
 
@@ -388,11 +388,17 @@ pub fn config_path() -> Option<PathBuf> {
 /// La decisión de proveedor remoto, tal cual la escribe `provider.json`: un
 /// objeto JSON plano, no la sección `assistant`. Lo que falta toma el valor por
 /// omisión.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Provider {
+    // Al escribir ([`write_provider`]), un campo omitido no se serializa, para
+    // que el archivo quede como el ejemplo (sin `null`); al leerlo, un campo que
+    // falta toma el valor por omisión igual que uno con `null` (`serde(default)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub allow_remote: bool,
 }
@@ -403,6 +409,64 @@ pub struct Provider {
 pub fn provider_from_json(content: &str) -> Result<Provider, String> {
     serde_json::from_str(content)
         .map_err(|error| format!("provider.json no cuadra ({})", where_and_what(&error)))
+}
+
+/// La decisión de proveedor vista como [`Settings`], para validarla con las
+/// mismas reglas que al elegir el backend ([`select_backend`]): sólo se llenan
+/// los campos de proveedor; el resto queda en su valor por omisión (no influye
+/// en la validación del backend).
+pub fn provider_as_settings(provider: &Provider) -> Settings {
+    Settings {
+        backend: provider.backend.clone(),
+        url: provider.url.clone(),
+        model: provider.model.clone(),
+        allow_remote: provider.allow_remote,
+        ..Settings::default()
+    }
+}
+
+/// Escribe en `provider.json` la decisión de proveedor, de forma **atómica** (un
+/// temporal en la misma carpeta y luego `rename`) y **sin seguir symlinks**.
+/// Valida antes con [`select_backend`] —las mismas reglas que al elegir el
+/// backend—: si la configuración se rechaza, devuelve el motivo y **no** toca el
+/// archivo, así nunca queda uno a medio escribir. Sólo escribe: un cambio pide
+/// `systemctl --user restart vasak-assistant` para surtir efecto (lo dispara
+/// Configuración aparte). El motivo no repite secretos (una dirección con
+/// usuario o contraseña se rechaza sin echarla al texto).
+pub fn write_provider(provider: &Provider) -> Result<(), String> {
+    select_backend(&provider_as_settings(provider)).map_err(|rejection| rejection.reason)?;
+    let path =
+        provider_path().ok_or_else(|| "no se pudo resolver la ruta de provider.json".to_owned())?;
+    let json = serde_json::to_vec_pretty(provider)
+        .map_err(|error| format!("no se pudo serializar provider.json: {error}"))?;
+    write_state_file(&path, &json)
+        .map_err(|error| format!("no se pudo escribir provider.json: {error}"))
+}
+
+/// Escribe `content` en `path`, atómicamente y sin seguir symlinks cuando la
+/// ruta cuelga del home (una app confinada podría plantar un symlink un nivel más
+/// arriba, #51). Una ruta de confianza fuera del home (un `STATE_DIRECTORY` a
+/// medida, las pruebas) abre su carpeta tal cual —igual que la lectura la lee sin
+/// más—, y la escritura sigue siendo atómica.
+fn write_state_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    match home_relative(path) {
+        Some((home, relative)) => crate::pathsafe::write_beneath(&home, &relative, content),
+        None => {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "la ruta de estado no tiene carpeta",
+                )
+            })?;
+            let name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "la ruta de estado no tiene nombre de archivo",
+                )
+            })?;
+            crate::pathsafe::write_beneath(parent, Path::new(name), content)
+        }
+    }
 }
 
 /// La carpeta de estado del asistente. `$STATE_DIRECTORY` (systemd, con un solo
@@ -440,7 +504,7 @@ pub fn read_settings() -> Settings {
     settings.url = None;
     settings.model = None;
     settings.allow_remote = false;
-    match read_provider() {
+    match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
             settings.url = provider.url;
@@ -473,11 +537,19 @@ fn read_conf_settings() -> Settings {
     })
 }
 
+/// La selección de proveedor guardada en `provider.json`, tal cual, o la de por
+/// omisión (local) si el archivo no está o no se puede leer. Para `GetProvider`:
+/// devuelve lo guardado aunque sea una configuración que el servicio rechazaría,
+/// para que el formulario de Configuración muestre lo que hay.
+pub fn read_provider() -> Provider {
+    read_provider_opt().unwrap_or_default()
+}
+
 /// Lee `provider.json`. `None` si el archivo no está o no se puede leer
 /// (entonces, proveedor local por omisión). Un archivo presente pero ilegible da
 /// `Some` con el proveedor por omisión y registra el motivo: la diferencia con
 /// `None` es sólo para no sugerir migrar cuando el archivo ya existe.
-fn read_provider() -> Option<Provider> {
+fn read_provider_opt() -> Option<Provider> {
     let content = read_provider_text()?;
     match provider_from_json(&content) {
         Ok(provider) => Some(provider),
