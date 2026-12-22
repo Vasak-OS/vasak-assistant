@@ -100,7 +100,14 @@ impl BrokerClient {
     /// plazo ([`IPC_TIMEOUT`]): un broker conectado que no responde no cuelga la
     /// llamada ni retiene el permiso de `Limited`.
     async fn request(&self, request: BrokerRequest) -> Result<BrokerResponse, BackendError> {
-        let (api_key, key_base_url) = self.envelope_key().await;
+        // El pedido de sesión no necesita clave: el broker lo atiende antes de resolver
+        // el backend y descarta todo secreto del sobre. Se evita leer el llavero y mandar
+        // la clave —superficie innecesaria—; la dirección sí viaja, como en todo pedido.
+        let (api_key, key_base_url) = if matches!(request, BrokerRequest::HasOauthSession) {
+            (None, Some(self.selection.url.as_str().to_owned()))
+        } else {
+            self.envelope_key().await
+        };
         // Sólo se marca el login web; para la clave se manda `None`, que un broker de
         // cualquier versión interpreta como el camino de siempre (`x-api-key`).
         let auth_method = match self.selection.auth_method {

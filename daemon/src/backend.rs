@@ -185,9 +185,13 @@ impl ModelBackend for Limited {
     }
 
     fn has_oauth_session(&self) -> BoxFuture<'_, bool> {
-        // Sin cupo: es una consulta barata (el broker cachea el token de `ant`) y rara,
-        // de Configuración. No compite con los chats ni con los metadatos.
-        Box::pin(async move { self.inner.has_oauth_session().await })
+        // Sin cupo: es una consulta puntual de Configuración, no en bucle, y no compite
+        // con los chats ni con los metadatos. Con sesión, el broker sirve el token de
+        // `ant` desde su caché corta (barata); sin sesión no cachea el negativo, así que
+        // puede spawnear `ant` hasta su timeout. Es tolerable para una llamada puntual;
+        // si Configuración llegara a sondearla seguido, conviene cachear el negativo en
+        // `AntTokenSource` antes que meter un cupo acá.
+        self.inner.has_oauth_session()
     }
 
     fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
