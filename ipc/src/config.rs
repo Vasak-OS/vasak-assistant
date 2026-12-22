@@ -37,6 +37,7 @@
 //! `vasak-keyring` (ver [`crate::keyring`]).
 
 use std::net::IpAddr;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -199,10 +200,14 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
                     local: true,
                     host: String::new(),
                 },
+                // El motivo NO repite el backend crudo del llamador: si alguien
+                // pega una clave en el campo volvería en el `InvalidArgs`. Se
+                // nombran sólo los válidos. El dato estructurado (`info.provider`)
+                // sí lo lleva, para el estado, y no viaja en los errores de args.
                 reason: format!(
-                    "El backend «{other}» no existe: tiene que ser «{PROVIDER_OLLAMA}», «{PROVIDER_OPENAI}» o «{PROVIDER_ANTHROPIC}»."
+                    "Ese backend no existe: tiene que ser «{PROVIDER_OLLAMA}», «{PROVIDER_OPENAI}» o «{PROVIDER_ANTHROPIC}»."
                 ),
-            })
+            });
         }
     };
     let raw_url = clean(settings.url.as_deref()).unwrap_or(match kind {
@@ -449,6 +454,17 @@ pub fn write_provider(provider: &Provider) -> Result<(), String> {
 /// medida, las pruebas) abre su carpeta tal cual —igual que la lectura la lee sin
 /// más—, y la escritura sigue siendo atómica.
 fn write_state_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    // La carpeta de estado puede no existir todavía en una sesión sin systemd
+    // (la ruta XDG `~/.local/state/vasak-assistant`): en producción la crea
+    // systemd con `StateDirectory=`, pero `write_beneath` exige que ya exista, así
+    // que se crea en modo 0700 (la carpeta propia del asistente, segura de crear).
+    // La escritura posterior sigue siendo atómica y sin seguir symlinks.
+    if let Some(parent) = path.parent() {
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
+    }
     match home_relative(path) {
         Some((home, relative)) => crate::pathsafe::write_beneath(&home, &relative, content),
         None => {
@@ -727,7 +743,15 @@ mod tests {
     #[test]
     fn un_backend_desconocido_se_rechaza_nombrandolo() {
         let rejection = rejected(&settings("claude", "", "m", false));
-        assert!(rejection.reason.contains("«claude» no existe"));
+        // El motivo nombra los válidos sin repetir el backend crudo del llamador.
+        assert!(
+            rejection.reason.contains("no existe"),
+            "{}",
+            rejection.reason
+        );
+        assert!(!rejection.reason.contains("claude"), "{}", rejection.reason);
+        assert!(rejection.reason.contains("ollama"), "{}", rejection.reason);
+        // El dato estructurado sí lo lleva (para el estado), no así los errores.
         assert_eq!(rejection.info.provider, "claude");
         assert_eq!(rejection.info.name, "m");
         assert!(rejection.info.local);
