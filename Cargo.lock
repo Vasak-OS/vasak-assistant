@@ -529,7 +529,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.101.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -583,7 +583,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1467,7 +1467,7 @@ dependencies = [
  "once_cell",
  "socket2",
  "tracing",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1871,7 +1871,7 @@ dependencies = [
  "getrandom 0.4.4",
  "once_cell",
  "rustix",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2199,7 +2199,7 @@ checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
 name = "vasak-assistant-broker"
-version = "0.3.40"
+version = "0.3.41"
 dependencies = [
  "parking_lot",
  "reqwest",
@@ -2215,7 +2215,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-assistant-daemon"
-version = "0.3.40"
+version = "0.3.41"
 dependencies = [
  "dirs",
  "futures-util",
@@ -2243,7 +2243,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-assistant-ipc"
-version = "0.3.40"
+version = "0.3.41"
 dependencies = [
  "dirs",
  "libc",
@@ -2260,7 +2260,7 @@ dependencies = [
 
 [[package]]
 name = "vasak-assistant-protocol"
-version = "0.3.40"
+version = "0.3.41"
 dependencies = [
  "serde",
  "tokio",

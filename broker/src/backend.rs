@@ -123,10 +123,35 @@ impl<P: Provider> HttpBackend<P> {
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(self.key_missing()),
+            // Sólo en el endpoint de chat un 404/410 es el modelo configurado
+            // que el proveedor retiró; en `/models` un 404 es la URL mal, así
+            // que ese caso sigue siendo `Failed` por la rama genérica.
+            StatusCode::NOT_FOUND | StatusCode::GONE
+                if operation == self.provider.chat_endpoint() =>
+            {
+                Err(self.model_gone())
+            }
             status => Err(BackendError::Failed(format!(
                 "{} respondió {status}",
                 http::origin(self.base())
             ))),
+        }
+    }
+
+    /// El modelo configurado ya no está disponible en el proveedor (contestó 404
+    /// o 410 al chat). Nombra NUESTRO modelo (dato propio), nunca el cuerpo del
+    /// servidor, y sólo el origen: la ruta de una pasarela puede llevar un id de
+    /// cuenta o un token, y este texto se registra.
+    fn model_gone(&self) -> BackendError {
+        match &self.selection.model {
+            Some(model) => BackendError::Unavailable(format!(
+                "El modelo «{model}» ya no está disponible en {}. Elegí otro en Configuración → Asistente.",
+                http::origin(self.base())
+            )),
+            None => BackendError::Unavailable(format!(
+                "El modelo que usa {} ya no está disponible. Elegí otro en Configuración → Asistente.",
+                http::origin(self.base())
+            )),
         }
     }
 
