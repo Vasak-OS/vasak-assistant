@@ -570,6 +570,26 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sin_modelo_configurado_un_410_en_el_chat_da_no_disponible_sin_nombre_de_modelo() {
+        let server = server(|| Reply::status(410)).await;
+        match backend(&server, None, None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Unavailable(text)) => {
+                assert!(text.contains("Configuración"), "{text}");
+                assert!(
+                    text.contains(server.url("/v1").trim_end_matches("/v1")),
+                    "{text}"
+                );
+                assert!(!text.contains('«'), "{text}");
+                assert!(!text.contains("modelo-a"), "{text}");
+            }
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
     async fn un_404_en_el_listado_de_modelos_sigue_siendo_fallo_con_el_estado() {
         let server = FakeServer::start(|_| Reply::status(404)).await;
         match backend(&server, Some("m"), None).models().await {
