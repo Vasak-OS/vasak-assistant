@@ -400,6 +400,36 @@ async fn con_oauth_y_un_host_remoto_que_no_es_anthropic_no_se_manda_el_pedido() 
 }
 
 #[tokio::test]
+async fn con_oauth_y_un_host_loopback_no_se_manda_el_pedido_ni_se_pide_el_token() {
+    let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
+    let tokens = FakeTokens::new(Some(TOKEN));
+    // El loopback del servidor de mentira, en modo login web: el token es sólo del
+    // host oficial de Anthropic, tampoco la propia máquina lo recibe.
+    let mut selection = local_selection("anthropic", &server.url("/v1"), Some("claude-a"));
+    selection.auth_method = AuthMethod::Oauth;
+    let state = State::from_resolved(
+        client(),
+        Resolved::Ready {
+            selection,
+            allow_remote: false,
+        },
+    )
+    .with_token_source(tokens.clone());
+
+    let response = state.handle(chat(), None, None, None, None).await;
+
+    assert!(
+        server.captured().is_empty(),
+        "no se debió mandar ningún pedido a un loopback"
+    );
+    assert_eq!(tokens.asked(), 0, "no se debe ni pedir el token");
+    let BrokerResponse::Text(Err(BackendError::Unavailable(reason))) = response else {
+        panic!("se esperaba «no disponible», llegó {response:?}");
+    };
+    assert!(!reason.contains("TOKEN-DE-PRUEBA"), "{reason}");
+}
+
+#[tokio::test]
 async fn con_oauth_y_el_host_oficial_de_anthropic_el_pedido_lleva_el_bearer() {
     let server = api_server("/v1/messages", MODELS, || Reply::json(MESSAGE)).await;
     let tokens = FakeTokens::new(Some(TOKEN));

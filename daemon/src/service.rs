@@ -6082,6 +6082,63 @@ mod provider_tests {
     }
 
     #[tokio::test]
+    async fn si_provider_json_existe_pero_no_se_puede_leer_guardar_anthropic_es_unavailable_y_no_lo_reemplaza(
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+        let rig = rig(FixedLabel::none()).await;
+        let original = r#"{"backend":"anthropic","auth_method":"oauth","allow_remote":true}"#;
+        std::fs::write(rig.file(), original).unwrap();
+        std::fs::set_permissions(rig.file(), std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Con privilegios de root el 000 no impide leer: no se puede forzar el error
+        // de E/S y no hay nada que probar.
+        if std::fs::read(rig.file()).is_ok() {
+            return;
+        }
+
+        let result = rig.set("anthropic", "", "claude-b", true).await;
+
+        std::fs::set_permissions(rig.file(), std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
+        assert_eq!(
+            rig.stored().as_deref(),
+            Some(original),
+            "no debe reemplazarse lo que no se pudo leer"
+        );
+    }
+
+    #[tokio::test]
+    async fn guardar_anthropic_sin_provider_json_previo_queda_con_clave_y_sin_el_campo() {
+        let rig = rig(FixedLabel::none()).await;
+        assert!(rig.stored().is_none());
+
+        rig.set("anthropic", "", "claude-b", true).await.unwrap();
+
+        let texto = rig.stored().unwrap();
+        assert!(!texto.contains("auth_method"), "{texto}");
+    }
+
+    #[tokio::test]
+    async fn guardar_otro_backend_con_login_web_previo_lo_vuelve_a_clave() {
+        for (backend, url) in [
+            ("openai", "https://api.openai.com/v1"),
+            ("ollama", "http://127.0.0.1:11434"),
+        ] {
+            let rig = rig(FixedLabel::none()).await;
+            std::fs::write(
+                rig.file(),
+                r#"{"backend":"anthropic","model":"claude-a","auth_method":"oauth","allow_remote":true}"#,
+            )
+            .unwrap();
+
+            rig.set(backend, url, "m", true).await.unwrap();
+
+            let texto = rig.stored().unwrap();
+            assert!(!texto.contains("auth_method"), "{backend}: {texto}");
+            assert!(!texto.contains("oauth"), "{backend}: {texto}");
+        }
+    }
+
+    #[tokio::test]
     async fn la_primera_set_provider_crea_la_carpeta_de_estado_que_faltaba() {
         let rig = rig(FixedLabel::none()).await;
         std::fs::remove_dir_all(rig.state.path()).unwrap();
