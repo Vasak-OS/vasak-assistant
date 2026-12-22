@@ -143,12 +143,11 @@ impl<P: Provider> HttpBackend<P> {
             AuthMethod::ApiKey => self.secrets.api_key(self.base().as_str()).await,
             AuthMethod::Oauth => {
                 // Defensa en profundidad: el token del login web es la credencial de la
-                // cuenta entera. Sólo se adjunta al host oficial de Anthropic o a un
-                // loopback (la máquina misma); nunca a otro host remoto, aunque la
-                // config (`provider.json`, ya protegida) apuntara a otro lado. Un
-                // destino que no cumple va sin credencial → 401 → «no disponible», en
-                // vez de llevarle el bearer a un tercero. Espeja el guard de
-                // `key_base_url` de la rama de clave.
+                // cuenta entera. Sólo se adjunta al host oficial de Anthropic; nunca a un
+                // loopback ni a otro host remoto, aunque la config (`provider.json`, ya
+                // protegida) apuntara a otro lado. Un destino que no cumple va sin
+                // credencial → 401 → «no disponible», en vez de llevarle el bearer a un
+                // tercero. Espeja el guard de `key_base_url` de la rama de clave.
                 if !self.oauth_host_allowed() {
                     tracing::warn!(
                         "no se adjunta el token del login web: la dirección del modelo no es la de Anthropic"
