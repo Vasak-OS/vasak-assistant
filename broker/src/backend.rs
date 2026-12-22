@@ -123,10 +123,37 @@ impl<P: Provider> HttpBackend<P> {
         match response.status() {
             status if status.is_success() => Ok(response),
             StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => Err(self.key_missing()),
+            // Sólo en el endpoint de chat un 404/410 es el modelo configurado
+            // que el proveedor retiró; en `/models` un 404 es la URL mal, así
+            // que ese caso sigue siendo `Failed` por la rama genérica.
+            StatusCode::NOT_FOUND | StatusCode::GONE
+                if operation == self.provider.chat_endpoint() =>
+            {
+                Err(self.model_gone())
+            }
             status => Err(BackendError::Failed(format!(
                 "{} respondió {status}",
                 http::origin(self.base())
             ))),
+        }
+    }
+
+    /// El proveedor contestó 404 o 410 al chat: no reconoce el modelo. Puede ser
+    /// que lo haya retirado, o que la dirección base esté mal (p. ej. falta
+    /// `/v1`); se dicen las dos causas sin perder lo accionable. Nombra NUESTRO
+    /// modelo (dato propio), nunca el cuerpo del servidor, y sólo el origen: la
+    /// ruta de una pasarela puede llevar un id de cuenta o un token, y este texto
+    /// se registra.
+    fn model_gone(&self) -> BackendError {
+        match &self.selection.model {
+            Some(model) => BackendError::Unavailable(format!(
+                "El proveedor {} no reconoce el modelo «{model}»: puede que ya no esté disponible o que la dirección sea incorrecta. Elegí otro en Configuración → Asistente.",
+                http::origin(self.base())
+            )),
+            None => BackendError::Unavailable(format!(
+                "El proveedor {} no reconoce el modelo configurado: puede que ya no esté disponible o que la dirección sea incorrecta. Elegí otro en Configuración → Asistente.",
+                http::origin(self.base())
+            )),
         }
     }
 
@@ -490,6 +517,83 @@ mod tests {
             .await
         {
             Err(BackendError::Failed(text)) => assert!(text.contains("500")),
+            other => panic!("se esperaba Failed, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn un_404_o_un_410_en_el_chat_dan_no_disponible_con_el_modelo() {
+        for status in [404, 410] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("meta/llama-3.1-8b-instruct"), None);
+            match backend.chat(&[user_message("hola")]).await {
+                Err(BackendError::Unavailable(text)) => {
+                    assert!(
+                        text.contains("meta/llama-3.1-8b-instruct"),
+                        "{status}: {text}"
+                    );
+                    assert!(text.contains("Configuración"), "{status}: {text}");
+                }
+                other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn un_404_o_un_410_en_chat_tools_dan_no_disponible_con_el_modelo() {
+        for status in [404, 410] {
+            let server = FakeServer::start(move |_| Reply::status(status)).await;
+            let backend = backend(&server, Some("meta/llama-3.1-8b-instruct"), None);
+            match backend.chat_tools(&user_thread(), &[search_tool()]).await {
+                Err(BackendError::Unavailable(text)) => {
+                    assert!(
+                        text.contains("meta/llama-3.1-8b-instruct"),
+                        "{status}: {text}"
+                    );
+                    assert!(text.contains("Configuración"), "{status}: {text}");
+                }
+                other => panic!("{status}: se esperaba Unavailable, dio {other:?}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn el_aviso_de_modelo_retirado_no_filtra_el_cuerpo_del_servidor() {
+        let server = FakeServer::start(|_| Reply::new(410, "SECRETO-DEL-SERVIDOR")).await;
+        match backend(&server, Some("m"), None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Unavailable(text)) => {
+                assert!(!text.contains("SECRETO-DEL-SERVIDOR"), "{text}");
+            }
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn sin_modelo_configurado_un_410_en_el_chat_da_no_disponible_sin_nombre_de_modelo() {
+        let server = server(|| Reply::status(410)).await;
+        match backend(&server, None, None)
+            .chat(&[user_message("hola")])
+            .await
+        {
+            Err(BackendError::Unavailable(text)) => {
+                assert!(text.contains("Configuración"), "{text}");
+                let base = Url::parse(&server.url("/v1")).unwrap();
+                assert!(text.contains(&http::origin(&base)), "{text}");
+                assert!(!text.contains('«'), "{text}");
+                assert!(!text.contains("modelo-a"), "{text}");
+            }
+            other => panic!("se esperaba Unavailable, dio {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn un_404_en_el_listado_de_modelos_sigue_siendo_fallo_con_el_estado() {
+        let server = FakeServer::start(|_| Reply::status(404)).await;
+        match backend(&server, Some("m"), None).models().await {
+            Err(BackendError::Failed(text)) => assert!(text.contains("404"), "{text}"),
             other => panic!("se esperaba Failed, dio {other:?}"),
         }
     }
