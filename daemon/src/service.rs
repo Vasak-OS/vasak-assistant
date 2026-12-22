@@ -5989,6 +5989,31 @@ mod provider_tests {
         assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
     }
 
+    #[tokio::test]
+    async fn la_primera_set_provider_crea_la_carpeta_de_estado_que_faltaba() {
+        let rig = rig(FixedLabel::none()).await;
+        std::fs::remove_dir_all(rig.state.path()).unwrap();
+        rig.set("openai", "https://api.openai.com/v1", "m", true)
+            .await
+            .unwrap();
+        assert!(rig.stored().is_some());
+        assert_eq!(rig.get().await.unwrap().0, "openai");
+    }
+
+    #[tokio::test]
+    async fn el_rechazo_de_un_modelo_cloud_o_de_un_backend_no_repite_lo_escrito() {
+        let rig = rig(FixedLabel::none()).await;
+        let cloud = is_invalid(
+            rig.set("ollama", "", &format!("{CANARY}:cloud"), false)
+                .await,
+        );
+        let backend = is_invalid(rig.set(CANARY, "", "", false).await);
+        for reason in [cloud, backend] {
+            assert!(!reason.contains(CANARY), "{reason}");
+        }
+        assert!(rig.stored().is_none());
+    }
+
     // ── la puerta de los confinados ─────────────────────────────────────────
 
     #[tokio::test]

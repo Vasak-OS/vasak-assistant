@@ -1685,4 +1685,98 @@ mod tests {
         assert!(existe);
         assert_eq!(read, provider);
     }
+
+    // ── motivos sin secretos y carpeta de estado ausente ────────────────────
+
+    #[test]
+    fn el_rechazo_de_un_backend_desconocido_no_repite_lo_que_se_escribio_en_el_campo() {
+        let rejection = rejected(&settings("sk-clavecanariaqzx", "", "m", false));
+        assert!(
+            !rejection.reason.contains("clavecanariaqzx"),
+            "{}",
+            rejection.reason
+        );
+        assert!(
+            rejection.reason.contains("no existe"),
+            "{}",
+            rejection.reason
+        );
+    }
+
+    #[test]
+    fn el_rechazo_de_un_modelo_cloud_sin_allow_remote_no_repite_el_modelo() {
+        for model in ["sk-clavecanariaqzx:cloud", "SK-CLAVECANARIAQZX-CLOUD"] {
+            let rejection = rejected(&settings("ollama", "", model, false));
+            let reason = rejection.reason.to_lowercase();
+            assert!(!reason.contains("clavecanariaqzx"), "{model}: {reason}");
+            assert!(reason.contains("allow_remote"), "{model}: {reason}");
+            assert!(reason.contains("nube"), "{model}: {reason}");
+            // Por `write_provider` también.
+            let dir = temp_dir();
+            let provider = Provider {
+                backend: Some("ollama".into()),
+                model: Some(model.into()),
+                ..Provider::default()
+            };
+            let written = with_state_dir(&dir, || write_provider(&provider)).unwrap_err();
+            assert!(
+                !written.to_lowercase().contains("clavecanariaqzx"),
+                "{written}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn write_provider_crea_la_carpeta_de_estado_que_falta_en_modo_0700() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_dir();
+        let state = root.join("nuevo/vasak-assistant");
+        let provider = remote("gpt-4o-mini");
+        with_state_dir(&state, || {
+            write_provider(&provider).unwrap();
+            assert_eq!(read_provider(), provider);
+        });
+        let mode = std::fs::metadata(&state).unwrap().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_crea_la_carpeta_de_estado_si_falta() {
+        let home = temp_dir();
+        let provider = remote("gpt-4o-mini");
+        let read = with_home(&home, || {
+            write_provider(&provider).unwrap();
+            read_provider()
+        });
+        let existe = home
+            .join(".local/state/vasak-assistant/provider.json")
+            .is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(existe);
+        assert_eq!(read, provider);
+    }
+
+    #[test]
+    fn write_state_file_sin_carpeta_o_sin_nombre_es_invalid_input() {
+        // «/» no tiene carpeta; «/tmp/..» no tiene nombre de archivo.
+        for path in ["/", "/tmp/.."] {
+            let error = write_state_file(Path::new(path), b"x").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path}");
+        }
+    }
+
+    #[test]
+    fn write_state_file_fuera_del_home_escribe_de_forma_atomica_en_la_carpeta_dada() {
+        let dir = temp_dir();
+        let path = dir.join("a/b/f.json");
+        write_state_file(&path, b"uno").unwrap();
+        write_state_file(&path, b"dos").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let entries = std::fs::read_dir(dir.join("a/b")).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "dos");
+        assert_eq!(entries, 1);
+    }
 }
