@@ -11,8 +11,8 @@
 //!   `allow_remote: true` y su propia URL mandaría las conversaciones a su
 //!   servidor (#51). El perfil AppArmor `vasak-appimage` niega escribir la
 //!   carpeta de estado; el servicio, además, la lee sin seguir symlinks
-//!   ([`crate::pathsafe`]). Ese archivo lo escribe el panel de Configuración
-//!   (fase 3); hasta entonces se edita a mano.
+//!   ([`crate::pathsafe`]). Ese archivo lo escribe el panel de Configuración por
+//!   D-Bus (`SetProvider`, ver [`write_provider`]); ya no se edita a mano.
 //!
 //!   ```json
 //!   {
@@ -37,9 +37,10 @@
 //! `vasak-keyring` (ver [`crate::keyring`]).
 
 use std::net::IpAddr;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use url::Url;
 use vasak_assistant_protocol::{ModelInfo, PROVIDER_ANTHROPIC, PROVIDER_OLLAMA, PROVIDER_OPENAI};
 
@@ -199,10 +200,14 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
                     local: true,
                     host: String::new(),
                 },
+                // El motivo NO repite el backend crudo del llamador: si alguien
+                // pega una clave en el campo volvería en el `InvalidArgs`. Se
+                // nombran sólo los válidos. El dato estructurado (`info.provider`)
+                // sí lo lleva, para el estado, y no viaja en los errores de args.
                 reason: format!(
-                    "El backend «{other}» no existe: tiene que ser «{PROVIDER_OLLAMA}», «{PROVIDER_OPENAI}» o «{PROVIDER_ANTHROPIC}»."
+                    "Ese backend no existe: tiene que ser «{PROVIDER_OLLAMA}», «{PROVIDER_OPENAI}» o «{PROVIDER_ANTHROPIC}»."
                 ),
-            })
+            });
         }
     };
     let raw_url = clean(settings.url.as_deref()).unwrap_or(match kind {
@@ -241,10 +246,11 @@ pub fn select_backend(settings: &Settings) -> Result<Selection, Rejection> {
     }
     if !settings.allow_remote {
         let reason = if cloud {
-            format!(
-                "El modelo «{}» de Ollama corre en la nube: la conversación saldría de la máquina. Para usarlo hay que permitirlo con «allow_remote».",
-                selection.model.as_deref().unwrap_or_default()
-            )
+            // No se ecoa el modelo crudo del llamador (podría ser una clave pegada
+            // en el campo): mismo criterio «motivo sin secretos» que el backend
+            // desconocido. El dato estructurado (`info`) lo sigue llevando.
+            "Ese modelo de Ollama corre en la nube: la conversación saldría de la máquina. Para usarlo hay que permitirlo con «allow_remote»."
+                .to_owned()
         } else {
             let host = selection.url.host_str().unwrap_or_default();
             format!(
@@ -388,11 +394,17 @@ pub fn config_path() -> Option<PathBuf> {
 /// La decisión de proveedor remoto, tal cual la escribe `provider.json`: un
 /// objeto JSON plano, no la sección `assistant`. Lo que falta toma el valor por
 /// omisión.
-#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(default)]
 pub struct Provider {
+    // Al escribir ([`write_provider`]), un campo omitido no se serializa, para
+    // que el archivo quede como el ejemplo (sin `null`); al leerlo, un campo que
+    // falta toma el valor por omisión igual que uno con `null` (`serde(default)`).
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub backend: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
     pub allow_remote: bool,
 }
@@ -403,6 +415,98 @@ pub struct Provider {
 pub fn provider_from_json(content: &str) -> Result<Provider, String> {
     serde_json::from_str(content)
         .map_err(|error| format!("provider.json no cuadra ({})", where_and_what(&error)))
+}
+
+/// La decisión de proveedor vista como [`Settings`], para validarla con las
+/// mismas reglas que al elegir el backend ([`select_backend`]): sólo se llenan
+/// los campos de proveedor; el resto queda en su valor por omisión (no influye
+/// en la validación del backend).
+pub fn provider_as_settings(provider: &Provider) -> Settings {
+    Settings {
+        backend: provider.backend.clone(),
+        url: provider.url.clone(),
+        model: provider.model.clone(),
+        allow_remote: provider.allow_remote,
+        ..Settings::default()
+    }
+}
+
+/// Escribe en `provider.json` la decisión de proveedor, de forma **atómica** (un
+/// temporal en la misma carpeta y luego `rename`) y **sin seguir symlinks**.
+/// Valida antes con [`select_backend`] —las mismas reglas que al elegir el
+/// backend—: si la configuración se rechaza, devuelve el motivo y **no** toca el
+/// archivo, así nunca queda uno a medio escribir. Sólo escribe: un cambio pide
+/// `systemctl --user restart vasak-assistant` para surtir efecto (lo dispara
+/// Configuración aparte). El motivo no repite secretos (una dirección con
+/// usuario o contraseña se rechaza sin echarla al texto).
+///
+/// La URL se guarda **normalizada** (la que produjo [`select_backend`]: sin
+/// consulta ni fragmento, sin credenciales, con barra final), nunca la cruda que
+/// mandó quien llama: una clave pegada en la consulta (`?key=sk-…`) no debe
+/// quedar en `provider.json` ni volver por `GetProvider`. Si no se dio URL, se
+/// omite (toma la de por omisión del backend); no se persiste esa por omisión.
+pub fn write_provider(provider: &Provider) -> Result<(), String> {
+    let selection = select_backend(&provider_as_settings(provider)).map_err(|r| r.reason)?;
+    let mut provider = provider.clone();
+    if provider
+        .url
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|url| !url.is_empty())
+    {
+        provider.url = Some(selection.url.to_string());
+    }
+    let path =
+        provider_path().ok_or_else(|| "no se pudo resolver la ruta de provider.json".to_owned())?;
+    let json = serde_json::to_vec_pretty(&provider)
+        .map_err(|error| format!("no se pudo serializar provider.json: {error}"))?;
+    write_state_file(&path, &json)
+        .map_err(|error| format!("no se pudo escribir provider.json: {error}"))
+}
+
+/// Escribe `content` en `path`, atómicamente y sin seguir symlinks cuando la
+/// ruta cuelga del home (una app confinada podría plantar un symlink un nivel más
+/// arriba, #51). La carpeta de estado puede no existir todavía en una sesión sin
+/// systemd (la ruta XDG `~/.local/state/vasak-assistant`): se crea en modo `0700`
+/// antes de escribir —en producción la crea systemd con `StateDirectory=`—. Bajo
+/// el home, tanto la creación como la escritura van **sin seguir symlinks** de
+/// punta a punta ([`crate::pathsafe`]). Una ruta de confianza fuera del home (un
+/// `STATE_DIRECTORY` a medida, las pruebas) crea y abre su carpeta tal cual
+/// —igual que la lectura la lee sin más—, y la escritura sigue siendo atómica.
+fn write_state_file(path: &Path, content: &[u8]) -> std::io::Result<()> {
+    match home_relative(path) {
+        Some((home, relative)) => {
+            // La carpeta de estado se crea con el mismo criterio que la escritura:
+            // un symlink plantado un nivel más arriba hace fallar la creación en
+            // vez de redirigirla (#51).
+            if let Some(parent) = relative.parent() {
+                if !parent.as_os_str().is_empty() {
+                    crate::pathsafe::create_dir_beneath(&home, parent)?;
+                }
+            }
+            crate::pathsafe::write_beneath(&home, &relative, content)
+        }
+        None => {
+            let parent = path.parent().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "la ruta de estado no tiene carpeta",
+                )
+            })?;
+            let name = path.file_name().ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "la ruta de estado no tiene nombre de archivo",
+                )
+            })?;
+            // Ruta de confianza: la carpeta se crea tal cual (0700).
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+            crate::pathsafe::write_beneath(parent, Path::new(name), content)
+        }
+    }
 }
 
 /// La carpeta de estado del asistente. `$STATE_DIRECTORY` (systemd, con un solo
@@ -440,7 +544,7 @@ pub fn read_settings() -> Settings {
     settings.url = None;
     settings.model = None;
     settings.allow_remote = false;
-    match read_provider() {
+    match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
             settings.url = provider.url;
@@ -473,11 +577,19 @@ fn read_conf_settings() -> Settings {
     })
 }
 
+/// La selección de proveedor guardada en `provider.json`, tal cual, o la de por
+/// omisión (local) si el archivo no está o no se puede leer. Para `GetProvider`:
+/// devuelve lo guardado aunque sea una configuración que el servicio rechazaría,
+/// para que el formulario de Configuración muestre lo que hay.
+pub fn read_provider() -> Provider {
+    read_provider_opt().unwrap_or_default()
+}
+
 /// Lee `provider.json`. `None` si el archivo no está o no se puede leer
 /// (entonces, proveedor local por omisión). Un archivo presente pero ilegible da
 /// `Some` con el proveedor por omisión y registra el motivo: la diferencia con
 /// `None` es sólo para no sugerir migrar cuando el archivo ya existe.
-fn read_provider() -> Option<Provider> {
+fn read_provider_opt() -> Option<Provider> {
     let content = read_provider_text()?;
     match provider_from_json(&content) {
         Ok(provider) => Some(provider),
@@ -655,7 +767,15 @@ mod tests {
     #[test]
     fn un_backend_desconocido_se_rechaza_nombrandolo() {
         let rejection = rejected(&settings("claude", "", "m", false));
-        assert!(rejection.reason.contains("«claude» no existe"));
+        // El motivo nombra los válidos sin repetir el backend crudo del llamador.
+        assert!(
+            rejection.reason.contains("no existe"),
+            "{}",
+            rejection.reason
+        );
+        assert!(!rejection.reason.contains("claude"), "{}", rejection.reason);
+        assert!(rejection.reason.contains("ollama"), "{}", rejection.reason);
+        // El dato estructurado sí lo lleva (para el estado), no así los errores.
         assert_eq!(rejection.info.provider, "claude");
         assert_eq!(rejection.info.name, "m");
         assert!(rejection.info.local);
@@ -1338,5 +1458,456 @@ mod tests {
         let ok = provider_from_json(r#"{"backend":"openai","allow_remote":true}"#).unwrap();
         assert_eq!(ok.backend.as_deref(), Some("openai"));
         assert!(ok.allow_remote);
+    }
+
+    // ── write_provider / read_provider ──────────────────────────────────────
+
+    /// Una carpeta de estado temporal como `$STATE_DIRECTORY` (fuera del home);
+    /// toma el entorno y lo restaura al terminar.
+    fn with_state_dir<T>(state: &std::path::Path, body: impl FnOnce() -> T) -> T {
+        let _env = ENV_LOCK.lock();
+        let old_state = std::env::var_os("STATE_DIRECTORY");
+        std::env::set_var("STATE_DIRECTORY", state);
+        let out = body();
+        match old_state {
+            Some(v) => std::env::set_var("STATE_DIRECTORY", v),
+            None => std::env::remove_var("STATE_DIRECTORY"),
+        }
+        out
+    }
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn remote(model: &str) -> Provider {
+        Provider {
+            backend: Some("openai".into()),
+            url: Some("https://api.openai.com/v1".into()),
+            model: (!model.is_empty()).then(|| model.to_owned()),
+            allow_remote: true,
+        }
+    }
+
+    #[test]
+    fn lo_que_se_guarda_con_write_provider_se_lee_igual_con_read_provider() {
+        let dir = temp_dir();
+        // La ida y vuelta es con la URL ya normalizada (con barra final): es la
+        // forma en que `write_provider` la persiste, así que es estable.
+        let casos = [
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            },
+            Provider {
+                backend: Some("anthropic".into()),
+                url: None,
+                model: Some("claude-sonnet".into()),
+                allow_remote: true,
+            },
+            Provider {
+                backend: Some("ollama".into()),
+                url: Some("http://127.0.0.1:11434/".into()),
+                model: None,
+                allow_remote: false,
+            },
+            Provider::default(),
+        ];
+        for provider in casos {
+            with_state_dir(&dir, || {
+                write_provider(&provider).unwrap();
+                assert_eq!(read_provider(), provider);
+            });
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn un_campo_omitido_se_guarda_sin_null_como_el_ejemplo_documentado() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+        };
+        with_state_dir(&dir, || write_provider(&provider).unwrap());
+        let text = std::fs::read_to_string(dir.join("provider.json")).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!text.contains("null"), "{text}");
+        assert!(!text.contains("\"url\""), "{text}");
+        let value: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"backend":"anthropic","model":"claude-sonnet","allow_remote":true})
+        );
+    }
+
+    #[test]
+    fn write_provider_rechaza_un_remoto_invalido_y_no_deja_archivo() {
+        let casos = [
+            (
+                "sin allow_remote",
+                Provider {
+                    allow_remote: false,
+                    ..remote("gpt-4o-mini")
+                },
+                "allow_remote",
+            ),
+            (
+                "por http",
+                Provider {
+                    url: Some("http://api.ejemplo.com/v1".into()),
+                    ..remote("m")
+                },
+                "https",
+            ),
+            ("sin modelo", remote(""), "elegir el modelo"),
+            (
+                "backend desconocido",
+                Provider {
+                    backend: Some("otro".into()),
+                    ..Provider::default()
+                },
+                "no existe",
+            ),
+        ];
+        for (name, provider, motivo) in casos {
+            let dir = temp_dir();
+            let result = with_state_dir(&dir, || write_provider(&provider));
+            let reason = result.expect_err(name);
+            assert!(reason.contains(motivo), "{name}: {reason}");
+            assert!(
+                std::fs::read_dir(&dir).unwrap().next().is_none(),
+                "{name}: no tenía que quedar nada en la carpeta"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn un_rechazo_no_toca_el_provider_json_que_ya_habia() {
+        let dir = temp_dir();
+        with_state_dir(&dir, || {
+            write_provider(&remote("gpt-4o-mini")).unwrap();
+            let antes = std::fs::read(dir.join("provider.json")).unwrap();
+            let sin_permiso = Provider {
+                allow_remote: false,
+                ..remote("gpt-4o-mini")
+            };
+            assert!(write_provider(&sin_permiso).is_err());
+            assert_eq!(std::fs::read(dir.join("provider.json")).unwrap(), antes);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn el_rechazo_de_write_provider_no_repite_la_clave_ni_la_direccion_con_credenciales() {
+        let dir = temp_dir();
+        let casos = [
+            Provider {
+                backend: Some("openai".into()),
+                url: Some(
+                    "https://usuario:sk-clavecanariaqzx@api.ejemplo.com/v1?k=sk-clavecanariaqzx"
+                        .into(),
+                ),
+                model: Some("m".into()),
+                allow_remote: true,
+            },
+            Provider {
+                url: Some("http://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
+                ..remote("m")
+            },
+            Provider {
+                allow_remote: false,
+                url: Some("https://api.ejemplo.com/v1?k=sk-clavecanariaqzx".into()),
+                ..remote("m")
+            },
+        ];
+        for provider in casos {
+            let reason = with_state_dir(&dir, || write_provider(&provider)).unwrap_err();
+            assert!(!reason.contains("clavecanariaqzx"), "{reason}");
+            assert!(!reason.contains("usuario:"), "{reason}");
+            assert!(!reason.contains("@"), "{reason}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_provider_devuelve_una_configuracion_invalida_guardada_tal_cual() {
+        // Una remota sin allow_remote: el servicio la rechazaría al arrancar,
+        // pero el formulario tiene que mostrar lo que hay, no «corregirla».
+        let dir = temp_dir();
+        std::fs::write(
+            dir.join("provider.json"),
+            r#"{"backend":"openai","url":"http://api.ejemplo.com/v1","allow_remote":false}"#,
+        )
+        .unwrap();
+        let read = with_state_dir(&dir, read_provider);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            read,
+            Provider {
+                backend: Some("openai".into()),
+                url: Some("http://api.ejemplo.com/v1".into()),
+                model: None,
+                allow_remote: false,
+            }
+        );
+    }
+
+    #[test]
+    fn read_provider_sin_archivo_o_con_basura_devuelve_el_local_por_omision() {
+        let dir = temp_dir();
+        assert_eq!(with_state_dir(&dir, read_provider), Provider::default());
+        std::fs::write(dir.join("provider.json"), "{esto no es json").unwrap();
+        assert_eq!(with_state_dir(&dir, read_provider), Provider::default());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_as_settings_pasa_los_cuatro_campos_y_deja_el_resto_por_omision() {
+        let settings = provider_as_settings(&remote("gpt-4o-mini"));
+        assert_eq!(settings.backend.as_deref(), Some("openai"));
+        assert_eq!(settings.url.as_deref(), Some("https://api.openai.com/v1"));
+        assert_eq!(settings.model.as_deref(), Some("gpt-4o-mini"));
+        assert!(settings.allow_remote);
+        assert!(!settings.share_memory_with_remote);
+        assert!(settings.web_allowed_hosts.is_empty());
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_no_sigue_un_symlink_plantado_en_la_carpeta_de_estado() {
+        // Una app confinada renombra `~/.local/state` y deja un symlink a una
+        // carpeta suya (#51): la escritura no puede ir a parar allá.
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(atacante.join("vasak-assistant")).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(std::fs::read_dir(atacante.join("vasak-assistant"))
+            .unwrap()
+            .next()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_escribe_en_la_carpeta_de_estado_real() {
+        let home = temp_dir();
+        std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
+        let provider = remote("gpt-4o-mini");
+        let read = with_home(&home, || {
+            write_provider(&provider).unwrap();
+            read_provider()
+        });
+        let existe = home
+            .join(".local/state/vasak-assistant/provider.json")
+            .is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(existe);
+        // La URL vuelve normalizada (con barra final): es como se persiste.
+        assert_eq!(
+            read,
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            }
+        );
+    }
+
+    // ── motivos sin secretos y carpeta de estado ausente ────────────────────
+
+    #[test]
+    fn el_rechazo_de_un_backend_desconocido_no_repite_lo_que_se_escribio_en_el_campo() {
+        let rejection = rejected(&settings("sk-clavecanariaqzx", "", "m", false));
+        assert!(
+            !rejection.reason.contains("clavecanariaqzx"),
+            "{}",
+            rejection.reason
+        );
+        assert!(
+            rejection.reason.contains("no existe"),
+            "{}",
+            rejection.reason
+        );
+    }
+
+    #[test]
+    fn el_rechazo_de_un_modelo_cloud_sin_allow_remote_no_repite_el_modelo() {
+        for model in ["sk-clavecanariaqzx:cloud", "SK-CLAVECANARIAQZX-CLOUD"] {
+            let rejection = rejected(&settings("ollama", "", model, false));
+            let reason = rejection.reason.to_lowercase();
+            assert!(!reason.contains("clavecanariaqzx"), "{model}: {reason}");
+            assert!(reason.contains("allow_remote"), "{model}: {reason}");
+            assert!(reason.contains("nube"), "{model}: {reason}");
+            // Por `write_provider` también.
+            let dir = temp_dir();
+            let provider = Provider {
+                backend: Some("ollama".into()),
+                model: Some(model.into()),
+                ..Provider::default()
+            };
+            let written = with_state_dir(&dir, || write_provider(&provider)).unwrap_err();
+            assert!(
+                !written.to_lowercase().contains("clavecanariaqzx"),
+                "{written}"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn write_provider_crea_la_carpeta_de_estado_que_falta_en_modo_0700() {
+        use std::os::unix::fs::MetadataExt;
+        let root = temp_dir();
+        let state = root.join("nuevo/vasak-assistant");
+        let provider = remote("gpt-4o-mini");
+        with_state_dir(&state, || {
+            write_provider(&provider).unwrap();
+            // La URL vuelve normalizada (con barra final): es como se persiste.
+            assert_eq!(
+                read_provider(),
+                Provider {
+                    url: Some("https://api.openai.com/v1/".into()),
+                    ..remote("gpt-4o-mini")
+                }
+            );
+        });
+        let mode = std::fs::metadata(&state).unwrap().mode() & 0o777;
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(mode, 0o700);
+    }
+
+    #[test]
+    fn write_provider_bajo_el_home_crea_la_carpeta_de_estado_si_falta() {
+        let home = temp_dir();
+        let provider = remote("gpt-4o-mini");
+        let read = with_home(&home, || {
+            write_provider(&provider).unwrap();
+            read_provider()
+        });
+        let existe = home
+            .join(".local/state/vasak-assistant/provider.json")
+            .is_file();
+        let _ = std::fs::remove_dir_all(&home);
+        assert!(existe);
+        // La URL vuelve normalizada (con barra final): es como se persiste.
+        assert_eq!(
+            read,
+            Provider {
+                url: Some("https://api.openai.com/v1/".into()),
+                ..remote("gpt-4o-mini")
+            }
+        );
+    }
+
+    #[test]
+    fn write_state_file_sin_carpeta_o_sin_nombre_es_invalid_input() {
+        // «/» no tiene carpeta; «/tmp/..» no tiene nombre de archivo.
+        for path in ["/", "/tmp/.."] {
+            let error = write_state_file(Path::new(path), b"x").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput, "{path}");
+        }
+    }
+
+    #[test]
+    fn write_state_file_fuera_del_home_escribe_de_forma_atomica_en_la_carpeta_dada() {
+        let dir = temp_dir();
+        let path = dir.join("a/b/f.json");
+        write_state_file(&path, b"uno").unwrap();
+        write_state_file(&path, b"dos").unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        let entries = std::fs::read_dir(dir.join("a/b")).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(text, "dos");
+        assert_eq!(entries, 1);
+    }
+
+    #[test]
+    fn crear_la_carpeta_de_estado_no_sigue_un_symlink_plantado_y_no_crea_nada_en_el_destino() {
+        // Espejo de la lectura: `~/.local/state` es un symlink a una carpeta del
+        // atacante que NO tiene `vasak-assistant`. Ni se escribe ni se crea allá.
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(&atacante).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        let vacio = std::fs::read_dir(&atacante).unwrap().next().is_none();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(
+            vacio,
+            "no tenía que crear nada dentro del destino del symlink"
+        );
+    }
+
+    #[test]
+    fn crear_la_carpeta_de_estado_no_sigue_un_symlink_en_un_nivel_mas_arriba() {
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::create_dir_all(&atacante).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local")).unwrap();
+        let result = with_home(&home, || write_provider(&remote("gpt-4o-mini")));
+        let vacio = std::fs::read_dir(&atacante).unwrap().next().is_none();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err());
+        assert!(vacio);
+    }
+
+    #[test]
+    fn write_provider_guarda_la_direccion_normalizada_y_no_deja_la_clave_pegada_en_la_consulta() {
+        let dir = temp_dir();
+        for url in [
+            "https://api.openai.com/v1?key=sk-clavecanariaqzx",
+            "https://api.openai.com/v1/?key=sk-clavecanariaqzx&otro=1",
+            "https://api.openai.com/v1#sk-clavecanariaqzx",
+            "  https://api.openai.com/v1?key=sk-clavecanariaqzx  ",
+        ] {
+            let provider = Provider {
+                url: Some(url.into()),
+                ..remote("gpt-4o-mini")
+            };
+            let (leido, texto) = with_state_dir(&dir, || {
+                write_provider(&provider).unwrap();
+                (
+                    read_provider(),
+                    std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+                )
+            });
+            assert!(!texto.contains("clavecanariaqzx"), "{url}: {texto}");
+            assert_eq!(
+                leido.url.as_deref(),
+                Some("https://api.openai.com/v1/"),
+                "{url}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_provider_sin_direccion_no_persiste_la_de_por_omision() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+        };
+        let texto = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            std::fs::read_to_string(dir.join("provider.json")).unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!texto.contains("\"url\""), "{texto}");
     }
 }

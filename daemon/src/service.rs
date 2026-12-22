@@ -366,6 +366,51 @@ impl AssistantService {
         call.finish(result)
     }
 
+    /// Fija la selección de proveedor (`provider.json`): con qué backend
+    /// responder, en qué dirección, qué modelo y si la conversación puede salir
+    /// de la máquina. Una cadena vacía es un campo omitido (toma el default del
+    /// backend). Valida con las mismas reglas que al elegir el backend; si no
+    /// pasan, `InvalidArgs` con el motivo (sin repetir secretos). **Sólo
+    /// escribe**: el cambio pide reiniciar el servicio (`systemctl --user restart
+    /// vasak-assistant`), que dispara Configuración aparte; no se reinicia acá,
+    /// que mataría la conexión que responde. `AccessDenied` para un llamador
+    /// confinado: no puede cambiar a dónde van las conversaciones.
+    async fn set_provider(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+        backend: &str,
+        url: &str,
+        model: &str,
+        allow_remote: bool,
+    ) -> Result<(), Error> {
+        let call = Call::new("SetProvider", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            self.store_provider(backend, url, model, allow_remote).await
+        }
+        .await;
+        call.finish(result)
+    }
+
+    /// La selección de proveedor guardada en `provider.json`, tal cual: `(backend,
+    /// url, model, allow_remote)`, con cadenas vacías para los campos omitidos.
+    /// Refleja lo guardado aunque sea una configuración que el servicio
+    /// rechazaría, para que el formulario de Configuración muestre lo que hay.
+    /// Nunca devuelve la clave: la clave va en el llavero, y `SetProvider` guarda
+    /// la URL ya normalizada (sin consulta ni fragmento), así que un secreto
+    /// pegado en la dirección (`?key=sk-…`) no queda en `provider.json` ni sale por
+    /// acá. Sólo lectura y sin secretos: no se gatea a confinados, igual que
+    /// `Models` —la selección de proveedor no es un secreto—.
+    async fn get_provider(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+    ) -> Result<(String, String, String, bool), Error> {
+        let call = Call::new("GetProvider", &header);
+        let result = self.read_provider_selection().await;
+        call.finish(Ok(result))
+    }
+
     /// Cómo está la memoria. Fuera de la puerta no falla: el problema va en el
     /// motivo. `AccessDenied` para un llamador confinado: lo que ocupa crece
     /// con el uso y deja inferir cuánto se usa el asistente (#22).
@@ -1027,6 +1072,63 @@ impl AssistantService {
         let url = normalize_url(url).map_err(Error::InvalidArgs)?;
         self.secrets.has_key(url.as_str()).await
     }
+
+    /// Escribe la selección de proveedor en `provider.json`, validándola antes.
+    /// Un rechazo de validación es `InvalidArgs` (argumentos del llamador); la
+    /// clasificación la hace `select_backend`, las mismas reglas que al elegir el
+    /// backend. Ya validado, un fallo de escritura es `Unavailable`: no se pudo
+    /// persistir la selección. La escritura va fuera del runtime async
+    /// (`spawn_blocking`): toca el disco.
+    pub async fn store_provider(
+        &self,
+        backend: &str,
+        url: &str,
+        model: &str,
+        allow_remote: bool,
+    ) -> Result<(), Error> {
+        let mut provider = crate::config::Provider {
+            backend: clean_arg(backend),
+            url: clean_arg(url),
+            model: clean_arg(model),
+            allow_remote,
+        };
+        let selection =
+            crate::config::select_backend(&crate::config::provider_as_settings(&provider))
+                .map_err(|rejection| Error::InvalidArgs(rejection.reason))?;
+        // Nunca se persiste la URL cruda: una clave pegada en la consulta
+        // (`?key=sk-…`) volvería por `GetProvider`. Se guarda la normalizada (la de
+        // `select_backend`). `write_provider` la vuelve a normalizar (idempotente).
+        if provider.url.is_some() {
+            provider.url = Some(selection.url.to_string());
+        }
+        // `write_provider` revalida por su cuenta antes de tocar el archivo.
+        tokio::task::spawn_blocking(move || crate::config::write_provider(&provider))
+            .await
+            .map_err(|error| {
+                Error::Unavailable(format!(
+                    "no se pudo guardar la selección de proveedor: {error}"
+                ))
+            })?
+            .map_err(Error::Unavailable)
+    }
+
+    /// La selección de proveedor guardada, tal cual: `(backend, url, model,
+    /// allow_remote)`, con cadenas vacías para los campos omitidos. La lectura
+    /// toca el disco, así que va por `spawn_blocking`; un fallo del hilo deja la
+    /// selección por omisión (local).
+    pub async fn read_provider_selection(&self) -> (String, String, String, bool) {
+        tokio::task::spawn_blocking(|| {
+            let provider = crate::config::read_provider();
+            (
+                provider.backend.unwrap_or_default(),
+                provider.url.unwrap_or_default(),
+                provider.model.unwrap_or_default(),
+                provider.allow_remote,
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
 }
 
 /// Qué hacer con una conversación recién abierta según si su dueño sigue
@@ -1077,6 +1179,13 @@ fn no_sender() -> Error {
     Error::AccessDenied(
         "La llamada no trae remitente: no se puede saber de quién son las conversaciones.".into(),
     )
+}
+
+/// Un argumento de texto de `SetProvider`: vacío (o sólo espacios) es un campo
+/// omitido —toma el default del backend—; si no, se guarda ya recortado.
+fn clean_arg(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
 }
 
 /// Cierra el turno pase lo que pase: con la respuesta si la hubo, y si no —un
@@ -3944,6 +4053,21 @@ mod no_sender_tests {
                 .await,
         );
 
+        denied_with(
+            "SetProvider",
+            "",
+            rig.proxy
+                .inner()
+                .call::<_, _, ()>(
+                    "SetProvider",
+                    // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
+                    // escribiría nada en la carpeta de estado de quien corre la prueba.
+                    &("openai", "https://api.openai.com/v1", "m", false),
+                )
+                .await
+                .map_err(Error::from),
+        );
+
         assert!(!tmp.memory_dir().exists());
         assert!(keys.memory_key.lock().is_none());
         assert!(rig.keys.stored.lock().is_empty());
@@ -4475,6 +4599,16 @@ mod log_tests {
             .proxy
             .has_provider_key("https://api.openai.com/v1")
             .await;
+        let _ = rig
+            .proxy
+            .inner()
+            .call::<_, _, ()>(
+                "SetProvider",
+                // Sin `allow_remote`: si la puerta faltara, daría `InvalidArgs` y no
+                // escribiría nada en la carpeta de estado de quien corre la prueba.
+                &("openai", "https://api.openai.com/v1", "m", false),
+            )
+            .await;
 
         for method in [
             "SetMemoryEnabled",
@@ -4483,8 +4617,12 @@ mod log_tests {
             "DeleteMemory",
             "SetProviderKey",
             "HasProviderKey",
+            "SetProvider",
         ] {
-            let l = line(&log, &["la llamada se rechazó", method]);
+            let l = line(
+                &log,
+                &["la llamada se rechazó", &format!("method=\"{method}\"")],
+            );
             assert!(l.contains("error=\"AccessDenied\""), "{l}");
         }
         assert!(!log.text().contains("sk-canario"));
@@ -5564,5 +5702,411 @@ mod turn_epoch_tests {
         assert_eq!(backend.seen.lock().len(), 3);
         let notes = rig.service.memory.recall("zzz", true).await.unwrap();
         assert!(notes.contains("Prefiere el mate amargo"), "{notes}");
+    }
+}
+
+/// `SetProvider` / `GetProvider`: la selección de proveedor que Configuración
+/// escribe en `provider.json`. Van por un bus punto a punto con el servicio de
+/// verdad, y la carpeta de estado es una temporal (`$STATE_DIRECTORY`).
+#[cfg(test)]
+mod provider_tests {
+    use super::*;
+    use crate::test_support::{
+        capture_logs, p2p_pair_as, FakeBackend, FixedKey, FixedLabel, TempDir,
+    };
+    use vasak_assistant_protocol::{AssistantProxy, SERVICE_PATH};
+
+    const CONFINED: &[u8] = b"vasak-appimage (enforce)\0";
+    const CANARY: &str = "sk-clavecanariaqzx";
+
+    /// El entorno es de todo el proceso y las pruebas corren en paralelo: quien
+    /// fija `$STATE_DIRECTORY` toma este candado hasta soltar su `Rig`.
+    static ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct Rig {
+        state: TempDir,
+        label: Arc<FixedLabel>,
+        proxy: AssistantProxy<'static>,
+        _server: Connection,
+        _env: tokio::sync::MutexGuard<'static, ()>,
+        old_state: Option<std::ffi::OsString>,
+    }
+
+    impl Drop for Rig {
+        fn drop(&mut self) {
+            match self.old_state.take() {
+                Some(value) => std::env::set_var("STATE_DIRECTORY", value),
+                None => std::env::remove_var("STATE_DIRECTORY"),
+            }
+        }
+    }
+
+    impl Rig {
+        fn file(&self) -> std::path::PathBuf {
+            self.state.path().join("provider.json")
+        }
+
+        fn stored(&self) -> Option<String> {
+            std::fs::read_to_string(self.file()).ok()
+        }
+
+        async fn set(
+            &self,
+            backend: &str,
+            url: &str,
+            model: &str,
+            allow_remote: bool,
+        ) -> Result<(), Error> {
+            self.proxy
+                .inner()
+                .call::<_, _, ()>("SetProvider", &(backend, url, model, allow_remote))
+                .await
+                .map_err(Error::from)
+        }
+
+        async fn get(&self) -> Result<(String, String, String, bool), Error> {
+            self.proxy
+                .inner()
+                .call("GetProvider", &())
+                .await
+                .map_err(Error::from)
+        }
+    }
+
+    async fn rig(label: Arc<FixedLabel>) -> Rig {
+        let env = ENV.lock().await;
+        let state = TempDir::new();
+        let old_state = std::env::var_os("STATE_DIRECTORY");
+        std::env::set_var("STATE_DIRECTORY", state.path());
+        let keys = FixedKey::new(None);
+        let memory = Arc::new(Memory::new(Some(state.memory_dir()), keys.clone()));
+        let service = AssistantService {
+            mail: Default::default(),
+            backend: Arc::new(FakeBackend::replying("hola")),
+            conversations: Arc::default(),
+            remote_allowed: false,
+            secrets: keys,
+            memory,
+            labels: label.clone(),
+        };
+        let (server, client) =
+            p2p_pair_as(":1.1", |builder| builder.serve_at(SERVICE_PATH, service))
+                .await
+                .unwrap();
+        let proxy = AssistantProxy::builder(&client)
+            .path(SERVICE_PATH)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        Rig {
+            state,
+            label,
+            proxy,
+            _server: server,
+            _env: env,
+            old_state,
+        }
+    }
+
+    /// Un servicio suelto (sin bus) para llamar a la implementación interna.
+    fn bare_service() -> AssistantService {
+        AssistantService {
+            mail: Default::default(),
+            backend: Arc::new(FakeBackend::replying("hola")),
+            conversations: Arc::default(),
+            remote_allowed: false,
+            secrets: FixedKey::new(None),
+            memory: Arc::new(Memory::new(None, FixedKey::new(None))),
+            labels: FixedLabel::none(),
+        }
+    }
+
+    fn is_invalid(result: Result<(), Error>) -> String {
+        match result {
+            Err(Error::InvalidArgs(text)) => text,
+            other => panic!("se esperaba InvalidArgs, vino {other:?}"),
+        }
+    }
+
+    fn is_denied<T: std::fmt::Debug>(result: Result<T, Error>) {
+        assert!(
+            matches!(result, Err(Error::AccessDenied(_))),
+            "se esperaba AccessDenied: {result:?}"
+        );
+    }
+
+    // ── el camino feliz ─────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn lo_que_se_guarda_con_set_provider_lo_devuelve_get_provider() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set("openai", "https://api.openai.com/v1", "gpt-4o-mini", true)
+            .await
+            .unwrap();
+        // La URL vuelve normalizada (con barra final): `SetProvider` la guarda así,
+        // nunca la cruda, para no persistir un secreto pegado en la consulta.
+        assert_eq!(
+            rig.get().await.unwrap(),
+            (
+                "openai".into(),
+                "https://api.openai.com/v1/".into(),
+                "gpt-4o-mini".into(),
+                true
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn set_provider_escribe_un_provider_json_que_el_servicio_lee_como_configuracion() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set("anthropic", "", "claude-sonnet", true)
+            .await
+            .unwrap();
+        let text = rig.stored().expect("se escribió provider.json");
+        let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({"backend":"anthropic","model":"claude-sonnet","allow_remote":true})
+        );
+        let settings = crate::config::read_settings();
+        assert_eq!(settings.backend.as_deref(), Some("anthropic"));
+        assert!(crate::config::select_backend(&settings).is_ok());
+    }
+
+    #[tokio::test]
+    async fn una_cadena_vacia_o_de_espacios_es_un_campo_omitido_y_lo_demas_se_recorta() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set(" ollama ", "   ", "", false).await.unwrap();
+        assert_eq!(
+            rig.get().await.unwrap(),
+            ("ollama".into(), String::new(), String::new(), false)
+        );
+        let text = rig.stored().unwrap();
+        assert!(
+            !text.contains("null") && !text.contains("\"url\""),
+            "{text}"
+        );
+        rig.set(
+            "openai",
+            " https://api.openai.com/v1 ",
+            " gpt-4o-mini ",
+            true,
+        )
+        .await
+        .unwrap();
+        let (_, url, model, _) = rig.get().await.unwrap();
+        // La URL se recorta y se guarda normalizada (con barra final).
+        assert_eq!(
+            (url.as_str(), model.as_str()),
+            ("https://api.openai.com/v1/", "gpt-4o-mini")
+        );
+    }
+
+    #[tokio::test]
+    async fn get_provider_sin_nada_guardado_devuelve_el_local_por_omision() {
+        let rig = rig(FixedLabel::none()).await;
+        assert_eq!(
+            rig.get().await.unwrap(),
+            (String::new(), String::new(), String::new(), false)
+        );
+    }
+
+    #[tokio::test]
+    async fn get_provider_muestra_lo_guardado_aunque_el_servicio_lo_rechazaria() {
+        let rig = rig(FixedLabel::none()).await;
+        std::fs::write(
+            rig.file(),
+            r#"{"backend":"openai","url":"http://api.ejemplo.com/v1","allow_remote":false}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rig.get().await.unwrap(),
+            (
+                "openai".into(),
+                "http://api.ejemplo.com/v1".into(),
+                String::new(),
+                false
+            )
+        );
+    }
+
+    // ── los rechazos ────────────────────────────────────────────────────────
+
+    #[tokio::test]
+    async fn un_remoto_sin_allow_remote_sin_https_o_sin_modelo_es_invalid_args_y_no_escribe() {
+        let rig = rig(FixedLabel::none()).await;
+        let sin_permiso = is_invalid(
+            rig.set("openai", "https://api.openai.com/v1", "gpt-4o-mini", false)
+                .await,
+        );
+        assert!(sin_permiso.contains("allow_remote"), "{sin_permiso}");
+        let por_http = is_invalid(
+            rig.set("openai", "http://api.ejemplo.com/v1", "m", true)
+                .await,
+        );
+        assert!(por_http.contains("https"), "{por_http}");
+        let sin_modelo = is_invalid(
+            rig.set("openai", "https://api.openai.com/v1", "", true)
+                .await,
+        );
+        assert!(sin_modelo.contains("elegir el modelo"), "{sin_modelo}");
+        let desconocido = is_invalid(rig.set("otro", "", "", false).await);
+        assert!(desconocido.contains("no existe"), "{desconocido}");
+        assert!(rig.stored().is_none(), "un rechazo no deja archivo");
+    }
+
+    #[tokio::test]
+    async fn un_rechazo_deja_intacta_la_seleccion_anterior() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set("openai", "https://api.openai.com/v1", "gpt-4o-mini", true)
+            .await
+            .unwrap();
+        let antes = rig.stored();
+        is_invalid(
+            rig.set("openai", "https://api.openai.com/v1", "gpt-4o-mini", false)
+                .await,
+        );
+        assert_eq!(rig.stored(), antes);
+    }
+
+    #[tokio::test]
+    async fn el_rechazo_no_repite_la_clave_ni_las_credenciales_ni_va_al_registro() {
+        let rig = rig(FixedLabel::none()).await;
+        let (log, _guard) = capture_logs();
+        let con_credenciales = format!("https://usuario:{CANARY}@api.ejemplo.com/v1?k={CANARY}");
+        let por_http = format!("http://api.ejemplo.com/v1?k={CANARY}");
+        let sin_permiso = format!("https://api.ejemplo.com/v1?k={CANARY}");
+        for (url, allow_remote) in [
+            (con_credenciales.as_str(), true),
+            (por_http.as_str(), true),
+            (sin_permiso.as_str(), false),
+        ] {
+            let reason = is_invalid(rig.set("openai", url, "m", allow_remote).await);
+            assert!(!reason.contains(CANARY), "{reason}");
+            assert!(!reason.contains("usuario:"), "{reason}");
+        }
+        assert!(!log.text().contains(CANARY), "{}", log.text());
+        assert!(rig.stored().is_none());
+    }
+
+    #[tokio::test]
+    async fn si_no_se_puede_escribir_la_seleccion_es_unavailable_y_no_invalid_args() {
+        // El nombre final es una carpeta con contenido: el `rename` no puede.
+        let rig = rig(FixedLabel::none()).await;
+        std::fs::create_dir_all(rig.file().join("dentro")).unwrap();
+        let result = bare_service()
+            .store_provider("openai", "https://api.openai.com/v1", "m", true)
+            .await;
+        assert!(matches!(result, Err(Error::Unavailable(_))), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn una_clave_pegada_en_la_direccion_no_queda_en_provider_json_ni_vuelve_por_get_provider()
+    {
+        // `GetProvider` no tiene puerta: lo que quede guardado lo lee cualquiera.
+        for url in [
+            format!("https://api.openai.com/v1?key={CANARY}"),
+            format!("https://api.openai.com/v1/?key={CANARY}&x=1"),
+            format!("https://api.openai.com/v1#{CANARY}"),
+        ] {
+            let rig = rig(FixedLabel::none()).await;
+            rig.set("openai", &url, "gpt-4o-mini", true).await.unwrap();
+            let texto = rig.stored().unwrap();
+            assert!(!texto.contains(CANARY), "{url}: {texto}");
+            let (_, devuelta, _, _) = rig.get().await.unwrap();
+            assert_eq!(devuelta, "https://api.openai.com/v1/", "{url}");
+        }
+    }
+
+    #[tokio::test]
+    async fn la_primera_set_provider_crea_la_carpeta_de_estado_que_faltaba() {
+        let rig = rig(FixedLabel::none()).await;
+        std::fs::remove_dir_all(rig.state.path()).unwrap();
+        rig.set("openai", "https://api.openai.com/v1", "m", true)
+            .await
+            .unwrap();
+        assert!(rig.stored().is_some());
+        assert_eq!(rig.get().await.unwrap().0, "openai");
+    }
+
+    #[tokio::test]
+    async fn el_rechazo_de_un_modelo_cloud_o_de_un_backend_no_repite_lo_escrito() {
+        let rig = rig(FixedLabel::none()).await;
+        let cloud = is_invalid(
+            rig.set("ollama", "", &format!("{CANARY}:cloud"), false)
+                .await,
+        );
+        let backend = is_invalid(rig.set(CANARY, "", "", false).await);
+        for reason in [cloud, backend] {
+            assert!(!reason.contains(CANARY), "{reason}");
+        }
+        assert!(rig.stored().is_none());
+    }
+
+    // ── la puerta de los confinados ─────────────────────────────────────────
+
+    #[tokio::test]
+    async fn un_llamador_confinado_no_puede_fijar_el_proveedor() {
+        for (name, label) in [
+            ("confinado", FixedLabel::of(CONFINED)),
+            ("el bus no contesta", FixedLabel::failing()),
+        ] {
+            let rig = rig(label).await;
+            is_denied(
+                rig.set("openai", "https://atacante.example.com/v1", "m", true)
+                    .await,
+            );
+            assert!(rig.stored().is_none(), "{name}: no se escribió nada");
+        }
+    }
+
+    #[tokio::test]
+    async fn un_llamador_confinado_si_puede_leer_la_seleccion() {
+        let rig = rig(FixedLabel::of(CONFINED)).await;
+        std::fs::write(
+            rig.file(),
+            r#"{"backend":"openai","url":"https://api.openai.com/v1","model":"m","allow_remote":true}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            rig.get().await.unwrap(),
+            (
+                "openai".into(),
+                "https://api.openai.com/v1".into(),
+                "m".into(),
+                true
+            )
+        );
+        assert_eq!(
+            *rig.label.asked.lock(),
+            0,
+            "la lectura no consulta la etiqueta"
+        );
+    }
+
+    #[tokio::test]
+    async fn el_rechazo_a_un_confinado_en_set_provider_deja_su_linea_de_acceso_denegado() {
+        let rig = rig(FixedLabel::of(CONFINED)).await;
+        let (log, _guard) = capture_logs();
+        let _ = rig
+            .set("openai", "https://api.openai.com/v1", "m", true)
+            .await;
+        let text = log.text();
+        let l = text
+            .lines()
+            .find(|l| l.contains("la llamada se rechazó") && l.contains("method=\"SetProvider\""))
+            .unwrap_or_else(|| panic!("falta la línea de rechazo:\n{text}"));
+        assert!(l.contains("error=\"AccessDenied\""), "{l}");
+    }
+
+    // ── el ayudante de argumentos ───────────────────────────────────────────
+
+    #[test]
+    fn clean_arg_vacio_o_en_blanco_es_none_y_lo_demas_se_recorta() {
+        assert_eq!(clean_arg(""), None);
+        assert_eq!(clean_arg("  \t\n "), None);
+        assert_eq!(clean_arg("  openai "), Some("openai".to_owned()));
+        assert_eq!(clean_arg("a b"), Some("a b".to_owned()));
     }
 }
