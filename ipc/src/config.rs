@@ -1863,4 +1863,51 @@ mod tests {
         assert!(result.is_err());
         assert!(vacio);
     }
+
+    #[test]
+    fn write_provider_guarda_la_direccion_normalizada_y_no_deja_la_clave_pegada_en_la_consulta() {
+        let dir = temp_dir();
+        for url in [
+            "https://api.openai.com/v1?key=sk-clavecanariaqzx",
+            "https://api.openai.com/v1/?key=sk-clavecanariaqzx&otro=1",
+            "https://api.openai.com/v1#sk-clavecanariaqzx",
+            "  https://api.openai.com/v1?key=sk-clavecanariaqzx  ",
+        ] {
+            let provider = Provider {
+                url: Some(url.into()),
+                ..remote("gpt-4o-mini")
+            };
+            let (leido, texto) = with_state_dir(&dir, || {
+                write_provider(&provider).unwrap();
+                (
+                    read_provider(),
+                    std::fs::read_to_string(dir.join("provider.json")).unwrap(),
+                )
+            });
+            assert!(!texto.contains("clavecanariaqzx"), "{url}: {texto}");
+            assert_eq!(
+                leido.url.as_deref(),
+                Some("https://api.openai.com/v1/"),
+                "{url}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn write_provider_sin_direccion_no_persiste_la_de_por_omision() {
+        let dir = temp_dir();
+        let provider = Provider {
+            backend: Some("anthropic".into()),
+            url: None,
+            model: Some("claude-sonnet".into()),
+            allow_remote: true,
+        };
+        let texto = with_state_dir(&dir, || {
+            write_provider(&provider).unwrap();
+            std::fs::read_to_string(dir.join("provider.json")).unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!texto.contains("\"url\""), "{texto}");
+    }
 }

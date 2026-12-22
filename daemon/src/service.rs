@@ -6002,6 +6002,24 @@ mod provider_tests {
     }
 
     #[tokio::test]
+    async fn una_clave_pegada_en_la_direccion_no_queda_en_provider_json_ni_vuelve_por_get_provider()
+    {
+        // `GetProvider` no tiene puerta: lo que quede guardado lo lee cualquiera.
+        for url in [
+            format!("https://api.openai.com/v1?key={CANARY}"),
+            format!("https://api.openai.com/v1/?key={CANARY}&x=1"),
+            format!("https://api.openai.com/v1#{CANARY}"),
+        ] {
+            let rig = rig(FixedLabel::none()).await;
+            rig.set("openai", &url, "gpt-4o-mini", true).await.unwrap();
+            let texto = rig.stored().unwrap();
+            assert!(!texto.contains(CANARY), "{url}: {texto}");
+            let (_, devuelta, _, _) = rig.get().await.unwrap();
+            assert_eq!(devuelta, "https://api.openai.com/v1/", "{url}");
+        }
+    }
+
+    #[tokio::test]
     async fn la_primera_set_provider_crea_la_carpeta_de_estado_que_faltaba() {
         let rig = rig(FixedLabel::none()).await;
         std::fs::remove_dir_all(rig.state.path()).unwrap();
