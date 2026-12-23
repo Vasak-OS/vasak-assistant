@@ -40,8 +40,15 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i:\bbearer\s+\S{6,})",
         r"|(?i:\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@)",
         r"|\b[0-9A-Fa-f]{32,}\b",
-        r"|(?i:\b(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)\s*[:=]\s*\S+)",
-        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\b))",
+        // `clave=valor`: la clave puede venir entre comillas (JSON de
+        // `journalctl -o json`, p. ej. `{"password":"x"}`) y el valor puede ir
+        // entre comillas (`"…"`/`'…'`), como `Bearer …`, o sin comillas (`\S+`).
+        // El valor sin comillas se deja en `\S+` a propósito: `[^\s"',}]+`
+        // cortaría en la coma y dejaría pasar `a,b`.
+        r#"|(?i:\b(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)["']?\s*[:=]\s*(?:"[^"]*"?|'[^']*'?|bearer\s+\S{6,}|\S+))"#,
+        // Frase «mi clave es …»: consume también el valor que sigue. Sin valor
+        // detrás no es un secreto, así que esa frase sola deja de matchear.
+        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\s+\S+))",
     ))
 });
 
@@ -81,7 +88,9 @@ const REDACTED: &str = "«oculto»";
 /// [`REDACTED`], reusando los mismos `static` que [`contains_secret`]
 /// (`SECRET`, `BASE64`, `CARD`): una sola fuente de verdad para qué es un
 /// secreto. Cubre los cuatro ítems de #90: claves tipo `sk-`/`ghp_`, JWT,
-/// `Bearer`, llaves privadas, y URLs con `usuario:contraseña`.
+/// `Bearer`, llaves privadas, y URLs con `usuario:contraseña`. En las formas
+/// `clave=valor` y «mi clave es …» tacha el **valor completo**, entre comillas
+/// (JSON de `journalctl`) o sin ellas.
 ///
 /// Es **best-effort**, no una garantía: lo que `contains_secret` no reconoce
 /// pasa igual (un token con un formato desconocido, un secreto partido por un
