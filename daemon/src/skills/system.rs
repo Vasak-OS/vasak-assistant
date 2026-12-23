@@ -414,14 +414,18 @@ fn round1(value: f64) -> f64 {
 }
 
 /// Las banderas sensibles de una línea de comandos cuyo **valor va separado por
-/// espacio** (o por `=`), más la forma pegada `-p<valor>` de mysql. El grupo 1 es la
-/// bandera con su separador (o `-p`) y el grupo 2, el valor a tachar.
+/// espacio** (o por `=`), más la forma pegada `-p<valor>` de mysql. El grupo 1 es el
+/// límite previo (inicio o espacio), el grupo 2 la bandera con su separador (o `-p`)
+/// y el grupo 3 el valor a tachar.
 ///
-/// Es sensible a mayúsculas a propósito: `-p` es la contraseña de mysql, pero `-P`
-/// es el puerto; tacharlo sin distinguir ocultaría un dato que no es secreto.
+/// El límite previo (`^|\s`) es clave: sin él, el `-p` suelto matchearía dentro de
+/// `--port`, `--prefix`, etc. y tacharía un dato que no es secreto. Cada bandera es,
+/// además, un argumento propio (los `NUL` del cmdline ya son espacios), así que
+/// anclar al límite no pierde ninguna. Es sensible a mayúsculas a propósito: `-p` es
+/// la contraseña de mysql, pero `-P` es el puerto.
 static CMDLINE_SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(--(?:password|passwd|pass|token|secret|api-key|apikey|key|access-token|client-secret)[\s=]+|-p)(\S+)",
+        r"(^|\s)(--(?:password|passwd|pass|token|secret|api-key|apikey|key|access-token|client-secret)[\s=]+|-p)(\S+)",
     )
     .expect("patrón válido")
 });
@@ -436,7 +440,7 @@ static CMDLINE_SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
 /// mitad por el recorte nunca quede visible.
 fn redact_cmdline(cmdline: &str) -> String {
     let step = CMDLINE_SECRET_FLAG.replace_all(cmdline, |caps: &regex::Captures| {
-        format!("{}{REDACTED}", &caps[1])
+        format!("{}{}{REDACTED}", &caps[1], &caps[2])
     });
     redact_secrets(&step)
 }
