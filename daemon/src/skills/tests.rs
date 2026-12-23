@@ -1211,6 +1211,37 @@ async fn los_resultados_que_pasan_el_tope_de_bytes_cortan_el_turno() {
     assert_eq!(r.turn("buscá").await.unwrap().text, "listo");
 }
 
+/// Fija #100: el tope de bytes del turno se cuenta sobre el contenido CRUDO de
+/// las herramientas, no sobre el ya enmarcado como dato no confiable. Dos
+/// lecturas cuya suma cruda entra en el presupuesto (128 KiB) pero cuya suma
+/// enmarcada lo pasa (cada marco suma delimitadores y nonce) no cortan el turno.
+#[tokio::test]
+async fn el_marco_de_dato_no_cuenta_contra_el_tope_de_bytes_del_turno() {
+    use crate::untrusted::frame_tool_output;
+
+    let raw = "x".repeat(65_500);
+    let budget = 128 * 1024;
+    // Guarda del escenario: crudo adentro, enmarcado afuera.
+    assert!(2 * raw.len() < budget);
+    assert!(2 * frame_tool_output(&raw).len() > budget);
+
+    let mut skill = Arc::try_unwrap(FakeSkill::new()).ok().unwrap();
+    skill.read_result = raw.clone();
+    let r = rig_with(
+        ToolBackend::new(vec![batch(2), text("listo")]),
+        Arc::new(skill),
+        true,
+        false,
+    );
+    let reply = r.turn("buscá").await.unwrap();
+    assert_eq!(reply.text, "listo", "el marco no debe cortar el turno");
+    assert_eq!(r.skill.calls_named("search_mail"), 2);
+    let threads = r.backend.threads.lock();
+    let contents = tool_contents(&threads[1]);
+    assert_eq!(contents.len(), 2, "los dos resultados llegan al modelo");
+    assert!(contents.iter().all(|c| c.contains(&raw)));
+}
+
 // ── Cerrar la conversación y los drafts ─────────────────────────────────────────
 
 #[tokio::test]
