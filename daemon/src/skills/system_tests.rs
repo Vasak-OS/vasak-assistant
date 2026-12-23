@@ -1187,7 +1187,13 @@ async fn un_pid_reusado_entre_las_dos_muestras_se_descarta() {
         .with_proc(2, "reusado", "reusado", (0, 4), 10)
         .with_pid_samples(
             2,
-            vec![start_sample(2, 100, 1000), start_sample(2, 3, 5000)],
+            vec![
+                start_sample(2, 100, 1000),
+                start_sample(2, 3, 5000),
+                // La relectura vuelve a coincidir con la primera: sólo la 2.ª pasada
+                // delata el reúso.
+                start_sample(2, 3, 1000),
+            ],
         );
     let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
     assert_eq!(pids_of(&result), [1]);
