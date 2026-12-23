@@ -992,6 +992,16 @@ impl AssistantService {
                         // nuestros (`data: false`: errores, permiso negado,
                         // herramienta inexistente) son avisos del propio
                         // sistema y van sin enmarcar.
+                        // Tope de bytes retenidos para el próximo pedido al
+                        // modelo, contado sobre el contenido CRUDO (el dato de la
+                        // herramienta) y antes de enmarcar: los delimitadores del
+                        // marco de dato no confiable son sobrecarga nuestra,
+                        // acotada, y no deben comerse el presupuesto de datos (si
+                        // no, una lectura que entraba se cae por el marco).
+                        result_bytes += content.len();
+                        if result_bytes > MAX_TOOL_RESULT_BYTES {
+                            return Ok(safe_reply(&mut turn, TOO_MANY_STEPS));
+                        }
                         let content = if data {
                             // Señal, no filtro: si el contenido trae marcas de
                             // inyección, se registra de forma genérica (sin el
@@ -1009,12 +1019,6 @@ impl AssistantService {
                         } else {
                             content
                         };
-                        // Tope de bytes retenidos para el próximo pedido al
-                        // modelo, ya contado sobre el contenido enmarcado.
-                        result_bytes += content.len();
-                        if result_bytes > MAX_TOOL_RESULT_BYTES {
-                            return Ok(safe_reply(&mut turn, TOO_MANY_STEPS));
-                        }
                         messages.push(ChatMessage::Tool { id, content });
                     }
                 }
