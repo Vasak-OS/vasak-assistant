@@ -23,14 +23,15 @@
 //! muestra `top` por omisión (un proceso que satura un núcleo da ~100 %).
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
+use regex::Regex;
 use serde_json::{json, Value};
 
 use super::{tool, Skill, SkillCtx, ToolOutcome, PERMISSION_STATUS};
 use crate::backend::{BoxFuture, ToolDef};
-use crate::memory::filter::redact_secrets;
+use crate::memory::filter::{redact_secrets, REDACTED};
 use vasak_assistant_protocol::{Error, DOMAIN_STATUS};
 
 /// Cuántos procesos trae la lista por omisión.
@@ -42,6 +43,12 @@ const MAX_PROCESSES: usize = 20;
 /// El tope de bytes de la línea de comandos de cada proceso: se redacta y luego se
 /// recorta a esto (respetando los límites de carácter).
 const MAX_CMDLINE_BYTES: usize = 256;
+
+/// Cuántos bytes de `/proc/<pid>/cmdline` se leen como mucho, antes de redactar y
+/// recortar: no se carga en memoria una línea de comandos gigante sólo para tirar
+/// casi toda. Holgado frente a [`MAX_CMDLINE_BYTES`] para no cortar un secreto justo
+/// antes de tacharlo.
+const CMDLINE_READ_CAP: u64 = 4096;
 
 /// Cuántas interfaces de red se informan como mucho. Acota la salida en una
 /// máquina con muchas interfaces virtuales.
@@ -149,7 +156,12 @@ impl SystemSource for ProcSource {
     }
 
     fn read_pid_cmdline(&self, pid: u32) -> Option<String> {
-        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+        use std::io::Read;
+        // Se lee con un tope ([`CMDLINE_READ_CAP`]): no se carga entera una línea de
+        // comandos gigante sólo para redactarla y recortarla después.
+        let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
+        let mut raw = Vec::new();
+        file.take(CMDLINE_READ_CAP).read_to_end(&mut raw).ok()?;
         // Los argumentos van separados por NUL, con un NUL final: se pasan a
         // espacios y se recorta.
         Some(
@@ -192,15 +204,20 @@ impl SystemSource for ProcSource {
     }
 }
 
-/// Los nombres de las entradas de un directorio, o vacío si no se puede leer.
+/// Los nombres de las entradas de un directorio, **ordenados**, o vacío si no se
+/// puede leer. Ordenados para que la selección sea determinista: el tope de
+/// interfaces de red ([`MAX_NET_IFACES`]) no corta en un orden arbitrario, y la
+/// batería elegida (la primera de tipo `Battery`) es siempre la misma.
 fn list_dir_names(path: &str) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(path) else {
         return Vec::new();
     };
-    entries
+    let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|entry| entry.file_name().to_str().map(str::to_owned))
-        .collect()
+        .collect();
+    names.sort_unstable();
+    names
 }
 
 /// El contenido de un archivo de `/sys`, recortado, o `None` si no se puede leer.
@@ -396,6 +413,34 @@ fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
+/// Las banderas sensibles de una línea de comandos cuyo **valor va separado por
+/// espacio** (o por `=`), más la forma pegada `-p<valor>` de mysql. El grupo 1 es la
+/// bandera con su separador (o `-p`) y el grupo 2, el valor a tachar.
+///
+/// Es sensible a mayúsculas a propósito: `-p` es la contraseña de mysql, pero `-P`
+/// es el puerto; tacharlo sin distinguir ocultaría un dato que no es secreto.
+static CMDLINE_SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(
+        r"(--(?:password|passwd|pass|token|secret|api-key|apikey|key|access-token|client-secret)[\s=]+|-p)(\S+)",
+    )
+    .expect("patrón válido")
+});
+
+/// Tacha los secretos de una línea de comandos antes de mostrarla. Dos pasos, en
+/// orden: primero las **banderas sensibles con el valor separado por espacio**
+/// (`--password hunter2`, `--token abcd`, `--api-key sk-…`, el pegado `-phunter2`),
+/// que [`redact_secrets`] no reconoce porque no llevan `=`; luego el
+/// [`redact_secrets`] de la memoria, que cubre `clave=valor`/`clave:valor`, base64 y
+/// tarjetas. Reusa el mismo marcador [`REDACTED`], así la salida queda uniforme.
+/// Esto corre **antes** de [`truncate_bytes`], para que un secreto cortado a la
+/// mitad por el recorte nunca quede visible.
+fn redact_cmdline(cmdline: &str) -> String {
+    let step = CMDLINE_SECRET_FLAG.replace_all(cmdline, |caps: &regex::Captures| {
+        format!("{}{REDACTED}", &caps[1])
+    });
+    redact_secrets(&step)
+}
+
 /// Recorta `text` a `max` bytes respetando los límites de carácter (no parte un
 /// carácter multibyte por la mitad).
 fn truncate_bytes(text: &str, max: usize) -> String {
@@ -416,13 +461,21 @@ enum SortBy {
     Memory,
 }
 
-/// Un proceso ya resuelto, antes de volverse JSON.
-struct ProcInfo {
+/// Una muestra barata de un proceso, de la segunda lectura de `/proc/<pid>/stat`:
+/// lo justo para ordenar el top-N **por el valor crudo** (jiffies del delta para CPU,
+/// páginas de rss para memoria) sin leer todavía `comm`, `cmdline` ni redactar nada.
+/// `comm` guarda el nombre corto del propio `stat` como respaldo, por si luego no se
+/// puede leer `/proc/<pid>/comm`.
+struct ProcSample {
     pid: u32,
-    name: String,
-    cpu_percent: f64,
-    mem_percent: f64,
-    cmdline: String,
+    /// `Δ(utime+stime)` en jiffies (segunda muestra menos la primera). La métrica
+    /// cruda de CPU: ordenar por esto empata sólo ante consumo igual de verdad, no
+    /// por el redondeo del porcentaje.
+    cpu_jiffies: u64,
+    /// El rss en páginas. La métrica cruda de memoria.
+    rss_pages: u64,
+    /// El `comm` del `stat`, de respaldo para el nombre.
+    comm: String,
 }
 
 /// La habilidad de estado del sistema. Guarda la fuente (real o de prueba).
@@ -511,18 +564,23 @@ impl SystemStatusSkill {
             .as_deref()
             .map(parse_meminfo)
             .unwrap_or_default();
-        let loadavg = self
+        // Si `/proc/loadavg` no parsea, las cargas van como `null` (no 0.0): «no
+        // disponible nunca roto» (decisión 2), sin fingir una carga cero.
+        let (load1, load5, load15) = match self
             .source
             .read_loadavg()
             .as_deref()
             .and_then(parse_loadavg)
-            .unwrap_or((0.0, 0.0, 0.0));
+        {
+            Some((one, five, fifteen)) => (json!(one), json!(five), json!(fifteen)),
+            None => (Value::Null, Value::Null, Value::Null),
+        };
 
         let cpu = json!({
             "percent": global_cpu_percent(idle_delta, total_delta),
-            "load1": loadavg.0,
-            "load5": loadavg.1,
-            "load15": loadavg.2,
+            "load1": load1,
+            "load5": load5,
+            "load15": load15,
         });
         let memory = json!({
             "total_kb": meminfo.mem_total_kb,
@@ -614,9 +672,14 @@ impl SystemStatusSkill {
     }
 
     /// Los procesos que más consumen, ordenados por `sort_by` y recortados a `limit`.
-    /// El `%cpu` sale del delta entre la segunda muestra (ahora) y la primera
-    /// (`before`); un pid que desapareció a mitad se saltea. La línea de comandos se
-    /// **redacta y recorta**; si queda vacía, se usa el nombre corto.
+    ///
+    /// Dos fases, para no leer ni redactar lo que se va a descartar: primero se toma
+    /// de **todos** los pids sólo lo barato —la segunda muestra de jiffies y el rss—
+    /// (es la segunda lectura de la ventana de CPU; un pid que desapareció a mitad se
+    /// saltea), se **ordena por el valor crudo** (jiffies o rss, no el porcentaje
+    /// redondeado, para no empatar de más) y se recorta a `limit`. Recién de esos N
+    /// se lee `comm`/`cmdline` y se redacta y recorta la línea de comandos; si queda
+    /// vacía, se usa el nombre corto.
     #[allow(clippy::too_many_arguments)]
     fn process_list(
         &self,
@@ -628,8 +691,8 @@ impl SystemStatusSkill {
         sort_by: SortBy,
         limit: usize,
     ) -> Vec<Value> {
-        let page_size = page_size_bytes();
-        let mut procs: Vec<ProcInfo> = Vec::new();
+        // Fase 1: lo barato de cada pid (segunda muestra de la ventana de CPU).
+        let mut samples: Vec<ProcSample> = Vec::new();
         for &pid in pids {
             let Some(raw) = self.source.read_pid_stat(pid) else {
                 continue; // el proceso desapareció a mitad
@@ -637,51 +700,51 @@ impl SystemStatusSkill {
             let Some(stat) = parse_pid_stat(&raw) else {
                 continue;
             };
-            let pid_delta = before
+            let cpu_jiffies = before
                 .get(&pid)
                 .map(|first| stat.jiffies.saturating_sub(*first))
                 .unwrap_or(0);
-            let name = self
-                .source
-                .read_pid_comm(pid)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty())
-                .or_else(|| comm_from_stat(&raw))
-                .unwrap_or_default();
-            let cmdline = self
-                .source
-                .read_pid_cmdline(pid)
-                .map(|raw| truncate_bytes(&redact_secrets(&raw), MAX_CMDLINE_BYTES))
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| name.clone());
-            procs.push(ProcInfo {
+            samples.push(ProcSample {
                 pid,
-                cpu_percent: process_cpu_percent(pid_delta, total_delta, cpu_count),
-                mem_percent: process_mem_percent(stat.rss_pages, page_size, mem_total_kb),
-                name,
-                cmdline,
+                cpu_jiffies,
+                rss_pages: stat.rss_pages,
+                comm: comm_from_stat(&raw).unwrap_or_default(),
             });
         }
-        // Orden descendente por la métrica elegida; a igualdad, por pid ascendente,
-        // para que la lista sea determinista.
-        procs.sort_by(|a, b| {
+        // Orden descendente por la **métrica cruda** (sin redondear); a empate real,
+        // por pid ascendente, para que la lista sea determinista.
+        samples.sort_by(|a, b| {
             let key = match sort_by {
-                SortBy::Cpu => b.cpu_percent.partial_cmp(&a.cpu_percent),
-                SortBy::Memory => b.mem_percent.partial_cmp(&a.mem_percent),
+                SortBy::Cpu => b.cpu_jiffies.cmp(&a.cpu_jiffies),
+                SortBy::Memory => b.rss_pages.cmp(&a.rss_pages),
             };
-            key.unwrap_or(std::cmp::Ordering::Equal)
-                .then(a.pid.cmp(&b.pid))
+            key.then(a.pid.cmp(&b.pid))
         });
-        procs.truncate(limit);
-        procs
+        samples.truncate(limit);
+
+        // Fase 2: sólo de los N elegidos se lee `comm`/`cmdline` y se redacta.
+        let page_size = page_size_bytes();
+        samples
             .into_iter()
-            .map(|proc| {
+            .map(|sample| {
+                let name = self
+                    .source
+                    .read_pid_comm(sample.pid)
+                    .map(|value| value.trim().to_owned())
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or(sample.comm);
+                let cmdline = self
+                    .source
+                    .read_pid_cmdline(sample.pid)
+                    .map(|raw| truncate_bytes(&redact_cmdline(&raw), MAX_CMDLINE_BYTES))
+                    .filter(|value| !value.is_empty())
+                    .unwrap_or_else(|| name.clone());
                 json!({
-                    "pid": proc.pid,
-                    "name": proc.name,
-                    "cpu_percent": proc.cpu_percent,
-                    "mem_percent": proc.mem_percent,
-                    "cmdline": proc.cmdline,
+                    "pid": sample.pid,
+                    "name": name,
+                    "cpu_percent": process_cpu_percent(sample.cpu_jiffies, total_delta, cpu_count),
+                    "mem_percent": process_mem_percent(sample.rss_pages, page_size, mem_total_kb),
+                    "cmdline": cmdline,
                 })
             })
             .collect()
