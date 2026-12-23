@@ -25,6 +25,8 @@ struct FakeSource {
     list_pids_calls: AtomicUsize,
     comms: HashMap<u32, String>,
     cmdlines: HashMap<u32, String>,
+    cmdline_reads: Mutex<Vec<u32>>,
+    comm_reads: Mutex<Vec<u32>>,
     power: Vec<(String, HashMap<String, String>)>,
     power_attrs_asked: Mutex<HashSet<String>>,
     nets: Vec<String>,
@@ -57,6 +59,8 @@ impl FakeSource {
             list_pids_calls: AtomicUsize::new(0),
             comms: HashMap::new(),
             cmdlines: HashMap::new(),
+            cmdline_reads: Mutex::default(),
+            comm_reads: Mutex::default(),
             power: Vec::new(),
             power_attrs_asked: Mutex::default(),
             nets: Vec::new(),
@@ -153,10 +157,12 @@ impl SystemSource for FakeSource {
     }
 
     fn read_pid_comm(&self, pid: u32) -> Option<String> {
+        self.comm_reads.lock().push(pid);
         self.comms.get(&pid).cloned()
     }
 
     fn read_pid_cmdline(&self, pid: u32) -> Option<String> {
+        self.cmdline_reads.lock().push(pid);
         self.cmdlines.get(&pid).cloned()
     }
 
@@ -942,7 +948,10 @@ async fn si_faltan_stat_meminfo_y_loadavg_el_resultado_degrada_a_ceros_sin_error
     source.loadavg = None;
     let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
     assert_eq!(result["cpu"]["percent"], 0.0);
-    assert_eq!(result["cpu"]["load1"], 0.0);
+    // Sin `/proc/loadavg` las cargas van como `null`, no como un 0.0 inventado.
+    for key in ["load1", "load5", "load15"] {
+        assert_eq!(result["cpu"][key], Value::Null, "{key}");
+    }
     assert_eq!(result["memory"]["total_kb"], 0);
     assert_eq!(result["memory"]["used_percent"], 0.0);
 }
@@ -990,4 +999,185 @@ async fn la_bateria_o_la_red_ausentes_no_vuelven_falso_al_probe() {
     let source = FakeSource::healthy();
     assert!(source.list_power_supply().is_empty() && source.list_net_ifaces().is_empty());
     assert!(skill(&Arc::new(source)).probe().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_loadavg_ilegible_da_cargas_null_y_uno_valido_da_numeros() {
+    let mut source = FakeSource::healthy();
+    source.loadavg = Some("a b c\n".into());
+    let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
+    assert_eq!(result["cpu"]["load1"], Value::Null);
+    assert_eq!(
+        result["cpu"]["percent"], 25.0,
+        "lo demás sigue informándose"
+    );
+}
+
+// ── Redacción de la línea de comandos por banderas ──────────────────────────────
+
+const SPACE_SECRETS: [(&str, &str); 4] = [
+    ("mysql --password hunter2", "hunter2"),
+    ("curl --token abcd1234", "abcd1234"),
+    ("tool --api-key sk-liveSECRET", "sk-liveSECRET"),
+    ("mysqldump -phunter2", "hunter2"),
+];
+
+#[test]
+fn redact_cmdline_tacha_el_valor_de_las_banderas_sensibles_separado_por_espacio_o_pegado() {
+    let cases = [
+        ("mysql --password hunter2 --host db", "hunter2"),
+        ("curl --token abcd1234 https://x.example", "abcd1234"),
+        ("tool --api-key sk-liveSECRET", "sk-liveSECRET"),
+        ("mysqldump -phunter2 basedatos", "hunter2"),
+        ("a --passwd p4ssw0rdX", "p4ssw0rdX"),
+        ("a --pass p4ssw0rdX", "p4ssw0rdX"),
+        ("a --apikey kkkk1111", "kkkk1111"),
+        ("a --key kkkk1111", "kkkk1111"),
+        ("a --secret ssss2222", "ssss2222"),
+        ("a --access-token tttt3333", "tttt3333"),
+        ("a --client-secret cccc4444", "cccc4444"),
+        ("a --password=igual5555", "igual5555"),
+        ("a --token=igual6666", "igual6666"),
+    ];
+    for (cmdline, secret) in SPACE_SECRETS.iter().chain(cases.iter()) {
+        let out = redact_cmdline(cmdline);
+        assert!(!out.contains(secret), "se coló «{secret}» en «{out}»");
+        assert!(out.contains("«oculto»"), "sin marcador en «{out}»");
+    }
+}
+
+#[test]
+fn redact_cmdline_deja_intacto_lo_que_no_es_secreto() {
+    let out = redact_cmdline("mysql --password hunter2 --host db --verbose");
+    assert!(out.starts_with("mysql --password "), "{out}");
+    assert!(out.contains("--host db --verbose"), "{out}");
+    for plain in [
+        "bash -l",
+        "sshd -D -f /etc/ssh/sshd_config",
+        "firefox --new-window",
+    ] {
+        assert_eq!(redact_cmdline(plain), plain);
+    }
+}
+
+#[test]
+fn redact_cmdline_no_tacha_banderas_que_solo_se_parecen_a_una_contrasena() {
+    // `-P` es el puerto de mysql, y `--port`, `--path`, `--pid`, `--profile` no son
+    // secretos: ocultarlos esconde datos útiles para diagnosticar.
+    for plain in [
+        "mysql -P 3306 -h db",
+        "app --port 80",
+        "app --path /srv",
+        "app --pid 5",
+        "app --profile dev",
+        "app --keyboard us",
+    ] {
+        assert_eq!(redact_cmdline(plain), plain);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn las_banderas_sensibles_con_valor_separado_no_salen_por_la_herramienta() {
+    let mut source = FakeSource::healthy();
+    for (i, (cmdline, _)) in SPACE_SECRETS.iter().enumerate() {
+        source = source.with_proc(i as u32 + 1, "p", cmdline, (0, 1), 1);
+    }
+    let text = raw_text(run(&skill(&Arc::new(source)), json!({})).await);
+    for (_, secret) in SPACE_SECRETS {
+        assert!(!text.contains(secret), "se coló «{secret}»: {text}");
+    }
+    assert!(text.contains("«oculto»"), "{text}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_secreto_con_valor_separado_cortado_por_el_limite_no_se_filtra_a_medias() {
+    // `--password ` termina en el byte 251: el valor empieza ahí y el corte de 256
+    // lo partiría en `hunte`. Si se recortara antes de redactar, se vería.
+    let cmdline = format!("{}--password hunter2secreto", "x ".repeat(120));
+    assert_eq!(cmdline.find("hunter2"), Some(251));
+    let source = Arc::new(FakeSource::healthy().with_proc(1, "p", &cmdline, (0, 1), 1));
+    let result = result_json(run(&skill(&source), json!({})).await);
+    let out = result["processes"][0]["cmdline"].as_str().unwrap();
+    assert!(out.len() <= MAX_CMDLINE_BYTES, "{} bytes", out.len());
+    assert!(
+        !out.contains("hunte"),
+        "se filtró un pedazo del secreto: {out}"
+    );
+}
+
+// ── Orden por valor crudo y top-N en dos fases ──────────────────────────────────
+
+/// Muchísimos jiffies de delta total: un jiffy de diferencia entre procesos no
+/// cambia el porcentaje redondeado a un decimal.
+fn big_total_delta(mut source: FakeSource) -> FakeSource {
+    source.stats = vec![
+        Some(stat_text(&[0, 0, 0, 0, 0, 0, 0, 0], 2)),
+        Some(stat_text(&[50_000, 0, 50_000, 0, 0, 0, 0, 0], 2)),
+    ];
+    source
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_orden_por_cpu_usa_el_valor_crudo_y_no_el_porcentaje_redondeado() {
+    // pid 10 usó 10 jiffies y pid 20 usó 11: los dos muestran el mismo porcentaje
+    // (redondeado), pero el de más consumo real es el 20.
+    let source = big_total_delta(
+        FakeSource::healthy()
+            .with_proc(10, "a", "a", (0, 10), 100)
+            .with_proc(20, "b", "b", (0, 11), 100),
+    );
+    let result = result_json(run(&skill(&Arc::new(source)), json!({"sort_by": "cpu"})).await);
+    let [first, second] = [&result["processes"][0], &result["processes"][1]];
+    assert_eq!(first["cpu_percent"], second["cpu_percent"], "premisa");
+    assert_eq!(pids_of(&result), [20, 10]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_orden_por_memoria_usa_el_rss_crudo_y_no_el_porcentaje_redondeado() {
+    // 10 y 11 páginas de rss sobre 1 000 000 kB: el mismo porcentaje redondeado.
+    let source = FakeSource::healthy()
+        .with_proc(10, "a", "a", (0, 4), 10)
+        .with_proc(20, "b", "b", (0, 4), 11);
+    let result = result_json(run(&skill(&Arc::new(source)), json!({"sort_by": "memory"})).await);
+    let [first, second] = [&result["processes"][0], &result["processes"][1]];
+    assert_eq!(first["mem_percent"], second["mem_percent"], "premisa");
+    assert_eq!(pids_of(&result), [20, 10]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn solo_de_los_n_elegidos_se_leen_comm_y_cmdline() {
+    let source = Arc::new(many_procs(30));
+    let result = result_json(run(&skill(&source), json!({"processes": 3})).await);
+    let chosen = pids_of(&result);
+    assert_eq!(chosen.len(), 3);
+    let mut cmdline_reads = source.cmdline_reads.lock().clone();
+    let mut comm_reads = source.comm_reads.lock().clone();
+    cmdline_reads.sort_unstable();
+    comm_reads.sort_unstable();
+    let expected: Vec<u32> = chosen.iter().map(|pid| *pid as u32).collect::<Vec<_>>();
+    let mut expected_sorted = expected.clone();
+    expected_sorted.sort_unstable();
+    assert_eq!(cmdline_reads, expected_sorted);
+    assert_eq!(comm_reads, expected_sorted);
+    // Lo barato (stat) sí se muestreó de todos, dos veces.
+    assert_eq!(source.pid_stat_total(), 60);
+}
+
+// ── Estabilidad del listado de directorios ──────────────────────────────────────
+
+#[test]
+fn list_dir_names_devuelve_los_nombres_ordenados() {
+    let dir = std::env::temp_dir().join(format!("vasak-estado-orden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    for name in (0..20).map(|n| format!("eth{n:02}")) {
+        std::fs::write(dir.join(&name), "").unwrap();
+    }
+    let names = list_dir_names(dir.to_str().unwrap());
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut sorted = names.clone();
+    sorted.sort();
+    assert_eq!(names.len(), 20);
+    assert_eq!(names, sorted);
+    assert!(list_dir_names("/no/existe/seguro").is_empty());
 }
