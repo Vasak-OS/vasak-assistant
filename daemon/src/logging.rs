@@ -392,6 +392,9 @@ mod startup_tests {
             share_files_with_remote: false,
             lince_files_roots: Vec::new(),
             web_allowed_hosts: Vec::new(),
+            share_logs_with_remote: false,
+            logs_allow_system: false,
+            logs_allowed_units: Vec::new(),
         }
     }
 

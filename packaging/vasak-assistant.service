@@ -75,6 +75,7 @@ PrivateTmp=yes
 ProtectClock=yes
 ProtectControlGroups=yes
 ProtectHostname=yes
+# El acceso al journal de sistema (la habilidad de logs con scope=system) sale de que la cuenta esté en el grupo systemd-journal, provisionado aparte; no se agrega acá.
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes

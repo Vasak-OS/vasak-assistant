@@ -74,6 +74,63 @@ pub fn contains_secret(text: &str) -> bool {
         })
 }
 
+/// El marcador con el que [`redact_secrets`] reemplaza cada secreto detectado.
+const REDACTED: &str = "«oculto»";
+
+/// Tacha los secretos de `text` reemplazando cada span detectado por
+/// [`REDACTED`], reusando los mismos `static` que [`contains_secret`]
+/// (`SECRET`, `BASE64`, `CARD`): una sola fuente de verdad para qué es un
+/// secreto. Cubre los cuatro ítems de #90: claves tipo `sk-`/`ghp_`, JWT,
+/// `Bearer`, llaves privadas, y URLs con `usuario:contraseña`.
+///
+/// Es **best-effort**, no una garantía: lo que `contains_secret` no reconoce
+/// pasa igual (un token con un formato desconocido, un secreto partido por un
+/// salto de línea). Se usa para no mostrarle al modelo —ni, con un remoto, a un
+/// proveedor— un secreto que haya quedado en una línea del journal; la frontera
+/// dura de qué sale de la caja es la decisión de compartir el dominio.
+///
+/// A diferencia de [`contains_secret`], opera sobre el **texto crudo**, no en
+/// NFKC: normalizar cambiaría el texto visible del log (ancho completo a común),
+/// y acá se devuelve texto para mostrar, no para decidir. Por eso un secreto
+/// escrito en ancho completo puede no tacharse; se acepta como límite del
+/// best-effort. Los reemplazos se aplican en orden —`SECRET`, luego `BASE64`,
+/// luego `CARD`— sobre el texto resultante de cada paso.
+///
+/// No usa `is_user_data`/`mentions_sensitive`/`mentions_credentials`: en un log
+/// las rutas, las fechas y las IPs son contenido legítimo y tacharlas lo
+/// destriparía. Sólo se tachan secretos.
+pub fn redact_secrets(text: &str) -> String {
+    let step = SECRET.replace_all(text, REDACTED).into_owned();
+    let step = replace_if(&step, &BASE64, |found| {
+        found.bytes().any(|b| b.is_ascii_alphabetic()) && found.bytes().any(|b| b.is_ascii_digit())
+    });
+    replace_if(&step, &CARD, |found| {
+        let digits: Vec<u8> = found
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        (13..=19).contains(&digits.len()) && luhn(&digits)
+    })
+}
+
+/// Reemplaza por [`REDACTED`] sólo los matches de `regex` en `text` que cumplen
+/// `keep` (la misma condición extra que usa [`contains_secret`] para `BASE64` y
+/// `CARD`, donde el patrón solo no alcanza). Los demás matches quedan intactos.
+fn replace_if(text: &str, regex: &Regex, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in regex.find_iter(text) {
+        if keep(found.as_str()) {
+            out.push_str(&text[last..found.start()]);
+            out.push_str(REDACTED);
+            last = found.end();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
+}
+
 /// El dígito verificador de Luhn, sobre dígitos ya separados (0–9).
 pub fn luhn(digits: &[u8]) -> bool {
     let sum: u32 = digits
