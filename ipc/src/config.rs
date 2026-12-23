@@ -901,7 +901,22 @@ pub fn write_scope(scope: &Scope) -> Result<(), String> {
     let mut scope = scope.clone();
     scope.lince_files_roots = tidy_list(scope.lince_files_roots);
     scope.web_allowed_hosts = tidy_list(scope.web_allowed_hosts);
+    // Fail-closed para la restricción de unidades. En la habilidad, una lista
+    // vacía significa **sin restricción** (todas las unidades; ver `parse_unit`).
+    // Por eso una lista que venía con entradas pero queda vacía tras recortar
+    // (sólo tenía blancos) NO se guarda: persistirla abriría el acceso a todas las
+    // unidades, lo contrario de lo que se pidió. Se rechaza y queda en pie la
+    // restricción anterior. Vaciar la restricción a propósito se hace mandando una
+    // lista ya vacía, que no entra en este caso.
+    let had_units = !scope.logs_allowed_units.is_empty();
     scope.logs_allowed_units = tidy_list(scope.logs_allowed_units);
+    if had_units && scope.logs_allowed_units.is_empty() {
+        return Err(
+            "las unidades de logs permitidas quedaron todas en blanco; no se guarda \
+             para no abrir el acceso a todas las unidades"
+                .to_owned(),
+        );
+    }
     let path =
         scope_path().ok_or_else(|| "no se pudo resolver la ruta de scope.json".to_owned())?;
     let json = serde_json::to_vec_pretty(&scope)
