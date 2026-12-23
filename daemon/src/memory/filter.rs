@@ -40,15 +40,20 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i:\bbearer\s+\S{6,})",
         r"|(?i:\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@)",
         r"|\b[0-9A-Fa-f]{32,}\b",
-        // `clave=valor`: la clave puede venir entre comillas (JSON de
-        // `journalctl -o json`, p. ej. `{"password":"x"}`) y el valor puede ir
-        // entre comillas (`"…"`/`'…'`), como `Bearer …`, o sin comillas (`\S+`).
-        // El valor sin comillas se deja en `\S+` a propósito: `[^\s"',}]+`
-        // cortaría en la coma y dejaría pasar `a,b`.
-        r#"|(?i:\b(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)["']?\s*[:=]\s*(?:"[^"]*"?|'[^']*'?|bearer\s+\S{6,}|\S+))"#,
-        // Frase «mi clave es …»: consume también el valor que sigue. Sin valor
-        // detrás no es un secreto, así que esa frase sola deja de matchear.
-        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\s+\S+))",
+        // `clave=valor`: la clave se ancla con `(?:\b|_)`, no `\b` —el `\b` no
+        // corta entre `_` y letra, así que `DB_PASSWORD=`, `access_token=` o
+        // `MY_API_KEY=` (el caso más común en journald: variables de entorno) se
+        // filtraban—; el `_` previo queda dentro del span tachado (sobre-redacta
+        // un carácter, falla hacia el lado seguro). La clave puede venir entre
+        // comillas (JSON de `journalctl -o json`, p. ej. `{"password":"x"}`) y el
+        // valor entre comillas (`"…"`/`'…'`, sin cruzar `\n`), como `Bearer …`, o
+        // sin comillas (`\S+`, que no se corta en la coma para no dejar pasar
+        // `a,b`).
+        r#"|(?i:(?:\b|_)(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)["']?\s*[:=]\s*(?:"[^"\n]*"?|'[^'\n]*'?|bearer\s+\S+|\S+))"#,
+        // Frase «mi clave es …»: acepta `es`, `es:` y `es=`, y consume el valor
+        // hasta el fin de línea (una passphrase con espacios entra entera). Sin
+        // valor detrás no es un secreto, así que esa frase sola deja de matchear.
+        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\s*[:=]?\s*[^\n]+))",
     ))
 });
 
