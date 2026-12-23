@@ -1920,17 +1920,17 @@ mod tests {
     #[test]
     fn write_scope_rechaza_unidades_de_logs_en_blanco_y_deja_la_restriccion_previa() {
         let root = temp_root();
-        let previo = Scope {
+        let previous = Scope {
             logs_allowed_units: vec!["sshd.service".into()],
             ..Scope::default()
         };
-        let nuevo = Scope {
+        let blank = Scope {
             logs_allowed_units: vec!["".into(), "  ".into()],
             ..Scope::default()
         };
         let (result, read) = with_env(Some(&root), None, || {
-            write_scope(&previo).unwrap();
-            (write_scope(&nuevo), read_scope())
+            write_scope(&previous).unwrap();
+            (write_scope(&blank), read_scope())
         });
         let _ = std::fs::remove_dir_all(&root);
         assert!(result.is_err(), "no debía guardar una lista en blanco");
@@ -1940,12 +1940,12 @@ mod tests {
     #[test]
     fn write_scope_acepta_vaciar_a_proposito_las_unidades_de_logs() {
         let root = temp_root();
-        let previo = Scope {
+        let previous = Scope {
             logs_allowed_units: vec!["sshd.service".into()],
             ..Scope::default()
         };
         let (result, read) = with_env(Some(&root), None, || {
-            write_scope(&previo).unwrap();
+            write_scope(&previous).unwrap();
             (write_scope(&Scope::default()), read_scope())
         });
         let _ = std::fs::remove_dir_all(&root);
