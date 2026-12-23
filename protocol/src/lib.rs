@@ -125,17 +125,21 @@ pub const DOMAIN_CONTACTS: &str = "contacts";
 pub const DOMAIN_FILES: &str = "files";
 pub const DOMAIN_WEB: &str = "web";
 pub const DOMAIN_MEMORY: &str = "memory";
+/// El estado del sistema (CPU, memoria, batería, red, procesos): lo lee la
+/// habilidad `system` directo de `/proc` y `/sys`, sin servicio ni red.
+pub const DOMAIN_STATUS: &str = "status";
 pub const DOMAIN_LOGS: &str = "logs";
 pub const DOMAIN_REMOTE_BACKENDS: &str = "remote_backends";
 
 /// Todos los dominios, en el orden en que se informan.
-pub const DOMAINS: [&str; 8] = [
+pub const DOMAINS: [&str; 9] = [
     DOMAIN_MAIL,
     DOMAIN_CALENDAR,
     DOMAIN_CONTACTS,
     DOMAIN_FILES,
     DOMAIN_WEB,
     DOMAIN_MEMORY,
+    DOMAIN_STATUS,
     DOMAIN_LOGS,
     DOMAIN_REMOTE_BACKENDS,
 ];

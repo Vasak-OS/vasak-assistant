@@ -163,6 +163,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             settings.logs_allow_system,
             settings.logs_allowed_units.clone(),
         )),
+        // El estado del sistema se lee directo de `/proc` y `/sys` (sin servicio ni
+        // red): va siempre, como los logs y los archivos.
+        Arc::new(skills::system::SystemStatusSkill::new(Arc::new(
+            skills::system::ProcSource::new(),
+        ))),
     ];
     // La web va por el broker (el único con red); sin broker (socket caído o
     // backend rechazado) no se registra, y la capacidad se ve no disponible.
@@ -181,6 +186,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         share_contacts_with_remote: settings.share_contacts_with_remote,
         share_files_with_remote: settings.share_files_with_remote,
         share_logs_with_remote: settings.share_logs_with_remote,
+        share_status_with_remote: settings.share_status_with_remote,
     });
     let service = AssistantService {
         backend,
