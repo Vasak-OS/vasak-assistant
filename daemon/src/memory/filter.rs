@@ -1491,3 +1491,52 @@ mod inside_word_tests {
         assert!(!has_injection_markers("Le gusta instru cciones"));
     }
 }
+
+#[cfg(test)]
+mod redact_secrets_tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_tacha_cada_clase_de_secreto_y_no_los_deja_en_la_salida() {
+        // Armados en tiempo de ejecución para no disparar el análisis de secretos.
+        let sk = format!("sk-{}", "proj1234abcd5678");
+        let ghp = format!("ghp_{}", "abcdefghijklmnop1234");
+        let bearer = format!("Bearer {}", "abcdef123456");
+        let url = format!("postgres://{}:{}@db.local/app", "usuario", "clave123");
+        let card = "4111 1111 1111 1111";
+        for (secret, leak) in [
+            (sk.as_str(), sk.as_str()),
+            (ghp.as_str(), ghp.as_str()),
+            (bearer.as_str(), "abcdef123456"),
+            (url.as_str(), "clave123"),
+            (card, card),
+        ] {
+            let out = redact_secrets(&format!("antes {secret} después"));
+            assert!(out.contains("«oculto»"), "{secret} -> {out}");
+            assert!(!out.contains(leak), "se coló {leak}: {out}");
+            assert!(
+                out.starts_with("antes ") && out.ends_with(" después"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_deja_intacto_lo_benigno() {
+        for text in [
+            "trabajo de 9 a 17",
+            "abrí /var/log/x",
+            "el 2026-01-02 10:30:00",
+            "conexión desde 192.168.1.1",
+            "un número cualquiera 1234 5678",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_no_tacha_un_numero_largo_que_no_pasa_luhn() {
+        let text = "id 1234 5678 9012 3456";
+        assert_eq!(redact_secrets(text), text);
+    }
+}

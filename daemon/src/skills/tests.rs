@@ -1073,6 +1073,32 @@ async fn la_capacidad_de_correo_no_esta_disponible_si_el_modelo_efectivo_no_admi
     );
 }
 
+// ── Opt-in propio de los logs (share_logs_with_remote) ──────────────────────────
+
+#[test]
+fn los_logs_no_se_comparten_con_un_remoto_por_omision() {
+    assert!(!MailChat::default().share_logs_with_remote);
+    assert!(!MailChat::default().shares_with_remote(DOMAIN_LOGS));
+    assert!(!crate::config::Settings::default().share_logs_with_remote);
+}
+
+#[test]
+fn compartir_los_logs_no_comparte_otros_dominios_y_viceversa() {
+    let logs = MailChat {
+        share_logs_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(logs.shares_with_remote(DOMAIN_LOGS));
+    assert!(!logs.shares_with_remote(DOMAIN_MAIL));
+    assert!(!logs.shares_with_remote(DOMAIN_FILES));
+    let mail = MailChat {
+        share_mail_with_remote: true,
+        share_files_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(!mail.shares_with_remote(DOMAIN_LOGS));
+}
+
 // ── Opt-in propio del correo (share_mail_with_remote) ───────────────────────────
 
 #[test]

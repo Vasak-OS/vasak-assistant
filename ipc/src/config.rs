@@ -1873,6 +1873,89 @@ mod tests {
     }
 
     #[test]
+    fn los_campos_de_logs_del_alcance_hacen_ida_y_vuelta_y_recortan_las_unidades() {
+        let root = temp_root();
+        let scope = Scope {
+            share_logs_with_remote: true,
+            logs_allow_system: true,
+            logs_allowed_units: vec![
+                " sshd.service ".into(),
+                "sshd.service".into(),
+                "".into(),
+                "cron.service".into(),
+            ],
+            ..Scope::default()
+        };
+        let read = with_env(Some(&root), None, || {
+            write_scope(&scope).unwrap();
+            read_scope()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            read,
+            Scope {
+                share_logs_with_remote: true,
+                logs_allow_system: true,
+                logs_allowed_units: vec!["sshd.service".into(), "cron.service".into()],
+                ..Scope::default()
+            }
+        );
+    }
+
+    #[test]
+    fn un_scope_json_sin_los_campos_de_logs_los_deja_apagados_y_vacios() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_mail_with_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_mail_with_remote);
+        assert!(!read.share_logs_with_remote);
+        assert!(!read.logs_allow_system);
+        assert!(read.logs_allowed_units.is_empty());
+        assert!(!Scope::default().logs_allow_system);
+    }
+
+    #[test]
+    fn scope_json_aporta_los_campos_de_logs_a_la_configuracion() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_logs_with_remote":true,"logs_allow_system":true,"logs_allowed_units":["a.service"]}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_logs_with_remote && read.logs_allow_system);
+        assert_eq!(read.logs_allowed_units, vec!["a.service"]);
+    }
+
+    #[test]
+    fn un_alcance_de_logs_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"share_logs_with_remote":true,"logs_allow_system":true,"logs_allowed_units":["x.service"]}}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
     fn un_alcance_por_omision_se_escribe_como_un_objeto_vacio() {
         assert_eq!(serde_json::to_string(&Scope::default()).unwrap(), "{}");
         let root = temp_root();

@@ -800,6 +800,14 @@ mod tests {
     }
 
     #[test]
+    fn los_logs_van_justo_antes_de_los_backends_remotos_y_con_su_nombre_propio() {
+        assert_eq!(DOMAIN_LOGS, "logs");
+        let n = DOMAINS.len();
+        assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
+        assert_eq!(DOMAINS[n - 1], DOMAIN_REMOTE_BACKENDS);
+    }
+
+    #[test]
     fn los_limites_son_coherentes_para_que_un_mensaje_siempre_quepa_en_el_historial() {
         const {
             assert!(MAX_MESSAGE_BYTES * 2 <= MAX_HISTORY_BYTES);

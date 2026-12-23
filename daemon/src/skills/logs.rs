@@ -539,8 +539,6 @@ impl Skill for LogsSkill {
     }
 }
 
-// `qa` agrega el módulo de pruebas:
-//   #[cfg(test)]
-//   #[path = "logs_tests.rs"]
-//   mod tests;
-// No se declara todavía para que el crate compile en modo test sin ese archivo.
+#[cfg(test)]
+#[path = "logs_tests.rs"]
+mod tests;
