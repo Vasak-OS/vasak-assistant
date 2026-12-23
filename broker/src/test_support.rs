@@ -64,6 +64,8 @@ pub struct Reply {
     /// Si es `false` no se declara largo y el cuerpo termina al cerrar la
     /// conexión.
     pub declare_length: bool,
+    /// La reason-phrase de la línea de estado; por omisión `X`.
+    pub reason: String,
 }
 
 impl Reply {
@@ -74,6 +76,7 @@ impl Reply {
             body: body.into(),
             declared_length: None,
             declare_length: true,
+            reason: "X".into(),
         }
     }
 
@@ -221,7 +224,10 @@ async fn serve(
     let reply = handler(&captured);
     seen.lock().push(captured);
 
-    let mut response = format!("HTTP/1.1 {} X\r\nconnection: close\r\n", reply.status);
+    let mut response = format!(
+        "HTTP/1.1 {} {}\r\nconnection: close\r\n",
+        reply.status, reply.reason
+    );
     for (key, value) in &reply.headers {
         response.push_str(&format!("{key}: {value}\r\n"));
     }
