@@ -662,8 +662,10 @@ async fn el_lector_real_arma_la_linea_de_comandos_con_los_valores_validados() {
             "--user",
             "-o",
             "json",
+            // Se pide una línea de más que `query.lines` (42) para detectar el
+            // recorte por cantidad: ver `run_journalctl`.
             "-n",
-            "42",
+            "43",
             "--since=-2h",
             "--priority=4",
             "-u",

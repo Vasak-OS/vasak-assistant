@@ -76,10 +76,13 @@ const MAX_OUTPUT_BYTES: usize = 64 * 1024;
 /// Corto: lee archivos locales del journal.
 const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Una unidad de systemd válida: letras, dígitos, `@ . _ -`, y que **no empiece
-/// con `-`** (el primer carácter no es `-`, así no se confunde con una bandera).
+/// Una unidad de systemd válida: letras, dígitos, `@ . _ - : \`, y que **no
+/// empiece con `-`** (el primer carácter no es `-`, así no se confunde con una
+/// bandera). Se aceptan `:` y `\` en la cola para no rechazar nombres legítimos
+/// como los escapes de systemd (`dev-disk-by\x2duuid-….device`) o `foo:bar`; el
+/// argv se arma sin shell, así que no hay riesgo de inyección por esos caracteres.
 static UNIT_PATTERN: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@._][A-Za-z0-9@._-]*$").expect("patrón válido"));
+    LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@._][A-Za-z0-9@._:\\-]*$").expect("patrón válido"));
 
 /// Un `since` relativo: `-Nm`, `-Nh` o `-Nd`. Es la **única** forma aceptada: no
 /// hay forma absoluta (ISO) a propósito, porque una fecha lejana saltearía el
@@ -176,7 +179,11 @@ async fn run_journalctl(query: &LogQuery) -> Result<String, JournalError> {
         LogScope::System => "--system",
     });
     command.args(["-o", "json"]);
-    command.arg("-n").arg(query.lines.to_string());
+    // Se pide una línea de más que el tope: si `journalctl` devuelve `lines + 1`,
+    // [`parse_entries`] sabe que hubo recorte por cantidad, descarta la más vieja
+    // de más y marca `truncated`. `query.lines` ya viene recortado a `MAX_LINES`,
+    // así que `+ 1` llega a lo sumo a 501.
+    command.arg("-n").arg((query.lines + 1).to_string());
     // Pegado en un solo argumento, con el valor ya validado.
     command.arg(format!("--since={}", query.since));
     if let Some(priority) = query.priority {
@@ -292,6 +299,14 @@ fn unavailable_text(scope: LogScope) -> String {
         LogScope::System => "Los logs de sistema no están disponibles para esta cuenta.".into(),
         LogScope::User => "Los logs no están disponibles (¿journalctl está instalado?).".into(),
     }
+}
+
+/// Si los argumentos piden el journal de **sistema**, con la **misma**
+/// normalización que [`parse_scope`] (sólo `trim`): así `service` arma el detalle
+/// del diálogo de permiso sin duplicar —ni desincronizar— esa normalización. Un
+/// `scope` ausente, inválido o distinto de «system» no cuenta como sistema.
+pub(crate) fn scope_is_system(args: &Value) -> bool {
+    matches!(parse_scope(args), Ok(LogScope::System))
 }
 
 /// `scope`: `"user"` (por omisión) o `"system"`. Cualquier otra cosa, o un valor
@@ -440,8 +455,9 @@ fn parse_entries(raw: &str, max_lines: usize) -> (Vec<Value>, bool) {
         .map(|value| curated_entry(&value))
         .collect();
     let mut truncated = false;
-    // Recorte por líneas: `journalctl -n` ya acota, pero este es un segundo
-    // cinturón. Se queda con las últimas `max_lines` (las más nuevas).
+    // Recorte por líneas: el lector real pide `max_lines + 1` (ver
+    // `run_journalctl`), así que recibir más de `max_lines` significa que había
+    // más. Se queda con las últimas `max_lines` (las más nuevas) y marca el corte.
     if all.len() > max_lines {
         all = all.split_off(all.len() - max_lines);
         truncated = true;
@@ -464,13 +480,15 @@ fn parse_entries(raw: &str, max_lines: usize) -> (Vec<Value>, bool) {
 }
 
 /// Extrae de una entrada del journal sólo los campos curados: `time`
-/// (`__REALTIME_TIMESTAMP`), `priority` (`PRIORITY`), `unit` (`_SYSTEMD_UNIT`, o
-/// si falta `SYSLOG_IDENTIFIER`) y `message` (`MESSAGE`). Al `message` —el único
-/// campo de contenido libre— se le aplica [`redact_secrets`]; a `time`/`unit` no.
+/// (`__REALTIME_TIMESTAMP`), `priority` (`PRIORITY`), `unit` (`_SYSTEMD_UNIT`; si
+/// falta, `_SYSTEMD_USER_UNIT` —el journal de usuario usa este—; y si falta,
+/// `SYSLOG_IDENTIFIER`) y `message` (`MESSAGE`). Al `message` —el único campo de
+/// contenido libre— se le aplica [`redact_secrets`]; a `time`/`unit` no.
 fn curated_entry(value: &Value) -> Value {
     let time = field_str(value.get("__REALTIME_TIMESTAMP")).unwrap_or_default();
     let priority = field_str(value.get("PRIORITY")).unwrap_or_default();
     let unit = field_str(value.get("_SYSTEMD_UNIT"))
+        .or_else(|| field_str(value.get("_SYSTEMD_USER_UNIT")))
         .or_else(|| field_str(value.get("SYSLOG_IDENTIFIER")))
         .unwrap_or_default();
     let message = message_text(value.get("MESSAGE"));
@@ -492,26 +510,53 @@ fn field_str(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// El `MESSAGE` como texto. En `-o json`, `journalctl` emite el mensaje como
-/// cadena cuando es UTF-8 y como **arreglo de enteros (bytes)** cuando trae bytes
-/// que no lo son —muy común, por ejemplo con secuencias ANSI de color—. Se manejan
-/// los dos: el arreglo se decodifica con `String::from_utf8_lossy` (los bytes
-/// inválidos quedan como el carácter de reemplazo), así esas entradas no salen
-/// vacías. Un `MESSAGE` ausente o de otra forma se representa como vacío.
+/// El marcador para un `MESSAGE` que `journalctl` **omite por tamaño**: en
+/// `-o json` lo emite como `null`. Se deja esta marca en vez de una cadena vacía,
+/// para no perder en silencio que ahí había un mensaje (grande).
+const MESSAGE_OMITTED: &str = "«mensaje omitido por tamaño»";
+
+/// El `MESSAGE` como texto. En `-o json`, `journalctl` lo emite de varias formas:
+/// - cadena, cuando es UTF-8;
+/// - **arreglo de enteros (bytes)**, cuando trae bytes que no son UTF-8 —muy
+///   común, por ejemplo con secuencias ANSI de color—; se decodifica con
+///   `String::from_utf8_lossy` (los bytes inválidos quedan como el carácter de
+///   reemplazo), así esas entradas no salen vacías;
+/// - **arreglo de valores**, cuando el campo viene **repetido** (varios `MESSAGE`
+///   en la misma entrada); se conservan todos, uno por línea, en vez de perderlos;
+/// - `null`, cuando lo **omitió por tamaño**; se marca con [`MESSAGE_OMITTED`].
+///
+/// Un `MESSAGE` ausente o de otra forma se representa como vacío.
 fn message_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(text)) => text.clone(),
+        Some(Value::Null) => MESSAGE_OMITTED.to_owned(),
         Some(Value::Array(items)) => {
-            let bytes: Vec<u8> = items
-                .iter()
-                .filter_map(serde_json::Value::as_u64)
-                .filter(|byte| *byte <= 255)
-                .map(|byte| byte as u8)
-                .collect();
-            String::from_utf8_lossy(&bytes).into_owned()
+            // Un arreglo de puros enteros son los bytes de un valor no-UTF8; si no
+            // (cadenas, o a su vez arreglos de bytes), es el campo repetido.
+            if !items.is_empty() && items.iter().all(serde_json::Value::is_number) {
+                decode_bytes(items)
+            } else {
+                items
+                    .iter()
+                    .map(|item| message_text(Some(item)))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            }
         }
         _ => String::new(),
     }
+}
+
+/// Decodifica un arreglo de enteros (0..=255) como texto UTF-8, con el carácter de
+/// reemplazo para los bytes inválidos.
+fn decode_bytes(items: &[Value]) -> String {
+    let bytes: Vec<u8> = items
+        .iter()
+        .filter_map(serde_json::Value::as_u64)
+        .filter(|byte| *byte <= 255)
+        .map(|byte| byte as u8)
+        .collect();
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 impl Skill for LogsSkill {

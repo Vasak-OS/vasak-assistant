@@ -1085,28 +1085,23 @@ impl AssistantService {
                 call.name
             )));
         }
-        // El detalle para el diálogo del permiso: la cuenta, si viene en los
-        // argumentos. No cambia la decisión guardada ni el recurso. Para
-        // `read_logs` con `scope=="system"` no hay cuenta, pero conviene que el
-        // diálogo refleje que se piden los logs de sistema (el recurso sigue siendo
-        // uno solo, `logs`).
-        let detail = call
-            .arguments
-            .get("account_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_else(|| {
-                if call.name == "read_logs"
-                    && call
-                        .arguments
-                        .get("scope")
-                        .and_then(serde_json::Value::as_str)
-                        == Some("system")
-                {
-                    "logs de sistema"
-                } else {
-                    ""
-                }
-            });
+        // El detalle para el diálogo del permiso. No cambia la decisión guardada ni
+        // el recurso. `read_logs` no usa `account_id`: su detalle sale del `scope`
+        // normalizado igual que en `parse_scope` (por eso esta rama tiene prioridad,
+        // y un `account_id` espurio no la pisa). Para las demás herramientas, es la
+        // cuenta si viene en los argumentos.
+        let detail = if call.name == "read_logs" {
+            if crate::skills::logs::scope_is_system(&call.arguments) {
+                "logs de sistema"
+            } else {
+                ""
+            }
+        } else {
+            call.arguments
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
         if !self
             .mail
             .permission
