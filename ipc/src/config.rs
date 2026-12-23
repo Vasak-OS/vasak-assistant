@@ -1001,6 +1001,7 @@ mod tests {
             lince_files_roots: Vec::new(),
             web_allowed_hosts: Vec::new(),
             share_logs_with_remote: false,
+            share_status_with_remote: false,
             logs_allow_system: false,
             logs_allowed_units: Vec::new(),
         }
@@ -2013,6 +2014,61 @@ mod tests {
         .unwrap();
         let read = with_env(Some(&root), Some(&conf), read_settings);
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn el_campo_de_estado_del_alcance_hace_ida_y_vuelta_y_llega_a_la_configuracion() {
+        let root = temp_root();
+        let scope = Scope {
+            share_status_with_remote: true,
+            ..Scope::default()
+        };
+        let (read, text, settings) =
+            with_env(Some(&root), Some(&root.join("no-existe.conf")), || {
+                write_scope(&scope).unwrap();
+                (
+                    read_scope(),
+                    std::fs::read_to_string(root.join("scope.json")).unwrap(),
+                    read_settings(),
+                )
+            });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_status_with_remote);
+        assert!(text.contains("share_status_with_remote"), "{text}");
+        assert!(settings.share_status_with_remote);
+        // No arrastra a los demás dominios.
+        assert!(!settings.share_logs_with_remote);
+        assert!(!settings.share_memory_with_remote);
+    }
+
+    #[test]
+    fn un_scope_json_sin_la_clave_de_estado_la_deja_apagada() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_mail_with_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.share_status_with_remote);
+        assert!(!Scope::default().share_status_with_remote);
+        assert!(!Settings::default().share_status_with_remote);
+    }
+
+    #[test]
+    fn un_alcance_de_estado_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_status_with_remote":true}}"#).unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.share_status_with_remote);
         assert_eq!(read, Settings::default());
     }
 

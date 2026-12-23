@@ -793,8 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn los_dominios_son_ocho_sin_repetirse_y_terminan_en_remote_backends() {
-        assert_eq!(DOMAINS.len(), 8);
+    fn los_dominios_son_nueve_sin_repetirse_y_terminan_en_remote_backends() {
+        assert_eq!(DOMAINS.len(), 9);
         let mut sorted = DOMAINS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -809,6 +809,19 @@ mod tests {
         let n = DOMAINS.len();
         assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
         assert_eq!(DOMAINS[n - 1], DOMAIN_REMOTE_BACKENDS);
+    }
+
+    #[test]
+    fn el_estado_del_sistema_va_justo_antes_de_los_logs_y_con_su_nombre_propio() {
+        assert_eq!(DOMAIN_STATUS, "status");
+        let n = DOMAINS.len();
+        assert_eq!(DOMAINS[n - 3], DOMAIN_STATUS);
+        assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
+        assert_eq!(
+            DOMAINS.iter().filter(|&&d| d == DOMAIN_STATUS).count(),
+            1,
+            "no se repite"
+        );
     }
 
     #[test]

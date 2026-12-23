@@ -6752,6 +6752,7 @@ mod provider_tests {
                         true,
                         false,
                         false,
+                        true,
                         files_roots,
                         hosts,
                         Vec::<String>::new(),
@@ -6766,6 +6767,7 @@ mod provider_tests {
             &self,
         ) -> Result<
             (
+                bool,
                 bool,
                 bool,
                 bool,
@@ -6810,6 +6812,7 @@ mod provider_tests {
                 true,
                 false,
                 false,
+                true,
                 vec!["~/Documentos".to_owned()],
                 vec!["docs.rs".to_owned()],
                 Vec::<String>::new(),
@@ -6823,6 +6826,7 @@ mod provider_tests {
                 "share_memory_with_remote": true,
                 "share_calendar_with_remote": true,
                 "share_files_with_remote": true,
+                "share_status_with_remote": true,
                 "lince_files_roots": ["~/Documentos"],
                 "web_allowed_hosts": ["docs.rs"]
             })
@@ -6839,6 +6843,7 @@ mod provider_tests {
         assert_eq!(
             rig.get_scope().await.unwrap(),
             (
+                false,
                 false,
                 false,
                 false,
