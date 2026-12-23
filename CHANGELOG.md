@@ -2,6 +2,34 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.44
+
+El alcance fino del asistente —qué datos se comparten con un modelo remoto y a qué
+carpetas y sitios llegan las habilidades— deja de leerse de `vasak.conf`, que una
+aplicación confinada puede escribir, y pasa a `scope.json` en la carpeta de estado,
+configurable sólo desde el panel (#67, H1).
+
+- **`ipc`** — el alcance (`share_memory/mail/calendar/contacts/files_with_remote`,
+  `lince_files_roots`, `web_allowed_hosts`) se guarda y se lee de
+  `~/.local/state/vasak-assistant/scope.json` (`write_scope`/`read_scope`), espejo de
+  `provider.json`: escritura atómica y lectura sin seguir symlinks bajo el home, con
+  la carpeta de estado creada en `0700` si falta. `read_settings` descarta el alcance
+  de `vasak.conf` y lo toma de `scope.json`; sigue leyendo `vasak.conf` sólo para
+  avisar si quedaron restos de esas claves. Las dos listas se recortan y deduplican al
+  escribir.
+- **`daemon`** — métodos `SetScope(share_memory, share_mail, share_calendar,
+  share_contacts, share_files, files_roots, web_allowed_hosts) → ()` y
+  `GetScope() → (bbbbbasas)` en la interfaz `ar.net.vasak.os.Assistant`. **Ambos**
+  dan `AccessDenied` a una aplicación confinada: `SetScope` porque no puede ensanchar
+  lo que las habilidades comparten, y `GetScope` —a diferencia de `GetProvider`—
+  porque sus rutas y hosts revelan datos de la persona. `SetScope` sólo escribe: el
+  cambio surte efecto al reiniciar el servicio.
+- **`broker`** — el reinicio del servicio ahora arrastra también al broker
+  (`PartOf=vasak-assistant.service` en su unit), así cambiar `web_allowed_hosts`
+  aplica la frontera dura de hosts enseguida y no al próximo login.
+- **Migración** — lo que tengas en la sección `assistant` de `vasak.conf` (0.3.x) se
+  ignora: reconfigurá el alcance desde **Configuración → Asistente**.
+
 ## vasak-assistant 0.3.43
 
 El panel de Configuración puede elegir el login web (OAuth) del asistente y ver si

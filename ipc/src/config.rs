@@ -820,10 +820,11 @@ pub fn read_scope() -> Scope {
     read_scope_opt().unwrap_or_default()
 }
 
-/// Lee `scope.json`. `None` si el archivo no está o no se puede leer (entonces,
-/// alcance por omisión). Un archivo presente pero ilegible da `Some` con el
-/// alcance por omisión y registra el motivo: la diferencia con `None` es sólo
-/// para no sugerir migrar cuando el archivo ya existe.
+/// Lee `scope.json`. `None` si el archivo no está o no se puede abrir (no existe,
+/// sin permiso, un symlink rechazado): entonces, alcance por omisión. Un archivo
+/// que se abre pero cuyo JSON no cuadra da `Some` con el alcance por omisión y
+/// registra el motivo: la diferencia con `None` es sólo para no sugerir migrar
+/// cuando el archivo ya existe.
 fn read_scope_opt() -> Option<Scope> {
     let content = read_scope_text()?;
     match scope_from_json(&content) {

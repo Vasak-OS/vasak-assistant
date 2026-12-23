@@ -98,12 +98,33 @@ ignora (el servicio lo avisa en el registro).
 | `allow_remote` | `false` |
 | `auth_method` | `api_key` (clave en el llavero); con Anthropic también `oauth` (login web vía `ant auth login`, el token lo maneja el broker). En otros backends se ignora: siempre clave |
 
-### El resto: la sección `assistant` de `~/.config/vasak/vasak.conf`
+### El alcance fino: `~/.local/state/vasak-assistant/scope.json`
 
 Las decisiones finas —qué datos se comparten con un remoto y el alcance de las
-habilidades— siguen en la sección `assistant` de `~/.config/vasak/vasak.conf` (o
-la ruta de `VASAK_CONFIG_PATH`). Sin un remoto configurado en `provider.json` no
-habilitan nada: no hay destino al que compartir.
+habilidades— viven en `scope.json`, dentro de la misma carpeta de estado que
+`provider.json` (la que systemd crea con `StateDirectory=`, modo `0700`). Es un
+objeto JSON plano; todo es opcional, y sin el archivo nada se comparte y Lince no
+ve archivos ni sale a la web. Lo escribe el panel de Configuración por D-Bus
+(`SetScope`, con `GetScope` para leerlo): no se edita a mano. Sin un remoto
+configurado en `provider.json` los `share_*` no habilitan nada: no hay destino al
+que compartir.
+
+**No** va en `vasak.conf`: ese archivo lo puede escribir cualquier aplicación con
+acceso al home (una AppImage), y poniendo `web_allowed_hosts` o `lince_files_roots`
+propios ensancharía a qué sitios y carpetas llegan las habilidades sin pasar por el
+panel (vasak-assistant#67, H1). La carpeta de estado, en cambio, el perfil AppArmor
+`vasak-appimage` la niega a las apps confinadas, y el servicio la lee sin seguir
+symlinks. Si tenías el alcance en la sección `assistant` de `vasak.conf` (0.3.x),
+reconfiguralo desde el panel: lo de `vasak.conf` se ignora (el servicio lo avisa en
+el registro).
+
+```json
+{
+  "share_memory_with_remote": true,
+  "lince_files_roots": ["~/Documentos", "~/Proyectos"],
+  "web_allowed_hosts": ["docs.rs", "wikipedia.org"]
+}
+```
 
 | Clave | Por omisión |
 |---|---|
@@ -156,11 +177,14 @@ paquete instalado; no hay una excepción de desarrollo en el llavero.
 **Aplicaciones confinadas.** La memoria y las claves son de la persona, no de
 cada aplicación. Si quien llama está confinado por AppArmor (el bus informa su
 `LinuxSecurityLabel` y no es `unconfined`), `SetProviderKey`, `HasProviderKey`,
-`SetProvider`, `HasProviderSession`, `MemoryStatus`, `SetMemoryEnabled` y
-`ClearMemory` contestan
-`ar.net.vasak.os.Assistant.Error.AccessDenied` —`SetProvider` porque no puede
-cambiar a dónde van las conversaciones; `GetProvider`, de sólo lectura y sin
-secretos, sigue abierto, igual que `Models`—, y su `Chat` va sin memoria: no
+`SetProvider`, `HasProviderSession`, `SetScope`, `GetScope`, `MemoryStatus`,
+`SetMemoryEnabled` y `ClearMemory` contestan
+`ar.net.vasak.os.Assistant.Error.AccessDenied` —`SetProvider` y `SetScope` porque
+no pueden cambiar a dónde van las conversaciones ni ensanchar lo que las
+habilidades comparten; `GetProvider`, de sólo lectura y sin secretos, sigue
+abierto, igual que `Models`. `GetScope` es la excepción entre los de lectura: va
+cerrado porque sus rutas y hosts revelan qué carpetas y qué sitios usa la persona—,
+y su `Chat` va sin memoria: no
 se le pasan notas ni se aprende de lo que dice. `MemoryStatus` está cerrado
 porque lo que ocupa la memoria crece con el uso. `Capabilities` sigue abierto,
 pero a un confinado le informa `memory` como no disponible con un motivo fijo
@@ -196,6 +220,8 @@ viene apagada y queda para quien la encienda sabiendo este límite.
 | `HasProviderKey(s url) → b` | Si hay una clave guardada para esa dirección (aunque el llavero esté bloqueado). Con más de una para la misma dirección da `false`, porque el servicio no usa ninguna. Nunca devuelve la clave. |
 | `SetProvider(s backend, s url, s model, b allow_remote, s auth_method) → ()` | Escribe la selección de proveedor en `provider.json` (atómicamente y sin seguir symlinks). Una cadena vacía es un campo omitido (toma el default del backend). `auth_method` es `api_key` (por omisión) u `oauth` (login web); el parseo es tolerante (lo desconocido cae a `api_key`) y se sanea según el backend (sólo Anthropic puede quedar en `oauth`; para los demás vuelve a `api_key`). Valida con las mismas reglas que al elegir el backend (un remoto pide `allow_remote`, `https` y modelo); si no pasan, `InvalidArgs` con el motivo, sin tocar el archivo. La URL se guarda **normalizada** (sin consulta ni fragmento): una clave pegada en la dirección no queda en `provider.json` ni vuelve por `GetProvider`. Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte. La clave va en el llavero (`SetProviderKey`), no acá. |
 | `GetProvider() → (s backend, s url, s model, b allow_remote, s auth_method)` | La selección guardada en `provider.json`, tal cual, con cadenas vacías para los campos de texto omitidos y `api_key` para el método por omisión. Refleja lo guardado aunque sea una configuración que el servicio rechazaría, para que el formulario muestre lo que hay. Nunca devuelve la clave. |
+| `SetScope(b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, as files_roots, as web_allowed_hosts) → ()` | Escribe el alcance fino en `scope.json` (atómicamente y sin seguir symlinks). Las dos listas se recortan y deduplican al guardar; las rutas y los hosts no se validan acá (eso es de la habilidad de archivos y del broker). Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte, y el reinicio arrastra también al broker (`PartOf=`) para que los hosts tomen efecto enseguida. `AccessDenied` para un llamador confinado: no puede ensanchar lo que las habilidades comparten ni a qué llegan. |
+| `GetScope() → (b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, as files_roots, as web_allowed_hosts)` | El alcance guardado en `scope.json`, tal cual, para que el formulario muestre lo que hay. A diferencia de `GetProvider`, va **gateado**: `AccessDenied` para un llamador confinado, porque las rutas y los hosts revelan qué carpetas y qué sitios usa la persona. |
 | `HasProviderSession() → b` | Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible por `ant`. **Es independiente del proveedor configurado**: dice si el login web está disponible, no contra qué backend se usaría. La respuesta la sabe el broker (el único que corre `ant`); si no se lo puede alcanzar (no corre, socket caído, configuración rechazada) devuelve `false`. Nunca devuelve el token. |
 
 La clave queda atada a esa dirección: si la configuración cambia de servidor, la
@@ -271,8 +297,8 @@ systemd, `$STATE_DIRECTORY`). No va en el almacén de cuentas.
 - **Sólo lo suyo.** No guarda correo, calendario, contactos, archivos, cuentas
   ni claves: eso se lee de su servicio en el momento y no se persiste.
 - **Con un modelo remoto**, la memoria no se lee ni se escribe salvo que la
-  persona lo permita con `"share_memory_with_remote": true` en la sección
-  `assistant` de `vasak.conf`; si no, `MemoryStatus` dice «La memoria no se
+  persona lo permita con `"share_memory_with_remote": true` en `scope.json` (desde
+  el panel de Configuración); si no, `MemoryStatus` dice «La memoria no se
   comparte con un proveedor remoto». Se decide en cada pedido con el modelo que
   de verdad va a responder: sin modelo configurado, Ollama toma el primero
   instalado, y si corre afuera (`remote_host` en `/api/tags`, o `:cloud`/`-cloud`)
@@ -376,9 +402,10 @@ busctl --user call $d $p $d Chat ss "$id" "Hola, ¿quién sos?"
 Con AppArmor, `busctl` tiene perfil (en modo complain), así que cuenta como
 confinado: el `Chat` de arriba va **sin memoria** y `MemoryStatus`,
 `SetMemoryEnabled`, `ClearMemory`, `SetProviderKey`, `HasProviderKey`,
-`SetProvider` y `HasProviderSession` le contestan `AccessDenied` (`GetProvider`
-no: es de sólo lectura).
-Para la memoria, las claves y el proveedor, Configuración.
+`SetProvider`, `HasProviderSession`, `SetScope` y `GetScope` le contestan
+`AccessDenied` (`GetProvider` no: es de sólo lectura y sin secretos; `GetScope` sí,
+porque sus rutas y hosts revelan datos de la persona).
+Para la memoria, las claves, el proveedor y el alcance, Configuración.
 
 Instalado, lo arranca systemd como servicio de usuario
 (`packaging/vasak-assistant.service`, parte de `graphical-session.target`) o

@@ -29,10 +29,9 @@ StandardError=journal
 # El backend y su dirección (backend, URL, modelo, allow_remote, auth_method) salen
 # de ~/.local/state/vasak-assistant/provider.json y el alcance fino (share_*,
 # lince_files_roots, web_allowed_hosts) de ~/.local/state/vasak-assistant/scope.json
-# —la misma carpeta que las apps confinadas no pueden escribir— (ver el README). La
-# clave del
-# proveedor NO va acá: con `auth_method: api_key` la lee el demonio y se la pasa por
-# el socket; con `auth_method: oauth` (login web de Anthropic) el token lo obtiene
+# —la misma carpeta que las apps confinadas no pueden escribir— (ver el README).
+# La clave del proveedor NO va acá: con `auth_method: api_key` la lee el demonio y se
+# la pasa por el socket; con `auth_method: oauth` (login web de Anthropic) el token lo obtiene
 # este proceso corriendo `ant auth print-credentials --access-token`, y `ant`
 # refresca el token contra Anthropic por la red que este unit ya le da (#6).
 #
