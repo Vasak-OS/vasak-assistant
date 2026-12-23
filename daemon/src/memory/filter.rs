@@ -1592,4 +1592,41 @@ mod redact_secrets_tests {
             assert_eq!(redact_secrets(text), text);
         }
     }
+
+    #[test]
+    fn redact_secrets_tacha_la_frase_con_dos_puntos_pegados_a_es() {
+        assert_value_redacted("mi contraseña es: hunter2", "hunter2");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_una_passphrase_con_espacios_entera() {
+        let out = redact_secrets("mi contraseña es correcta caballo bateria");
+        assert!(out.contains("«oculto»"), "{out}");
+        for word in ["correcta", "caballo", "bateria"] {
+            assert!(!out.contains(word), "se coló {word}: {out}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_tacha_variables_de_entorno_con_prefijo_y_guion_bajo() {
+        for (text, leak) in [
+            ("DB_PASSWORD=secreto", "secreto"),
+            ("access_token=abc123", "abc123"),
+            ("client_secret=xyz789", "xyz789"),
+            ("MY_API_KEY=k123", "k123"),
+        ] {
+            assert_value_redacted(text, leak);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_tacha_un_bearer_corto() {
+        assert_value_redacted("token=Bearer abc12", "abc12");
+    }
+
+    #[test]
+    fn contains_secret_ya_no_detecta_la_frase_sin_valor_pero_si_con_valor() {
+        assert!(!contains_secret("mi clave es"));
+        assert!(contains_secret("mi clave es hunter2"));
+    }
 }

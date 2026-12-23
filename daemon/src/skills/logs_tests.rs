@@ -928,3 +928,41 @@ async fn un_message_omitido_por_tamano_se_marca_en_vez_de_quedar_vacio() {
     let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
     assert_eq!(out["entries"][0]["message"], "«mensaje omitido por tamaño»");
 }
+
+#[test]
+fn el_scope_system_se_detecta_con_espacios_y_un_account_id_no_lo_pisa() {
+    assert!(scope_is_system(&json!({"scope": "system"})));
+    assert!(scope_is_system(&json!({"scope": " system "})));
+    assert!(scope_is_system(
+        &json!({"scope": " system ", "account_id": "otra-cuenta"})
+    ));
+}
+
+#[test]
+fn un_scope_de_usuario_invalido_o_ausente_no_cuenta_como_sistema() {
+    for args in [
+        json!({}),
+        json!({"scope": "user"}),
+        json!({"scope": "root"}),
+        json!({"scope": 7}),
+        json!({"scope": null}),
+        json!({"account_id": "x"}),
+    ] {
+        assert!(!scope_is_system(&args), "{args}");
+    }
+}
+
+#[tokio::test]
+async fn la_unidad_de_sistema_gana_sobre_la_de_usuario_y_el_identificador() {
+    let raw = json!({
+        "__REALTIME_TIMESTAMP": "1",
+        "PRIORITY": "6",
+        "_SYSTEMD_UNIT": "sistema.service",
+        "_SYSTEMD_USER_UNIT": "usuario.service",
+        "SYSLOG_IDENTIFIER": "otro",
+        "MESSAGE": "listo",
+    })
+    .to_string();
+    let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["unit"], "sistema.service");
+}
