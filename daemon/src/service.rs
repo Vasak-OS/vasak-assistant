@@ -6525,6 +6525,127 @@ mod provider_tests {
         assert!(l.contains("error=\"AccessDenied\""), "{l}");
     }
 
+    // ── SetScope / GetScope: el alcance fino (scope.json) ───────────────────
+
+    impl Rig {
+        async fn set_scope(
+            &self,
+            files_roots: Vec<String>,
+            hosts: Vec<String>,
+        ) -> Result<(), Error> {
+            self.proxy
+                .inner()
+                .call::<_, _, ()>(
+                    "SetScope",
+                    &(true, false, true, false, true, files_roots, hosts),
+                )
+                .await
+                .map_err(Error::from)
+        }
+
+        async fn get_scope(
+            &self,
+        ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+            self.proxy
+                .inner()
+                .call("GetScope", &())
+                .await
+                .map_err(Error::from)
+        }
+
+        fn scope_file(&self) -> std::path::PathBuf {
+            self.state.path().join("scope.json")
+        }
+    }
+
+    #[tokio::test]
+    async fn lo_que_se_guarda_con_set_scope_lo_devuelve_get_scope_con_las_listas_limpias() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set_scope(
+            vec![" ~/Documentos ".into(), "~/Documentos".into(), "".into()],
+            vec!["docs.rs".into(), " docs.rs ".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.get_scope().await.unwrap(),
+            (
+                true,
+                false,
+                true,
+                false,
+                true,
+                vec!["~/Documentos".to_owned()],
+                vec!["docs.rs".to_owned()]
+            )
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(rig.scope_file()).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "share_memory_with_remote": true,
+                "share_calendar_with_remote": true,
+                "share_files_with_remote": true,
+                "lince_files_roots": ["~/Documentos"],
+                "web_allowed_hosts": ["docs.rs"]
+            })
+        );
+        // Lo que guardó el panel es lo que el demonio lee como configuración.
+        let settings = crate::config::read_settings();
+        assert!(settings.share_memory_with_remote);
+        assert_eq!(settings.web_allowed_hosts, vec!["docs.rs".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn sin_scope_json_get_scope_devuelve_el_alcance_por_omision() {
+        let rig = rig(FixedLabel::none()).await;
+        assert_eq!(
+            rig.get_scope().await.unwrap(),
+            (false, false, false, false, false, vec![], vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn un_llamador_confinado_no_puede_fijar_ni_leer_el_alcance() {
+        for (name, label) in [
+            ("confinado", FixedLabel::of(CONFINED)),
+            ("el bus no contesta", FixedLabel::failing()),
+        ] {
+            let rig = rig(label).await;
+            // Con un alcance ya guardado: si la puerta de `GetScope` faltara, el
+            // confinado vería las rutas y los hosts.
+            std::fs::write(
+                rig.scope_file(),
+                r#"{"lince_files_roots":["~/secreto"],"web_allowed_hosts":["privado.example"]}"#,
+            )
+            .unwrap();
+            is_denied(
+                rig.set_scope(vec!["/".into()], vec!["atacante.example".into()])
+                    .await,
+            );
+            is_denied(rig.get_scope().await);
+            assert_eq!(
+                std::fs::read_to_string(rig.scope_file()).unwrap(),
+                r#"{"lince_files_roots":["~/secreto"],"web_allowed_hosts":["privado.example"]}"#,
+                "{name}: no se tocó el alcance guardado"
+            );
+        }
+    }
+
+    /// El broker es el que hace valer `web_allowed_hosts`: tiene que reiniciarse
+    /// con el demonio, o seguiría con el alcance viejo (#67, H1). Es un archivo,
+    /// no código: se guarda con una prueba sobre su texto.
+    #[test]
+    fn el_broker_se_reinicia_junto_con_el_demonio() {
+        let unit = include_str!("../../packaging/vasak-assistant-broker.service");
+        assert!(
+            unit.lines()
+                .any(|line| line.trim() == "PartOf=vasak-assistant.service"),
+            "falta PartOf=vasak-assistant.service:\n{unit}"
+        );
+    }
+
     // ── el ayudante de argumentos ───────────────────────────────────────────
 
     #[test]

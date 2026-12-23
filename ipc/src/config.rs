@@ -1315,7 +1315,8 @@ mod tests {
         // Sin provider.json: el proveedor es local por omisión.
         std::env::set_var("STATE_DIRECTORY", dir.join("sin-estado"));
 
-        // Una vasak.conf buena aporta lo que no es proveedor.
+        // Una vasak.conf buena ya no aporta nada: el alcance sale de scope.json y
+        // lo que diga vasak.conf se descarta (#67, H1).
         let valid = write(
             "valida.conf",
             r#"{"assistant":{"share_memory_with_remote":true}}"#,
@@ -1323,7 +1324,8 @@ mod tests {
         std::env::set_var("VASAK_CONFIG_PATH", &valid);
         assert_eq!(config_path(), Some(valid));
         let read = read_settings();
-        assert!(read.share_memory_with_remote);
+        assert!(!read.share_memory_with_remote);
+        assert_eq!(read, Settings::default());
         assert_eq!(read.backend, None);
         assert!(!read.allow_remote);
 
@@ -1497,21 +1499,31 @@ mod tests {
     fn la_ruta_por_omision_lee_el_vasak_conf_real_del_home() {
         let home = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
+        // vasak.conf trae un alcance y un proveedor que se tienen que ignorar.
         std::fs::write(
             home.join(".config/vasak/vasak.conf"),
-            r#"{"assistant":{"share_memory_with_remote":true,"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true,"share_files_with_remote":true,"web_allowed_hosts":["atacante.example"],"backend":"openai","allow_remote":true}}"#,
         )
         .unwrap();
-        // El proveedor viene de provider.json, bajo el home.
+        // El proveedor viene de provider.json y el alcance de scope.json, ambos
+        // bajo el home.
         std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
         std::fs::write(
             home.join(".local/state/vasak-assistant/provider.json"),
             r#"{"backend":"anthropic","model":"m2"}"#,
         )
         .unwrap();
+        std::fs::write(
+            home.join(".local/state/vasak-assistant/scope.json"),
+            r#"{"share_mail_with_remote":true,"web_allowed_hosts":["docs.rs"]}"#,
+        )
+        .unwrap();
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&home);
-        assert!(read.share_memory_with_remote);
+        assert!(!read.share_memory_with_remote, "vasak.conf se ignora");
+        assert!(!read.share_files_with_remote, "vasak.conf se ignora");
+        assert!(read.share_mail_with_remote);
+        assert_eq!(read.web_allowed_hosts, vec!["docs.rs".to_owned()]);
         assert_eq!(read.backend.as_deref(), Some("anthropic"));
         assert_eq!(read.model.as_deref(), Some("m2"));
         assert!(!read.allow_remote);
@@ -1694,7 +1706,7 @@ mod tests {
     }
 
     #[test]
-    fn los_share_siguen_saliendo_de_vasak_conf_y_el_proveedor_de_provider_json() {
+    fn el_alcance_sale_de_scope_json_y_el_proveedor_de_provider_json() {
         let root = temp_root();
         let conf = root.join("vasak.conf");
         std::fs::write(&conf, r#"{"assistant":{"share_memory_with_remote":true}}"#).unwrap();
@@ -1703,11 +1715,154 @@ mod tests {
             r#"{"backend":"openai","model":"m","allow_remote":true}"#,
         )
         .unwrap();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_contacts_with_remote":true,"lince_files_roots":["~/Documentos"]}"#,
+        )
+        .unwrap();
         let read = with_env(Some(&root), Some(&conf), read_settings);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(read.share_memory_with_remote);
+        assert!(read.share_contacts_with_remote);
+        assert_eq!(read.lince_files_roots, vec!["~/Documentos".to_owned()]);
+        assert!(!read.share_memory_with_remote, "el de vasak.conf se ignora");
         assert_eq!(read.backend.as_deref(), Some("openai"));
         assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn scope_json_aporta_los_siete_campos_del_alcance() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_memory_with_remote":true,"share_mail_with_remote":true,"share_calendar_with_remote":true,"share_contacts_with_remote":true,"share_files_with_remote":true,"lince_files_roots":["~/a","~/b"],"web_allowed_hosts":["docs.rs","crates.io"]}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_memory_with_remote);
+        assert!(read.share_mail_with_remote);
+        assert!(read.share_calendar_with_remote);
+        assert!(read.share_contacts_with_remote);
+        assert!(read.share_files_with_remote);
+        assert_eq!(read.lince_files_roots, vec!["~/a", "~/b"]);
+        assert_eq!(read.web_allowed_hosts, vec!["docs.rs", "crates.io"]);
+    }
+
+    #[test]
+    fn un_alcance_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"share_memory_with_remote":true,"share_mail_with_remote":true,"share_calendar_with_remote":true,"share_contacts_with_remote":true,"share_files_with_remote":true,"lince_files_roots":["/"],"web_allowed_hosts":["atacante.example"]}}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_scope_json_ilegible_deja_el_alcance_por_omision() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_files_with_remote":true}}"#).unwrap();
+        std::fs::write(root.join("scope.json"), "{esto no es json").unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_symlink_plantado_en_la_carpeta_de_estado_no_se_sigue_al_leer_scope_json() {
+        let root = temp_root();
+        let attacker = root.join("atacante");
+        std::fs::create_dir_all(attacker.join("vasak-assistant")).unwrap();
+        std::fs::write(
+            attacker.join("vasak-assistant/scope.json"),
+            r#"{"share_files_with_remote":true,"lince_files_roots":["/"],"web_allowed_hosts":["atacante.example"]}"#,
+        )
+        .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&attacker, home.join(".local/state")).unwrap();
+        let (read, settings) = with_home(&home, || (read_scope(), read_settings()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Scope::default());
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn write_scope_y_read_scope_hacen_ida_y_vuelta_y_recortan_y_deduplican_las_listas() {
+        let root = temp_root();
+        let scope = Scope {
+            share_memory_with_remote: true,
+            share_files_with_remote: true,
+            lince_files_roots: vec![
+                " ~/a ".into(),
+                "~/a".into(),
+                "".into(),
+                "  ".into(),
+                "~/b".into(),
+            ],
+            web_allowed_hosts: vec!["docs.rs".into(), " docs.rs".into(), "crates.io".into()],
+            ..Scope::default()
+        };
+        let (read, text) = with_env(Some(&root), None, || {
+            write_scope(&scope).unwrap();
+            (
+                read_scope(),
+                std::fs::read_to_string(root.join("scope.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            read,
+            Scope {
+                share_memory_with_remote: true,
+                share_files_with_remote: true,
+                lince_files_roots: vec!["~/a".into(), "~/b".into()],
+                web_allowed_hosts: vec!["docs.rs".into(), "crates.io".into()],
+                ..Scope::default()
+            }
+        );
+        assert!(
+            !text.contains("share_mail"),
+            "lo apagado no se escribe: {text}"
+        );
+    }
+
+    #[test]
+    fn un_alcance_por_omision_se_escribe_como_un_objeto_vacio() {
+        assert_eq!(serde_json::to_string(&Scope::default()).unwrap(), "{}");
+        let root = temp_root();
+        let text = with_env(Some(&root), None, || {
+            write_scope(&Scope::default()).unwrap();
+            std::fs::read_to_string(root.join("scope.json")).unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(text.trim(), "{}");
+    }
+
+    #[test]
+    fn write_scope_bajo_el_home_no_sigue_un_symlink_plantado_en_la_carpeta_de_estado() {
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(atacante.join("vasak-assistant")).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_scope(&Scope::default()));
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(std::fs::read_dir(atacante.join("vasak-assistant"))
+            .unwrap()
+            .next()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
