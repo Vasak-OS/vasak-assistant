@@ -2,6 +2,37 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.51
+
+Lince aprende a leer el estado del sistema (CPU, memoria, batería, red, procesos)
+para ayudar a diagnosticar un problema de rendimiento (#93). Nueva habilidad
+`status`, con el dominio `status` en el contrato.
+
+- **`protocol`** — se suma `DOMAIN_STATUS` a la lista de dominios (antes de `logs`;
+  `remote_backends` sigue último).
+- **`daemon`** — habilidad `status` con la herramienta `read_system_status`: lee
+  directo de `/proc` y `/sys` con `std::fs` (sin `sysinfo`, sin servicio y sin red).
+  Devuelve agregados de CPU y memoria, carga, batería, interfaces de red (sin `lo`,
+  sin IP ni MAC) y los N procesos que más consumen (por omisión 5, hasta 20,
+  ordenables por memoria o CPU). El `%cpu` se mide con dos muestras de los
+  contadores de jiffies separadas por una ventana corta de 300 ms. De cada proceso
+  se expone sólo la línea de comandos **redactada y recortada** (256 bytes),
+  reusando los patrones de secretos de la memoria; nunca `exe`, `environ`, `cwd`, el
+  uid ni las conexiones. Topes duros de procesos, interfaces y bytes de salida
+  (16 KiB); al recortar se marca `truncated`. Sin batería o sin red, degrada dentro
+  del resultado: «no disponible» nunca roto; cuando un contador o archivo no se
+  puede leer, el campo va `null`, nunca un 0 inventado. La frontera de privacidad la
+  pone el **código**: se descartan los procesos que no son del propio uid del
+  demonio, *fail-closed* (si no se puede saber el dueño del pid, se descarta). El
+  `ProtectProc=invisible` del unit es sólo defensa en profundidad —el *user manager*
+  no lo hace cumplir sin `PrivateUsers=`—. Cada pid se muestrea contra el reúso con
+  su `starttime`.
+- **`ipc`** — el alcance suma `share_status_with_remote` a `scope.json` (y a
+  `Settings`/`Scope`).
+- **`daemon`** — `SetScope`/`GetScope` crecen a `bbbbbbbbasasas`: se agrega el bool
+  `share_status` como último escalar, antes de las tres listas. **Cambio
+  incompatible** de la firma D-Bus: el panel de Configuración se actualiza aparte.
+
 ## vasak-assistant 0.3.50
 
 Lince aprende a leer los logs del sistema (journald) para ayudar a diagnosticar un

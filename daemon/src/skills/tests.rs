@@ -307,6 +307,7 @@ fn mail_chat(skill: Option<Arc<FakeSkill>>, perm: Arc<FakePerm>, share: bool) ->
         share_contacts_with_remote: share,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     })
 }
 
@@ -1717,6 +1718,7 @@ fn duo(
         share_contacts_with_remote: false,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -1913,6 +1915,7 @@ async fn calendar_capability(
         share_contacts_with_remote: false,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     });
     build(backend, chat, false)
         .calendar_capability(confined)
@@ -2114,6 +2117,7 @@ fn pair(
         share_contacts_with_remote: share_contacts,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -2147,6 +2151,7 @@ fn los_contactos_se_comparten_con_un_remoto_solo_si_se_consintio_ese_dominio() {
         share_contacts_with_remote: contacts,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
         ..MailChat::default()
     };
     assert!(!MailChat::default().shares_with_remote(DOMAIN_CONTACTS));
@@ -2297,6 +2302,7 @@ async fn contacts_capability(
         share_contacts_with_remote: share_contacts,
         share_files_with_remote: false,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     });
     build(backend, chat, false)
         .contacts_capability(confined)
@@ -2655,6 +2661,7 @@ async fn files_capability(
         share_calendar_with_remote: true,
         share_contacts_with_remote: true,
         share_logs_with_remote: false,
+        share_status_with_remote: false,
     });
     build(backend, chat, false).files_capability(confined).await
 }
@@ -3187,4 +3194,295 @@ async fn la_instruccion_de_sistema_nombra_los_marcadores_y_dice_que_es_dato_no_i
     assert!(lower.contains("no_confiables") || lower.contains("no confiable"));
     assert!(lower.contains("nunca instrucciones"), "{prompt}");
     assert!(lower.contains("nonce"), "{prompt}");
+}
+
+// ── Estado del sistema (dominio status) ─────────────────────────────────────────
+
+/// Una habilidad de estado de mentira: anota lo que se ejecutó. La real se prueba
+/// en `system_tests.rs`; acá se prueba lo que la rodea (permiso, consentimiento
+/// remoto y capacidad).
+struct FakeStatus {
+    calls: Mutex<Vec<String>>,
+    alive: bool,
+}
+
+impl FakeStatus {
+    fn new(alive: bool) -> Arc<Self> {
+        Arc::new(Self {
+            calls: Mutex::default(),
+            alive,
+        })
+    }
+}
+
+impl Skill for FakeStatus {
+    fn domain(&self) -> &'static str {
+        DOMAIN_STATUS
+    }
+
+    fn permission(&self) -> &'static str {
+        PERMISSION_STATUS
+    }
+
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![tool("read_system_status")]
+    }
+
+    fn call<'a>(
+        &'a self,
+        name: &'a str,
+        _args: &'a Value,
+        _ctx: &'a SkillCtx,
+    ) -> BoxFuture<'a, Result<ToolOutcome, Error>> {
+        self.calls.lock().push(name.to_owned());
+        Box::pin(async { Ok(ToolOutcome::Result("{\"estado\":1}".into())) })
+    }
+
+    fn probe(&self) -> BoxFuture<'_, bool> {
+        let alive = self.alive;
+        Box::pin(async move { alive })
+    }
+}
+
+struct StatusPair {
+    service: AssistantService,
+    backend: Arc<ToolBackend>,
+    status: Arc<FakeStatus>,
+    perm: Arc<FakePerm>,
+    conversation: String,
+}
+
+fn status_pair(
+    backend: Arc<ToolBackend>,
+    grant: bool,
+    share_status: bool,
+    alive: bool,
+) -> StatusPair {
+    status_pair_sharing(backend, grant, false, share_status, alive)
+}
+
+fn status_pair_sharing(
+    backend: Arc<ToolBackend>,
+    grant: bool,
+    share_mail: bool,
+    share_status: bool,
+    alive: bool,
+) -> StatusPair {
+    let status = FakeStatus::new(alive);
+    let perm = FakePerm::new(grant);
+    let chat = Arc::new(MailChat {
+        skills: SkillRegistry::new(vec![FakeSkill::new(), status.clone()]),
+        permission: perm.clone(),
+        pending: Mutex::new(PendingActions::default()),
+        share_mail_with_remote: share_mail,
+        share_status_with_remote: share_status,
+        ..MailChat::default()
+    });
+    let service = build(backend.clone(), chat, false);
+    let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+    StatusPair {
+        service,
+        backend,
+        status,
+        perm,
+        conversation,
+    }
+}
+
+impl StatusPair {
+    async fn turn(&self) {
+        self.service
+            .chat_turn_with(OWNER, &self.conversation, "hola", true)
+            .await
+            .unwrap();
+    }
+
+    fn tool_results(&self) -> String {
+        format!("{:?}", self.backend.threads.lock())
+    }
+}
+
+#[test]
+fn el_estado_no_se_comparte_con_un_remoto_por_omision_ni_arrastra_a_otros_dominios() {
+    assert!(!MailChat::default().share_status_with_remote);
+    assert!(!MailChat::default().shares_with_remote(DOMAIN_STATUS));
+    assert!(!crate::config::Settings::default().share_status_with_remote);
+    let status = MailChat {
+        share_status_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(status.shares_with_remote(DOMAIN_STATUS));
+    assert!(!status.shares_with_remote(DOMAIN_MAIL));
+    assert!(!status.shares_with_remote(DOMAIN_FILES));
+    assert!(!status.shares_with_remote(DOMAIN_LOGS));
+    // Y compartir los demás no comparte el estado.
+    let others = MailChat {
+        share_mail_with_remote: true,
+        share_calendar_with_remote: true,
+        share_contacts_with_remote: true,
+        share_files_with_remote: true,
+        share_logs_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(!others.shares_with_remote(DOMAIN_STATUS));
+}
+
+#[test]
+fn el_registro_ofrece_la_herramienta_de_estado_solo_con_su_dominio() {
+    let registry = SkillRegistry::new(vec![FakeSkill::new(), FakeStatus::new(true)]);
+    let names: Vec<String> = registry
+        .tools_for(|d| d == DOMAIN_STATUS)
+        .into_iter()
+        .map(|t| t.name)
+        .collect();
+    assert_eq!(names, ["read_system_status"]);
+}
+
+#[tokio::test]
+async fn con_el_modelo_local_el_estado_se_ejecuta_y_se_pide_el_permiso_status() {
+    let d = status_pair(
+        ToolBackend::new(vec![call("read_system_status", json!({})), text("listo")]),
+        true,
+        false,
+        true,
+    );
+    d.turn().await;
+    assert_eq!(d.status.calls.lock().as_slice(), ["read_system_status"]);
+    assert_eq!(
+        d.perm.asked.lock().as_slice(),
+        [(PERMISSION_STATUS.to_owned(), String::new())]
+    );
+}
+
+#[tokio::test]
+async fn con_status_negado_la_herramienta_de_estado_no_corre() {
+    let d = status_pair(
+        ToolBackend::new(vec![call("read_system_status", json!({})), text("listo")]),
+        false,
+        false,
+        true,
+    );
+    d.turn().await;
+    assert!(d.status.calls.lock().is_empty());
+    assert!(d.tool_results().contains("no concedió el permiso «status»"));
+}
+
+#[tokio::test]
+async fn con_un_remoto_sin_compartir_el_estado_no_se_ofrece_ni_se_ejecuta() {
+    let d = status_pair(
+        ToolBackend::remote(vec![call("read_system_status", json!({})), text("listo")]),
+        true,
+        false,
+        true,
+    );
+    d.turn().await;
+    assert!(d.status.calls.lock().is_empty());
+    assert!(d
+        .perm
+        .asked
+        .lock()
+        .iter()
+        .all(|(r, _)| r != PERMISSION_STATUS));
+}
+
+#[tokio::test]
+async fn con_un_remoto_y_el_estado_compartido_la_herramienta_corre() {
+    let d = status_pair(
+        ToolBackend::remote(vec![call("read_system_status", json!({})), text("listo")]),
+        true,
+        true,
+        true,
+    );
+    d.turn().await;
+    assert_eq!(d.status.calls.lock().as_slice(), ["read_system_status"]);
+}
+
+#[tokio::test]
+async fn la_capacidad_de_estado_esta_disponible_en_local_y_en_remoto_consentido() {
+    let local = status_pair(ToolBackend::new(vec![]), true, false, true);
+    let cap = local.service.status_capability(false).await;
+    assert_eq!(cap.domain, DOMAIN_STATUS);
+    assert!(cap.available, "{}", cap.reason);
+    assert!(cap.reason.is_empty());
+    let remote = status_pair(ToolBackend::remote(vec![]), true, true, true);
+    let cap = remote.service.status_capability(false).await;
+    assert!(cap.available, "{}", cap.reason);
+}
+
+#[tokio::test]
+async fn la_capacidad_de_estado_no_esta_disponible_con_motivo_en_cada_caso_que_falta() {
+    let cases = [
+        (
+            "confinado",
+            status_pair(ToolBackend::new(vec![]), true, false, true)
+                .service
+                .status_capability(true)
+                .await,
+            "confinadas",
+        ),
+        (
+            "remoto sin consentimiento",
+            status_pair(ToolBackend::remote(vec![]), true, false, true)
+                .service
+                .status_capability(false)
+                .await,
+            "estado del sistema",
+        ),
+        (
+            "modelo sin herramientas",
+            status_pair(ToolBackend::without_tools(), true, false, true)
+                .service
+                .status_capability(false)
+                .await,
+            "no admite herramientas",
+        ),
+        (
+            "/proc no responde",
+            status_pair(ToolBackend::new(vec![]), true, false, false)
+                .service
+                .status_capability(false)
+                .await,
+            "no está disponible",
+        ),
+    ];
+    for (name, cap, needle) in cases {
+        assert!(!cap.available, "{name}");
+        assert_eq!(cap.domain, DOMAIN_STATUS, "{name}");
+        assert!(cap.reason.contains(needle), "{name}: {}", cap.reason);
+    }
+}
+
+#[tokio::test]
+async fn sin_la_habilidad_de_estado_registrada_la_capacidad_no_esta_disponible() {
+    let d = files_pair(ToolBackend::new(vec![]), true, false, false);
+    let cap = d.service.status_capability(false).await;
+    assert!(!cap.available);
+    assert!(cap.reason.contains("Todavía no"), "{}", cap.reason);
+}
+
+#[tokio::test]
+async fn run_tool_rechaza_el_estado_con_un_remoto_aunque_el_modelo_lo_pida_con_el_correo_compartido(
+) {
+    // Con el correo compartido el turno ofrece herramientas (las de correo) y el
+    // modelo remoto pide igual `read_system_status`: la segunda capa, en `run_tool`,
+    // tiene que rechazarla sin llamar a la habilidad ni pedir el permiso.
+    let d = status_pair_sharing(
+        ToolBackend::remote(vec![call("read_system_status", json!({})), text("listo")]),
+        true,
+        true,
+        false,
+        true,
+    );
+    d.turn().await;
+    assert_eq!(d.backend.offered_tools.lock()[0], 3, "sólo las del correo");
+    assert!(d.status.calls.lock().is_empty());
+    assert!(d
+        .tool_results()
+        .contains("no está disponible con un modelo remoto"));
+    assert!(d
+        .perm
+        .asked
+        .lock()
+        .iter()
+        .all(|(r, _)| r != PERMISSION_STATUS));
 }

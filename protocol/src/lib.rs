@@ -125,17 +125,21 @@ pub const DOMAIN_CONTACTS: &str = "contacts";
 pub const DOMAIN_FILES: &str = "files";
 pub const DOMAIN_WEB: &str = "web";
 pub const DOMAIN_MEMORY: &str = "memory";
+/// El estado del sistema (CPU, memoria, batería, red, procesos): lo lee la
+/// habilidad `system` directo de `/proc` y `/sys`, sin servicio ni red.
+pub const DOMAIN_STATUS: &str = "status";
 pub const DOMAIN_LOGS: &str = "logs";
 pub const DOMAIN_REMOTE_BACKENDS: &str = "remote_backends";
 
 /// Todos los dominios, en el orden en que se informan.
-pub const DOMAINS: [&str; 8] = [
+pub const DOMAINS: [&str; 9] = [
     DOMAIN_MAIL,
     DOMAIN_CALENDAR,
     DOMAIN_CONTACTS,
     DOMAIN_FILES,
     DOMAIN_WEB,
     DOMAIN_MEMORY,
+    DOMAIN_STATUS,
     DOMAIN_LOGS,
     DOMAIN_REMOTE_BACKENDS,
 ];
@@ -789,8 +793,8 @@ mod tests {
     }
 
     #[test]
-    fn los_dominios_son_ocho_sin_repetirse_y_terminan_en_remote_backends() {
-        assert_eq!(DOMAINS.len(), 8);
+    fn los_dominios_son_nueve_sin_repetirse_y_terminan_en_remote_backends() {
+        assert_eq!(DOMAINS.len(), 9);
         let mut sorted = DOMAINS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -805,6 +809,19 @@ mod tests {
         let n = DOMAINS.len();
         assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
         assert_eq!(DOMAINS[n - 1], DOMAIN_REMOTE_BACKENDS);
+    }
+
+    #[test]
+    fn el_estado_del_sistema_va_justo_antes_de_los_logs_y_con_su_nombre_propio() {
+        assert_eq!(DOMAIN_STATUS, "status");
+        let n = DOMAINS.len();
+        assert_eq!(DOMAINS[n - 3], DOMAIN_STATUS);
+        assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
+        assert_eq!(
+            DOMAINS.iter().filter(|&&d| d == DOMAIN_STATUS).count(),
+            1,
+            "no se repite"
+        );
     }
 
     #[test]

@@ -189,6 +189,11 @@ pub struct Settings {
     /// con un remoto, las líneas del journal no se le mandan ni se ofrecen sus
     /// herramientas.
     pub share_logs_with_remote: bool,
+    /// Si el estado del sistema (lo que lee la habilidad de estado: CPU, memoria,
+    /// batería, red, procesos) se comparte con un backend remoto. Decisión propia,
+    /// aparte de las demás. Por omisión no: con un remoto, el estado no se le manda
+    /// ni se ofrecen sus herramientas.
+    pub share_status_with_remote: bool,
     /// Si la habilidad de logs puede leer el journal de **sistema** (`--system`),
     /// y no sólo el del usuario (`--user`). Por omisión no: los logs de sistema
     /// pueden traer datos de otras sesiones y servicios, así que se habilitan
@@ -681,7 +686,8 @@ pub fn read_settings() -> Settings {
         || !settings.web_allowed_hosts.is_empty()
         || settings.share_logs_with_remote
         || settings.logs_allow_system
-        || !settings.logs_allowed_units.is_empty();
+        || !settings.logs_allowed_units.is_empty()
+        || settings.share_status_with_remote;
     settings.share_memory_with_remote = false;
     settings.share_mail_with_remote = false;
     settings.share_calendar_with_remote = false;
@@ -692,6 +698,7 @@ pub fn read_settings() -> Settings {
     settings.share_logs_with_remote = false;
     settings.logs_allow_system = false;
     settings.logs_allowed_units = Vec::new();
+    settings.share_status_with_remote = false;
     match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
@@ -722,6 +729,7 @@ pub fn read_settings() -> Settings {
             settings.share_logs_with_remote = scope.share_logs_with_remote;
             settings.logs_allow_system = scope.logs_allow_system;
             settings.logs_allowed_units = scope.logs_allowed_units;
+            settings.share_status_with_remote = scope.share_status_with_remote;
         }
         None if conf_had_scope => {
             let destino = scope_path()
@@ -829,6 +837,8 @@ pub struct Scope {
     pub logs_allow_system: bool,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub logs_allowed_units: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_status_with_remote: bool,
 }
 
 /// Para `skip_serializing_if` de los `bool` de [`Scope`]: un `false` (el valor por
@@ -991,6 +1001,7 @@ mod tests {
             lince_files_roots: Vec::new(),
             web_allowed_hosts: Vec::new(),
             share_logs_with_remote: false,
+            share_status_with_remote: false,
             logs_allow_system: false,
             logs_allowed_units: Vec::new(),
         }
@@ -2003,6 +2014,61 @@ mod tests {
         .unwrap();
         let read = with_env(Some(&root), Some(&conf), read_settings);
         let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn el_campo_de_estado_del_alcance_hace_ida_y_vuelta_y_llega_a_la_configuracion() {
+        let root = temp_root();
+        let scope = Scope {
+            share_status_with_remote: true,
+            ..Scope::default()
+        };
+        let (read, text, settings) =
+            with_env(Some(&root), Some(&root.join("no-existe.conf")), || {
+                write_scope(&scope).unwrap();
+                (
+                    read_scope(),
+                    std::fs::read_to_string(root.join("scope.json")).unwrap(),
+                    read_settings(),
+                )
+            });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_status_with_remote);
+        assert!(text.contains("share_status_with_remote"), "{text}");
+        assert!(settings.share_status_with_remote);
+        // No arrastra a los demás dominios.
+        assert!(!settings.share_logs_with_remote);
+        assert!(!settings.share_memory_with_remote);
+    }
+
+    #[test]
+    fn un_scope_json_sin_la_clave_de_estado_la_deja_apagada() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_mail_with_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.share_status_with_remote);
+        assert!(!Scope::default().share_status_with_remote);
+        assert!(!Settings::default().share_status_with_remote);
+    }
+
+    #[test]
+    fn un_alcance_de_estado_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_status_with_remote":true}}"#).unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(!read.share_status_with_remote);
         assert_eq!(read, Settings::default());
     }
 

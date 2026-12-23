@@ -87,7 +87,7 @@ pub fn contains_secret(text: &str) -> bool {
 }
 
 /// El marcador con el que [`redact_secrets`] reemplaza cada secreto detectado.
-const REDACTED: &str = "«oculto»";
+pub const REDACTED: &str = "«oculto»";
 
 /// Tacha los secretos de `text` reemplazando cada span detectado por
 /// [`REDACTED`], reusando los mismos `static` que [`contains_secret`]

@@ -217,3 +217,21 @@ fn las_dos_units_limpian_vasak_config_path_del_entorno() {
         );
     }
 }
+
+#[test]
+fn la_unidad_no_oculta_proc_stat_ni_meminfo_a_la_habilidad_de_estado() {
+    // `ProcSubset=pid` esconde todo `/proc` salvo los directorios de procesos:
+    // `/proc/stat` y `/proc/meminfo`, de donde sale el estado del sistema (#93),
+    // dejarían de existir y la capacidad quedaría siempre no disponible.
+    if let Some(subset) = value_in_section("Service", "ProcSubset") {
+        assert_eq!(
+            subset, "all",
+            "ProcSubset={subset} esconde /proc/stat y /proc/meminfo"
+        );
+    }
+    // La frontera de privacidad de la habilidad: sólo los procesos del propio uid.
+    assert_eq!(
+        value_in_section("Service", "ProtectProc").as_deref(),
+        Some("invisible")
+    );
+}

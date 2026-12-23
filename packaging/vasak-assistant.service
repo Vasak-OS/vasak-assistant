@@ -83,6 +83,10 @@ ProtectHostname=yes
 ProtectKernelLogs=yes
 ProtectKernelModules=yes
 ProtectKernelTunables=yes
+# Defensa en profundidad, no la frontera de privacidad de la habilidad de estado:
+# el user manager de systemd no hace cumplir ProtectProc sin PrivateUsers=, así que
+# la habilidad filtra los procesos por uid en el código (fail-closed), no confía en
+# esto para esconder los de otras personas.
 ProtectProc=invisible
 RestrictNamespaces=yes
 RestrictRealtime=yes
