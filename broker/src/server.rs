@@ -52,7 +52,7 @@ pub enum Resolved {
 pub struct State {
     client: reqwest::Client,
     resolved: Resolved,
-    /// Los hosts que la habilidad web puede leer (de `vasak.conf`). El broker es el
+    /// Los hosts que la habilidad web puede leer (de `scope.json`). El broker es el
     /// dueño del destino web, igual que lo es del destino del modelo: la lista no
     /// viene en el pedido. Vacía, no sale nada ([`crate::web::host_allowed`]).
     web_allowed: Vec<String>,

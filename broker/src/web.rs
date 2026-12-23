@@ -5,7 +5,7 @@
 //! sale y adónde. Dos puertas, las dos del lado del broker (nunca del demonio, que
 //! con datos de la persona a mano podría codificarlos en una URL):
 //!
-//! 1. **Allowlist de hosts** (de `vasak.conf`, el dueño del destino es el broker):
+//! 1. **Allowlist de hosts** (de `scope.json`, el dueño del destino es el broker):
 //!    sólo salen los hosts que la persona habilitó, por nombre exacto o subdominio.
 //!    Lista vacía = no sale nada.
 //! 2. **SSRF**: sólo `http`/`https`; se **resuelve** el host y se rechaza si
