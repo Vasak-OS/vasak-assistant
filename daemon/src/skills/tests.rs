@@ -3258,12 +3258,23 @@ fn status_pair(
     share_status: bool,
     alive: bool,
 ) -> StatusPair {
+    status_pair_sharing(backend, grant, false, share_status, alive)
+}
+
+fn status_pair_sharing(
+    backend: Arc<ToolBackend>,
+    grant: bool,
+    share_mail: bool,
+    share_status: bool,
+    alive: bool,
+) -> StatusPair {
     let status = FakeStatus::new(alive);
     let perm = FakePerm::new(grant);
     let chat = Arc::new(MailChat {
         skills: SkillRegistry::new(vec![FakeSkill::new(), status.clone()]),
         permission: perm.clone(),
         pending: Mutex::new(PendingActions::default()),
+        share_mail_with_remote: share_mail,
         share_status_with_remote: share_status,
         ..MailChat::default()
     });
@@ -3447,4 +3458,31 @@ async fn sin_la_habilidad_de_estado_registrada_la_capacidad_no_esta_disponible()
     let cap = d.service.status_capability(false).await;
     assert!(!cap.available);
     assert!(cap.reason.contains("Todavía no"), "{}", cap.reason);
+}
+
+#[tokio::test]
+async fn run_tool_rechaza_el_estado_con_un_remoto_aunque_el_modelo_lo_pida_con_el_correo_compartido(
+) {
+    // Con el correo compartido el turno ofrece herramientas (las de correo) y el
+    // modelo remoto pide igual `read_system_status`: la segunda capa, en `run_tool`,
+    // tiene que rechazarla sin llamar a la habilidad ni pedir el permiso.
+    let d = status_pair_sharing(
+        ToolBackend::remote(vec![call("read_system_status", json!({})), text("listo")]),
+        true,
+        true,
+        false,
+        true,
+    );
+    d.turn().await;
+    assert_eq!(d.backend.offered_tools.lock()[0], 3, "sólo las del correo");
+    assert!(d.status.calls.lock().is_empty());
+    assert!(d
+        .tool_results()
+        .contains("no está disponible con un modelo remoto"));
+    assert!(d
+        .perm
+        .asked
+        .lock()
+        .iter()
+        .all(|(r, _)| r != PERMISSION_STATUS));
 }

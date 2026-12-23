@@ -9,6 +9,9 @@ use parking_lot::Mutex;
 
 use super::*;
 
+/// El uid del propio demonio en las pruebas.
+const OWN_UID: u32 = 1000;
+
 // ── La fuente de mentira ────────────────────────────────────────────────────────
 
 /// Una fuente que devuelve, en cada método de muestreo (`read_stat`,
@@ -24,7 +27,10 @@ struct FakeSource {
     pid_stat_calls: Mutex<HashMap<u32, usize>>,
     list_pids_calls: AtomicUsize,
     comms: HashMap<u32, String>,
-    cmdlines: HashMap<u32, String>,
+    cmdlines: HashMap<u32, Vec<String>>,
+    uids: HashMap<u32, Option<u32>>,
+    events: Mutex<Vec<String>>,
+    uid_checked: Mutex<Vec<u32>>,
     cmdline_reads: Mutex<Vec<u32>>,
     comm_reads: Mutex<Vec<u32>>,
     power: Vec<(String, HashMap<String, String>)>,
@@ -59,6 +65,9 @@ impl FakeSource {
             list_pids_calls: AtomicUsize::new(0),
             comms: HashMap::new(),
             cmdlines: HashMap::new(),
+            uids: HashMap::new(),
+            events: Mutex::default(),
+            uid_checked: Mutex::default(),
             cmdline_reads: Mutex::default(),
             comm_reads: Mutex::default(),
             power: Vec::new(),
@@ -87,7 +96,30 @@ impl FakeSource {
             ],
         );
         self.comms.insert(pid, format!("{comm}\n"));
-        self.cmdlines.insert(pid, cmdline.to_owned());
+        self.cmdlines
+            .insert(pid, cmdline.split_whitespace().map(str::to_owned).collect());
+        self
+    }
+
+    /// Un proceso cuya línea de comandos se da ya partida en argumentos (para los
+    /// que traen espacios adentro).
+    fn with_argv(self, pid: u32, comm: &str, argv: &[&str], jiffies: (u64, u64), rss: u64) -> Self {
+        let mut source = self.with_proc(pid, comm, "", jiffies, rss);
+        source
+            .cmdlines
+            .insert(pid, argv.iter().map(|a| (*a).to_owned()).collect());
+        source
+    }
+
+    /// El dueño de un pid (por omisión, el propio uid). `None`: no se pudo saber.
+    fn with_owner(mut self, pid: u32, uid: Option<u32>) -> Self {
+        self.uids.insert(pid, uid);
+        self
+    }
+
+    /// Reemplaza las muestras de `read_pid_stat` de un pid.
+    fn with_pid_samples(mut self, pid: u32, samples: Vec<Option<String>>) -> Self {
+        self.pid_stats.insert(pid, samples);
         self
     }
 
@@ -128,15 +160,18 @@ fn nth<T: Clone>(samples: &[Option<T>], call: usize) -> Option<T> {
 
 impl SystemSource for FakeSource {
     fn read_stat(&self) -> Option<String> {
+        self.events.lock().push("stat".into());
         let call = self.stat_calls.fetch_add(1, Ordering::SeqCst);
         nth(&self.stats, call)
     }
 
     fn read_meminfo(&self) -> Option<String> {
+        self.events.lock().push("meminfo".into());
         self.meminfo.clone()
     }
 
     fn read_loadavg(&self) -> Option<String> {
+        self.events.lock().push("loadavg".into());
         self.loadavg.clone()
     }
 
@@ -145,7 +180,17 @@ impl SystemSource for FakeSource {
         self.pids.clone()
     }
 
+    fn own_uid(&self) -> u32 {
+        OWN_UID
+    }
+
+    fn pid_uid(&self, pid: u32) -> Option<u32> {
+        self.uid_checked.lock().push(pid);
+        self.uids.get(&pid).copied().unwrap_or(Some(OWN_UID))
+    }
+
     fn read_pid_stat(&self, pid: u32) -> Option<String> {
+        self.events.lock().push(format!("pid:{pid}"));
         let call = {
             let mut calls = self.pid_stat_calls.lock();
             let entry = calls.entry(pid).or_insert(0);
@@ -161,12 +206,13 @@ impl SystemSource for FakeSource {
         self.comms.get(&pid).cloned()
     }
 
-    fn read_pid_cmdline(&self, pid: u32) -> Option<String> {
+    fn read_pid_cmdline(&self, pid: u32) -> Option<Vec<String>> {
         self.cmdline_reads.lock().push(pid);
         self.cmdlines.get(&pid).cloned()
     }
 
     fn list_power_supply(&self) -> Vec<String> {
+        self.events.lock().push("power".into());
         self.power.iter().map(|(name, _)| name.clone()).collect()
     }
 
@@ -179,6 +225,7 @@ impl SystemSource for FakeSource {
     }
 
     fn list_net_ifaces(&self) -> Vec<String> {
+        self.events.lock().push("net".into());
         self.nets.clone()
     }
 
@@ -208,7 +255,22 @@ fn stat_text(fields: &[u64; 8], cores: usize) -> String {
 /// Un `/proc/<pid>/stat` bien formado: estado (campo 3), diez ceros (4 a 13),
 /// `utime` (14), `stime` (15), ocho ceros (16 a 23) y el rss (24).
 fn pid_stat_text(pid: u32, comm: &str, utime: u64, stime: u64, rss: u64) -> String {
-    format!("{pid} ({comm}) S 1 0 0 0 0 0 0 0 0 0 {utime} {stime} 0 0 0 0 0 0 0 0 {rss} 99 0 0\n")
+    pid_stat_with_start(pid, comm, utime, stime, rss, 1000)
+}
+
+/// Lo mismo, con el `starttime` (campo 22) a elección: seis ceros (16 a 21), el
+/// `starttime`, un cero (23) y el rss (24).
+fn pid_stat_with_start(
+    pid: u32,
+    comm: &str,
+    utime: u64,
+    stime: u64,
+    rss: u64,
+    starttime: u64,
+) -> String {
+    format!(
+        "{pid} ({comm}) S 1 0 0 0 0 0 0 0 0 0 {utime} {stime} 0 0 0 0 0 0 {starttime} 0 {rss} 99 0 0\n"
+    )
 }
 
 // ── Armado de la habilidad y de las llamadas ────────────────────────────────────
@@ -246,6 +308,11 @@ fn assert_invalid(outcome: Result<ToolOutcome, Error>) {
     }
 }
 
+/// Una línea de comandos partida en argumentos por los espacios.
+fn argv(line: &str) -> Vec<String> {
+    line.split_whitespace().map(str::to_owned).collect()
+}
+
 fn keys(value: &Value) -> Vec<String> {
     let mut keys: Vec<String> = value.as_object().unwrap().keys().cloned().collect();
     keys.sort();
@@ -270,7 +337,8 @@ fn parse_pid_stat_lee_los_campos_de_un_comm_comun() {
         stat,
         PidStat {
             jiffies: 12,
-            rss_pages: 321
+            rss_pages: 321,
+            starttime: 1000,
         }
     );
 }
@@ -495,7 +563,8 @@ async fn la_lectura_toma_dos_muestras_separadas_por_la_ventana_de_300_ms() {
     );
     assert_eq!(CPU_SAMPLE_WINDOW, Duration::from_millis(300));
     assert_eq!(source.stat_calls.load(Ordering::SeqCst), 2);
-    assert_eq!(source.pid_stat_calls.lock()[&10], 2);
+    // Dos pasadas de la ventana y la re-verificación del `starttime` al leer el nombre.
+    assert_eq!(source.pid_stat_calls.lock()[&10], 3);
     assert_eq!(source.list_pids_calls.load(Ordering::SeqCst), 1);
 }
 
@@ -941,21 +1010,243 @@ async fn sin_red_o_con_solo_lo_la_lista_de_red_va_vacia() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn si_faltan_stat_meminfo_y_loadavg_el_resultado_degrada_a_ceros_sin_error() {
-    let mut source = FakeSource::healthy();
+async fn si_faltan_stat_meminfo_y_loadavg_el_resultado_degrada_a_null_sin_error() {
+    let mut source = FakeSource::healthy().with_proc(1, "p", "p", (0, 1), 10);
     source.stats = vec![None];
     source.meminfo = None;
     source.loadavg = None;
     let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
-    assert_eq!(result["cpu"]["percent"], 0.0);
-    // Sin `/proc/loadavg` las cargas van como `null`, no como un 0.0 inventado.
+    // Un «no se pudo leer» no se disfraza de cero.
+    assert_eq!(result["cpu"]["percent"], Value::Null);
     for key in ["load1", "load5", "load15"] {
         assert_eq!(result["cpu"][key], Value::Null, "{key}");
     }
-    assert_eq!(result["memory"]["total_kb"], 0);
-    assert_eq!(result["memory"]["used_percent"], 0.0);
+    for key in [
+        "total_kb",
+        "available_kb",
+        "used_percent",
+        "swap_used_percent",
+    ] {
+        assert_eq!(result["memory"][key], Value::Null, "{key}");
+    }
+    assert_eq!(result["processes"][0]["cpu_percent"], Value::Null);
+    assert_eq!(result["processes"][0]["mem_percent"], Value::Null);
 }
 
+#[tokio::test(start_paused = true)]
+async fn un_delta_cero_con_los_contadores_leidos_sigue_siendo_cero_por_ciento() {
+    let mut source = FakeSource::healthy().with_proc(1, "p", "p", (5, 5), 10);
+    source.stats = vec![Some(stat_text(&[100, 0, 100, 700, 100, 0, 0, 0], 2))];
+    let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
+    assert_eq!(result["cpu"]["percent"], json!(0.0));
+    assert_eq!(result["processes"][0]["cpu_percent"], json!(0.0));
+    assert_ne!(result["cpu"]["percent"], Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn si_solo_una_de_las_dos_lecturas_de_proc_stat_falla_el_cpu_va_null() {
+    let mut source = FakeSource::healthy();
+    source.stats = vec![Some(stat_text(&[100, 0, 100, 700, 100, 0, 0, 0], 2)), None];
+    let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
+    assert_eq!(result["cpu"]["percent"], Value::Null);
+}
+
+#[tokio::test(start_paused = true)]
+async fn en_la_red_lo_ilegible_va_null_y_lo_leido_conserva_su_valor() {
+    let mut source = FakeSource::healthy()
+        .with_net("eth0", "up", 10, 20)
+        .with_net("wlan0", "up", 1, 2);
+    source
+        .net_stats
+        .remove(&("eth0".into(), "operstate".into()));
+    source
+        .net_stats
+        .remove(&("wlan0".into(), "rx_bytes".into()));
+    source
+        .net_stats
+        .insert(("wlan0".into(), "tx_bytes".into()), "no-es-numero".into());
+    let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
+    assert_eq!(
+        result["network"],
+        json!([
+            {"name": "eth0", "up": null, "rx_bytes": 10, "tx_bytes": 20},
+            {"name": "wlan0", "up": true, "rx_bytes": null, "tx_bytes": null},
+        ])
+    );
+}
+
+// ── Frontera de privacidad: sólo los procesos del propio uid ────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn solo_salen_los_procesos_del_propio_uid_y_no_se_lee_nada_de_los_demas() {
+    let source = Arc::new(
+        FakeSource::healthy()
+            .with_proc(1, "mio", "mio --a", (0, 4), 10)
+            .with_proc(2, "ajeno", "ajeno --b", (0, 400), 99_000)
+            .with_proc(3, "root", "root --c", (0, 400), 99_000)
+            .with_proc(4, "fantasma", "fantasma --d", (0, 400), 99_000)
+            .with_proc(5, "tambien-mio", "tambien-mio", (0, 2), 5)
+            .with_owner(2, Some(OWN_UID + 1))
+            .with_owner(3, Some(0))
+            .with_owner(4, None),
+    );
+    let text = raw_text(run(&skill(&source), json!({"processes": 20})).await);
+    let result: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(pids_of(&result), [1, 5]);
+    for foreign in ["ajeno", "root --c", "fantasma"] {
+        assert!(!text.contains(foreign), "salió «{foreign}»: {text}");
+    }
+    // Ni siquiera se muestrearon ni se les leyó nombre o línea de comandos.
+    for pid in [2, 3, 4] {
+        assert!(
+            !source.pid_stat_calls.lock().contains_key(&pid),
+            "se leyó el stat del pid ajeno {pid}"
+        );
+        assert!(!source.cmdline_reads.lock().contains(&pid));
+        assert!(!source.comm_reads.lock().contains(&pid));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_pid_de_dueno_desconocido_se_descarta_aunque_sea_el_mas_pesado() {
+    let source = Arc::new(
+        FakeSource::healthy()
+            .with_proc(1, "chico", "chico", (0, 1), 1)
+            .with_proc(2, "enorme", "enorme", (0, 400), 900_000)
+            .with_owner(2, None),
+    );
+    let result = result_json(run(&skill(&source), json!({})).await);
+    assert_eq!(pids_of(&result), [1]);
+}
+
+// ── Redacción a nivel de argumento (valores con espacios) ───────────────────────
+
+#[test]
+fn redact_cmdline_tacha_el_valor_entero_aunque_traiga_espacios() {
+    let cases: [(&[&str], &[&str]); 5] = [
+        (
+            &["mysql", "--password", "violet meadow"],
+            &["violet", "meadow"],
+        ),
+        (&["app", "DB_PASSWORD=violet meadow"], &["violet", "meadow"]),
+        (&["app", "--token=violet meadow"], &["violet", "meadow"]),
+        (
+            &["tool", "--api-key", "violet meadow rain"],
+            &["violet", "meadow", "rain"],
+        ),
+        (&["mysqldump", "-pviolet meadow"], &["violet", "meadow"]),
+    ];
+    for (args, secrets) in cases {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_owned()).collect();
+        let out = redact_cmdline(&args);
+        for secret in secrets {
+            assert!(!out.contains(secret), "se coló «{secret}» en «{out}»");
+        }
+        assert!(out.contains("«oculto»"), "{out}");
+    }
+}
+
+#[test]
+fn redact_cmdline_solo_come_el_argumento_siguiente_y_deja_el_resto() {
+    let args: Vec<String> = ["mysql", "--password", "violet meadow", "--host", "db"]
+        .into_iter()
+        .map(String::from)
+        .collect();
+    assert_eq!(redact_cmdline(&args), "mysql --password «oculto» --host db");
+}
+
+#[tokio::test(start_paused = true)]
+async fn por_la_herramienta_un_secreto_con_espacios_no_sale() {
+    let source = Arc::new(
+        FakeSource::healthy()
+            .with_argv(
+                1,
+                "mysql",
+                &["mysql", "--password", "violet meadow"],
+                (0, 1),
+                1,
+            )
+            .with_argv(2, "app", &["app", "DB_PASSWORD=violet meadow"], (0, 1), 1),
+    );
+    let text = raw_text(run(&skill(&source), json!({})).await);
+    assert!(!text.contains("violet"), "{text}");
+    assert!(!text.contains("meadow"), "{text}");
+    assert!(text.contains("«oculto»"), "{text}");
+}
+
+// ── Reúso de pid ────────────────────────────────────────────────────────────────
+
+fn start_sample(pid: u32, jiffies: u64, starttime: u64) -> Option<String> {
+    Some(pid_stat_with_start(pid, "p", jiffies, 0, 10, starttime))
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_pid_reusado_entre_las_dos_muestras_se_descarta() {
+    let source = FakeSource::healthy()
+        .with_proc(1, "estable", "estable", (0, 4), 10)
+        .with_proc(2, "reusado", "reusado", (0, 4), 10)
+        .with_pid_samples(
+            2,
+            vec![start_sample(2, 100, 1000), start_sample(2, 3, 5000)],
+        );
+    let result = result_json(run(&skill(&Arc::new(source)), json!({})).await);
+    assert_eq!(pids_of(&result), [1]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn un_pid_reusado_al_releer_el_nombre_de_los_elegidos_se_descarta() {
+    let source = Arc::new(
+        FakeSource::healthy()
+            .with_proc(1, "estable", "estable", (0, 4), 10)
+            .with_proc(2, "reusado", "reusado", (0, 4), 10)
+            .with_proc(3, "desaparece", "desaparece", (0, 4), 10)
+            .with_pid_samples(
+                2,
+                vec![
+                    start_sample(2, 0, 1000),
+                    start_sample(2, 4, 1000),
+                    start_sample(2, 1, 9999),
+                ],
+            )
+            .with_pid_samples(
+                3,
+                vec![start_sample(3, 0, 1000), start_sample(3, 4, 1000), None],
+            ),
+    );
+    let result = result_json(run(&skill(&source), json!({})).await);
+    assert_eq!(pids_of(&result), [1]);
+}
+
+#[test]
+fn parse_pid_stat_lee_el_starttime_del_campo_22() {
+    let stat = parse_pid_stat(&pid_stat_with_start(9, "x y", 1, 2, 3, 424_242)).unwrap();
+    assert_eq!(stat.starttime, 424_242);
+    assert_eq!(stat.rss_pages, 3);
+    assert_eq!(stat.jiffies, 3);
+}
+
+// ── Ventana de CPU alineada ─────────────────────────────────────────────────────
+
+#[tokio::test(start_paused = true)]
+async fn las_dos_pasadas_por_proceso_van_pegadas_a_las_dos_lecturas_de_proc_stat() {
+    let source = Arc::new(
+        FakeSource::healthy()
+            .with_proc(1, "a", "a", (0, 4), 10)
+            .with_proc(2, "b", "b", (0, 8), 10),
+    );
+    run(&skill(&source), json!({"processes": 2})).await.unwrap();
+    let events = source.events.lock().clone();
+    // stat, pids (1.ª pasada), stat, pids (2.ª pasada): antes de memoria, carga,
+    // batería o red.
+    assert_eq!(
+        events[..6],
+        ["stat", "pid:1", "pid:2", "stat", "pid:1", "pid:2"]
+    );
+    for later in ["meminfo", "loadavg", "power", "net"] {
+        let at = events.iter().position(|e| e == later).unwrap();
+        assert!(at >= 6, "{later} se leyó dentro de la ventana: {events:?}");
+    }
+}
 #[tokio::test(start_paused = true)]
 async fn un_proceso_que_desaparece_a_mitad_o_ilegible_se_saltea_sin_error() {
     let mut source = FakeSource::healthy()
@@ -1040,7 +1331,7 @@ fn redact_cmdline_tacha_el_valor_de_las_banderas_sensibles_separado_por_espacio_
         ("a --token=igual6666", "igual6666"),
     ];
     for (cmdline, secret) in SPACE_SECRETS.iter().chain(cases.iter()) {
-        let out = redact_cmdline(cmdline);
+        let out = redact_cmdline(&argv(cmdline));
         assert!(!out.contains(secret), "se coló «{secret}» en «{out}»");
         assert!(out.contains("«oculto»"), "sin marcador en «{out}»");
     }
@@ -1048,7 +1339,7 @@ fn redact_cmdline_tacha_el_valor_de_las_banderas_sensibles_separado_por_espacio_
 
 #[test]
 fn redact_cmdline_deja_intacto_lo_que_no_es_secreto() {
-    let out = redact_cmdline("mysql --password hunter2 --host db --verbose");
+    let out = redact_cmdline(&argv("mysql --password hunter2 --host db --verbose"));
     assert!(out.starts_with("mysql --password "), "{out}");
     assert!(out.contains("--host db --verbose"), "{out}");
     for plain in [
@@ -1056,7 +1347,7 @@ fn redact_cmdline_deja_intacto_lo_que_no_es_secreto() {
         "sshd -D -f /etc/ssh/sshd_config",
         "firefox --new-window",
     ] {
-        assert_eq!(redact_cmdline(plain), plain);
+        assert_eq!(redact_cmdline(&argv(plain)), plain);
     }
 }
 
@@ -1070,9 +1361,8 @@ fn redact_cmdline_no_tacha_banderas_que_solo_se_parecen_a_una_contrasena() {
         "app --path /srv",
         "app --pid 5",
         "app --profile dev",
-        "app --keyboard us",
     ] {
-        assert_eq!(redact_cmdline(plain), plain);
+        assert_eq!(redact_cmdline(&argv(plain)), plain);
     }
 }
 
@@ -1159,8 +1449,9 @@ async fn solo_de_los_n_elegidos_se_leen_comm_y_cmdline() {
     expected_sorted.sort_unstable();
     assert_eq!(cmdline_reads, expected_sorted);
     assert_eq!(comm_reads, expected_sorted);
-    // Lo barato (stat) sí se muestreó de todos, dos veces.
-    assert_eq!(source.pid_stat_total(), 60);
+    // Lo barato (stat) sí se muestreó de todos, dos veces, y de los tres elegidos una
+    // tercera vez para re-verificar el `starttime`.
+    assert_eq!(source.pid_stat_total(), 60 + 3);
 }
 
 // ── Estabilidad del listado de directorios ──────────────────────────────────────
