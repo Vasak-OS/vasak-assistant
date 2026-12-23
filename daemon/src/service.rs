@@ -423,6 +423,71 @@ impl AssistantService {
         call.finish(Ok(result))
     }
 
+    /// Fija el alcance fino (`scope.json`): qué datos se comparten con un remoto
+    /// (`share_*`) y el alcance de las habilidades (`files_roots`,
+    /// `web_allowed_hosts`). Las dos listas se recortan y deduplican al guardar;
+    /// las rutas y los hosts no se validan acá (eso es de `FilesSkill` y del
+    /// broker). **Sólo escribe**: el cambio pide reiniciar el servicio, que
+    /// dispara Configuración aparte. `AccessDenied` para un llamador confinado: no
+    /// puede ensanchar lo que las habilidades comparten ni a qué llegan.
+    ///
+    /// Firma de argumentos `bbbbbasas`, en ese orden: `share_memory`,
+    /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`, luego
+    /// `files_roots` y por último `web_allowed_hosts`.
+    // Siete campos del contrato D-Bus más el `header` y la `connection` que inyecta
+    // zbus pasan el tope de clippy; son todos del alcance, no hay nada que agrupar.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_scope(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+        share_memory: bool,
+        share_mail: bool,
+        share_calendar: bool,
+        share_contacts: bool,
+        share_files: bool,
+        files_roots: Vec<String>,
+        web_allowed_hosts: Vec<String>,
+    ) -> Result<(), Error> {
+        let call = Call::new("SetScope", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            self.store_scope(
+                share_memory,
+                share_mail,
+                share_calendar,
+                share_contacts,
+                share_files,
+                files_roots,
+                web_allowed_hosts,
+            )
+            .await
+        }
+        .await;
+        call.finish(result)
+    }
+
+    /// El alcance fino guardado en `scope.json`, tal cual:
+    /// `(share_memory, share_mail, share_calendar, share_contacts, share_files,
+    /// files_roots, web_allowed_hosts)`, respuesta `(bbbbbasas)` en ese orden. Para
+    /// que el panel de Configuración muestre lo que hay. **Gateado con
+    /// `deny_confined`**, a diferencia de `GetProvider`: las rutas y los hosts
+    /// revelan datos de la persona (qué carpetas y qué sitios), y el único cliente
+    /// legítimo es el panel.
+    async fn get_scope(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+        let call = Call::new("GetScope", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            Ok(self.read_scope_selection().await)
+        }
+        .await;
+        call.finish(result)
+    }
+
     /// Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible
     /// por `ant`. El login web es de Anthropic, pero la respuesta es independiente del
     /// proveedor configurado: dice si el login web está disponible, no contra qué backend
@@ -1173,6 +1238,63 @@ impl AssistantService {
                 provider.model.unwrap_or_default(),
                 provider.allow_remote,
                 provider.auth_method.as_str().to_owned(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Escribe el alcance fino en `scope.json`. Espejo de [`Self::store_provider`]:
+    /// la escritura toca el disco, así que va por `spawn_blocking`; un fallo del
+    /// hilo o de la escritura es `Unavailable`. No valida las rutas ni los hosts
+    /// (eso es de `FilesSkill` y del broker); `write_scope` sólo recorta y
+    /// deduplica las listas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_scope(
+        &self,
+        share_memory: bool,
+        share_mail: bool,
+        share_calendar: bool,
+        share_contacts: bool,
+        share_files: bool,
+        files_roots: Vec<String>,
+        web_allowed_hosts: Vec<String>,
+    ) -> Result<(), Error> {
+        let scope = crate::config::Scope {
+            share_memory_with_remote: share_memory,
+            share_mail_with_remote: share_mail,
+            share_calendar_with_remote: share_calendar,
+            share_contacts_with_remote: share_contacts,
+            share_files_with_remote: share_files,
+            lince_files_roots: files_roots,
+            web_allowed_hosts,
+        };
+        // Asume un único escritor de `scope.json`: `set_scope` está detrás de
+        // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
+        tokio::task::spawn_blocking(move || crate::config::write_scope(&scope))
+            .await
+            .map_err(|error| Error::Unavailable(format!("no se pudo guardar el alcance: {error}")))?
+            .map_err(Error::Unavailable)
+    }
+
+    /// El alcance fino guardado, tal cual: `(share_memory, share_mail,
+    /// share_calendar, share_contacts, share_files, files_roots,
+    /// web_allowed_hosts)`. Espejo de [`Self::read_provider_selection`]: la lectura
+    /// toca el disco (`spawn_blocking`); un fallo del hilo deja el alcance por
+    /// omisión (nada compartido, sin raíces ni hosts).
+    pub async fn read_scope_selection(
+        &self,
+    ) -> (bool, bool, bool, bool, bool, Vec<String>, Vec<String>) {
+        tokio::task::spawn_blocking(|| {
+            let scope = crate::config::read_scope();
+            (
+                scope.share_memory_with_remote,
+                scope.share_mail_with_remote,
+                scope.share_calendar_with_remote,
+                scope.share_contacts_with_remote,
+                scope.share_files_with_remote,
+                scope.lince_files_roots,
+                scope.web_allowed_hosts,
             )
         })
         .await
