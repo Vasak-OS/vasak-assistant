@@ -762,3 +762,34 @@ async fn la_habilidad_de_punta_a_punta_con_el_lector_real_devuelve_entradas_reda
         "{text}"
     );
 }
+
+#[tokio::test]
+async fn el_recorte_por_bytes_prefiere_las_nuevas_aunque_las_viejas_sean_mas_chicas() {
+    let big = "x".repeat(10 * 1024);
+    // Las 10 más viejas son chicas y las 10 más nuevas, grandes: leyendo desde el
+    // principio entrarían las chicas y se pasaría del tope.
+    let raw = (0..20)
+        .map(|n| {
+            let message = if n < 10 {
+                "m".into()
+            } else {
+                format!("{n} {big}")
+            };
+            raw_entry(&n.to_string(), json!(message))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = result_json(
+        run(
+            &skill(&FakeReader::ok(raw), false, &[]),
+            json!({"lines": 500}),
+        )
+        .await,
+    );
+    assert_eq!(out["truncated"], true);
+    let entries = out["entries"].as_array().unwrap();
+    let total: usize = entries.iter().map(|e| e.to_string().len()).sum();
+    assert!(total <= MAX_OUTPUT_BYTES, "{total}");
+    assert_eq!(entries.last().unwrap()["time"], "19");
+    assert_eq!(entries.first().unwrap()["time"], "14", "{}", entries.len());
+}
