@@ -433,3 +433,332 @@ async fn el_probe_es_verdadero_si_el_binario_de_journalctl_existe_y_falso_si_no(
     assert!(!s.probe().await);
     std::env::remove_var("VASAK_JOURNALCTL_BIN");
 }
+
+// ── Segunda ronda: allowlist obligatoria, MESSAGE en bytes, recorte por bytes ───
+
+fn raw_entry(time: &str, message: Value) -> String {
+    json!({
+        "__REALTIME_TIMESTAMP": time,
+        "PRIORITY": "3",
+        "_SYSTEMD_UNIT": "demo.service",
+        "MESSAGE": message,
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn con_lista_de_unidades_pedir_sin_unidad_es_invalid_args_y_no_lee() {
+    let reader = FakeReader::ok(entry("hola"));
+    let s = skill(&reader, false, &["sshd.service"]);
+    assert_invalid(run(&s, json!({})).await);
+    assert_invalid(run(&s, json!({"unit": ""})).await);
+    assert_invalid(run(&s, json!({"unit": "   "})).await);
+    assert_invalid(run(&s, json!({"unit": null})).await);
+    assert_eq!(reader.calls(), 0);
+    run(&s, json!({"unit": "sshd.service"})).await.unwrap();
+    assert_eq!(reader.calls(), 1);
+}
+
+#[tokio::test]
+async fn un_message_en_bytes_se_decodifica_a_texto() {
+    let bytes: Vec<u8> = "caí con \u{1b}[31mrojo\u{1b}[0m".bytes().collect();
+    let reader = FakeReader::ok(raw_entry("1", json!(bytes)));
+    let out = result_json(run(&skill(&reader, false, &[]), json!({})).await);
+    let message = out["entries"][0]["message"].as_str().unwrap();
+    assert!(
+        message.contains("caí con") && message.contains("rojo"),
+        "{message}"
+    );
+}
+
+#[tokio::test]
+async fn un_message_en_bytes_con_utf8_invalido_se_decodifica_con_reemplazo() {
+    let reader = FakeReader::ok(raw_entry("1", json!([104, 111, 255, 108, 97])));
+    let out = result_json(run(&skill(&reader, false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["message"], "ho\u{fffd}la");
+}
+
+#[tokio::test]
+async fn un_secreto_dentro_de_un_message_en_bytes_sale_redactado() {
+    let token = format!("ghp_{}", "abcdefghijklmnop1234");
+    let bytes: Vec<u8> = format!("usando {token} ahora").bytes().collect();
+    let reader = FakeReader::ok(raw_entry("1", json!(bytes)));
+    let text = match run(&skill(&reader, false, &[]), json!({})).await.unwrap() {
+        ToolOutcome::Result(text) => text,
+        _ => panic!("se esperaba un resultado"),
+    };
+    assert!(!text.contains(&token), "{text}");
+    assert!(text.contains("«oculto»"));
+}
+
+#[tokio::test]
+async fn un_message_ausente_o_de_otra_forma_sale_vacio() {
+    let raw = format!(
+        "{}\n{}",
+        json!({"__REALTIME_TIMESTAMP": "1"}),
+        raw_entry("2", json!(7))
+    );
+    let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["message"], "");
+    assert_eq!(out["entries"][1]["message"], "");
+}
+
+#[tokio::test]
+async fn al_recortar_por_bytes_se_conservan_las_mas_nuevas_en_orden_cronologico() {
+    let big = "x".repeat(10 * 1024);
+    // 20 entradas, de la más vieja (t=0) a la más nueva (t=19).
+    let raw = (0..20)
+        .map(|n| raw_entry(&n.to_string(), json!(format!("{n} {big}"))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = result_json(
+        run(
+            &skill(&FakeReader::ok(raw), false, &[]),
+            json!({"lines": 500}),
+        )
+        .await,
+    );
+    assert_eq!(out["truncated"], true);
+    let times: Vec<u64> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["time"].as_str().unwrap().parse().unwrap())
+        .collect();
+    assert!(!times.is_empty() && times.len() < 20);
+    assert_eq!(
+        *times.last().unwrap(),
+        19,
+        "la más nueva tiene que estar: {times:?}"
+    );
+    assert!(
+        times.windows(2).all(|w| w[0] + 1 == w[1]),
+        "orden cronológico y contiguo: {times:?}"
+    );
+}
+
+#[tokio::test]
+async fn al_recortar_por_lineas_se_conservan_las_mas_nuevas_y_se_marca_truncada() {
+    let raw = (0..5)
+        .map(|n| raw_entry(&n.to_string(), json!("m")))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let out = result_json(
+        run(
+            &skill(&FakeReader::ok(raw), false, &[]),
+            json!({"lines": 2}),
+        )
+        .await,
+    );
+    assert_eq!(out["truncated"], true);
+    let times: Vec<&str> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["time"].as_str().unwrap())
+        .collect();
+    assert_eq!(times, ["3", "4"]);
+}
+
+#[tokio::test]
+async fn lines_y_priority_aceptan_un_flotante_entero() {
+    let reader = FakeReader::ok(entry("hola"));
+    run(
+        &skill(&reader, false, &[]),
+        json!({"lines": 50.0, "priority": 3.0}),
+    )
+    .await
+    .unwrap();
+    let q = reader.last_query();
+    assert_eq!((q.lines, q.priority), (50, Some(3)));
+}
+
+// ── El lector real, con un `journalctl` de mentira (VASAK_JOURNALCTL_BIN) ───────
+
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+
+/// Una carpeta temporal que se borra sola.
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new() -> Self {
+        let dir = std::env::temp_dir().join(format!("vasak-journalctl-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+
+    /// Un `journalctl` de mentira con ese cuerpo de shell; devuelve su ruta.
+    fn fake_journalctl(&self, body: &str) -> PathBuf {
+        let path = self.0.join("journalctl");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+        path
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Apunta `VASAK_JOURNALCTL_BIN` a `bin` mientras dure la prueba, con el candado
+/// tomado, y lo devuelve a lo que era.
+struct EnvGuard {
+    old: Option<std::ffi::OsString>,
+    _lock: parking_lot::MutexGuard<'static, ()>,
+}
+
+fn use_journalctl(bin: &Path) -> EnvGuard {
+    let lock = ENV_LOCK.lock();
+    let old = std::env::var_os(JOURNALCTL_BIN_ENV);
+    std::env::set_var(JOURNALCTL_BIN_ENV, bin);
+    EnvGuard { old, _lock: lock }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        match self.old.take() {
+            Some(value) => std::env::set_var(JOURNALCTL_BIN_ENV, value),
+            None => std::env::remove_var(JOURNALCTL_BIN_ENV),
+        }
+    }
+}
+
+fn query(scope: LogScope) -> LogQuery {
+    LogQuery {
+        scope,
+        unit: Some("sshd.service".into()),
+        priority: Some(4),
+        since: "-2h".into(),
+        lines: 42,
+    }
+}
+
+#[tokio::test]
+async fn el_lector_real_devuelve_el_stdout_del_journalctl() {
+    let scratch = Scratch::new();
+    let bin = scratch.fake_journalctl(r#"printf '%s\n' '{"MESSAGE":"hola"}'"#);
+    let _env = use_journalctl(&bin);
+    let raw = JournalctlReader::new()
+        .read(&query(LogScope::User))
+        .await
+        .unwrap();
+    assert_eq!(raw.trim(), r#"{"MESSAGE":"hola"}"#);
+}
+
+#[tokio::test]
+async fn el_lector_real_arma_la_linea_de_comandos_con_los_valores_validados() {
+    let scratch = Scratch::new();
+    // El script devuelve sus propios argumentos, uno por línea.
+    let bin = scratch.fake_journalctl(r#"for a in "$@"; do printf '%s\n' "$a"; done"#);
+    let _env = use_journalctl(&bin);
+    let reader = JournalctlReader::default();
+    let user = reader.read(&query(LogScope::User)).await.unwrap();
+    assert_eq!(
+        user.lines().collect::<Vec<_>>(),
+        [
+            "--user",
+            "-o",
+            "json",
+            "-n",
+            "42",
+            "--since=-2h",
+            "--priority=4",
+            "-u",
+            "sshd.service"
+        ]
+    );
+    let system = reader.read(&query(LogScope::System)).await.unwrap();
+    assert_eq!(system.lines().next(), Some("--system"));
+}
+
+#[tokio::test]
+async fn el_lector_real_omite_unidad_y_prioridad_si_no_se_pidieron() {
+    let scratch = Scratch::new();
+    let bin = scratch.fake_journalctl(r#"for a in "$@"; do printf '%s\n' "$a"; done"#);
+    let _env = use_journalctl(&bin);
+    let mut q = query(LogScope::User);
+    q.unit = None;
+    q.priority = None;
+    let out = JournalctlReader::new().read(&q).await.unwrap();
+    let args: Vec<&str> = out.lines().collect();
+    assert!(
+        !args
+            .iter()
+            .any(|a| a.starts_with("--priority") || *a == "-u"),
+        "{out}"
+    );
+}
+
+#[tokio::test]
+async fn el_lector_real_corre_con_el_entorno_vaciado_y_un_path_acotado() {
+    let scratch = Scratch::new();
+    let bin = scratch
+        .fake_journalctl(r#"printf 'PATH=%s\nSECRETO=%s\n' "$PATH" "$VASAK_SECRETO_DE_PRUEBA""#);
+    let _env = use_journalctl(&bin);
+    std::env::set_var("VASAK_SECRETO_DE_PRUEBA", "no-deberia-verse");
+    let out = JournalctlReader::new().read(&query(LogScope::User)).await;
+    std::env::remove_var("VASAK_SECRETO_DE_PRUEBA");
+    let out = out.unwrap();
+    assert!(out.contains("PATH=/usr/bin:/bin"), "{out}");
+    assert!(
+        out.contains("SECRETO=\n") || out.trim_end().ends_with("SECRETO="),
+        "{out}"
+    );
+    assert!(!out.contains("no-deberia-verse"));
+}
+
+#[tokio::test]
+async fn el_lector_real_con_salida_distinta_de_cero_es_no_disponible() {
+    let scratch = Scratch::new();
+    let bin = scratch.fake_journalctl("echo 'Permission denied' >&2\nexit 1");
+    let _env = use_journalctl(&bin);
+    let result = JournalctlReader::new().read(&query(LogScope::System)).await;
+    assert!(
+        matches!(result, Err(JournalError::Unavailable)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn el_lector_real_con_un_binario_inexistente_es_no_disponible() {
+    let scratch = Scratch::new();
+    let _env = use_journalctl(&scratch.0.join("no-existe"));
+    let result = JournalctlReader::new().read(&query(LogScope::User)).await;
+    assert!(
+        matches!(result, Err(JournalError::Unavailable)),
+        "{result:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn el_lector_real_que_no_responde_a_tiempo_falla_con_su_motivo() {
+    let scratch = Scratch::new();
+    let bin = scratch.fake_journalctl("sleep 30");
+    let _env = use_journalctl(&bin);
+    let result = JournalctlReader::new().read(&query(LogScope::User)).await;
+    assert!(
+        matches!(result, Err(JournalError::Failed(ref why)) if why.contains("a tiempo")),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn la_habilidad_de_punta_a_punta_con_el_lector_real_devuelve_entradas_redactadas() {
+    let scratch = Scratch::new();
+    let token = format!("ghp_{}", "abcdefghijklmnop1234");
+    let line = raw_entry("5", json!(format!("token {token}")));
+    let bin = scratch.fake_journalctl(&format!("printf '%s\\n' '{line}'"));
+    let _env = use_journalctl(&bin);
+    let s = LogsSkill::new(Arc::new(JournalctlReader::new()), false, vec![]);
+    let text = match run(&s, json!({})).await.unwrap() {
+        ToolOutcome::Result(text) => text,
+        _ => panic!("se esperaba un resultado"),
+    };
+    assert!(
+        !text.contains(&token) && text.contains("«oculto»"),
+        "{text}"
+    );
+}
