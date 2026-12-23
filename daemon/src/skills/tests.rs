@@ -306,6 +306,7 @@ fn mail_chat(skill: Option<Arc<FakeSkill>>, perm: Arc<FakePerm>, share: bool) ->
         share_calendar_with_remote: share,
         share_contacts_with_remote: share,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
     })
 }
 
@@ -1072,6 +1073,32 @@ async fn la_capacidad_de_correo_no_esta_disponible_si_el_modelo_efectivo_no_admi
     );
 }
 
+// ── Opt-in propio de los logs (share_logs_with_remote) ──────────────────────────
+
+#[test]
+fn los_logs_no_se_comparten_con_un_remoto_por_omision() {
+    assert!(!MailChat::default().share_logs_with_remote);
+    assert!(!MailChat::default().shares_with_remote(DOMAIN_LOGS));
+    assert!(!crate::config::Settings::default().share_logs_with_remote);
+}
+
+#[test]
+fn compartir_los_logs_no_comparte_otros_dominios_y_viceversa() {
+    let logs = MailChat {
+        share_logs_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(logs.shares_with_remote(DOMAIN_LOGS));
+    assert!(!logs.shares_with_remote(DOMAIN_MAIL));
+    assert!(!logs.shares_with_remote(DOMAIN_FILES));
+    let mail = MailChat {
+        share_mail_with_remote: true,
+        share_files_with_remote: true,
+        ..MailChat::default()
+    };
+    assert!(!mail.shares_with_remote(DOMAIN_LOGS));
+}
+
 // ── Opt-in propio del correo (share_mail_with_remote) ───────────────────────────
 
 #[test]
@@ -1689,6 +1716,7 @@ fn duo(
         share_calendar_with_remote: share_calendar,
         share_contacts_with_remote: false,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -1884,6 +1912,7 @@ async fn calendar_capability(
         share_calendar_with_remote: share_calendar,
         share_contacts_with_remote: false,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
     });
     build(backend, chat, false)
         .calendar_capability(confined)
@@ -2084,6 +2113,7 @@ fn pair(
         share_calendar_with_remote: false,
         share_contacts_with_remote: share_contacts,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -2116,6 +2146,7 @@ fn los_contactos_se_comparten_con_un_remoto_solo_si_se_consintio_ese_dominio() {
         share_mail_with_remote: mail,
         share_contacts_with_remote: contacts,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
         ..MailChat::default()
     };
     assert!(!MailChat::default().shares_with_remote(DOMAIN_CONTACTS));
@@ -2265,6 +2296,7 @@ async fn contacts_capability(
         share_calendar_with_remote: false,
         share_contacts_with_remote: share_contacts,
         share_files_with_remote: false,
+        share_logs_with_remote: false,
     });
     build(backend, chat, false)
         .contacts_capability(confined)
@@ -2622,6 +2654,7 @@ async fn files_capability(
         share_mail_with_remote: true,
         share_calendar_with_remote: true,
         share_contacts_with_remote: true,
+        share_logs_with_remote: false,
     });
     build(backend, chat, false).files_capability(confined).await
 }

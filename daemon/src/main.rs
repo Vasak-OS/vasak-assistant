@@ -156,6 +156,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(skills::files::FilesSkill::new(
             settings.lince_files_roots.clone(),
         )),
+        // Los logs se leen corriendo `journalctl` como proceso hijo (lectura
+        // local, sin red): va siempre, como los archivos, no depende del broker.
+        Arc::new(skills::logs::LogsSkill::new(
+            Arc::new(skills::logs::JournalctlReader::new()),
+            settings.logs_allow_system,
+            settings.logs_allowed_units.clone(),
+        )),
     ];
     // La web va por el broker (el único con red); sin broker (socket caído o
     // backend rechazado) no se registra, y la capacidad se ve no disponible.
@@ -173,6 +180,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         share_calendar_with_remote: settings.share_calendar_with_remote,
         share_contacts_with_remote: settings.share_contacts_with_remote,
         share_files_with_remote: settings.share_files_with_remote,
+        share_logs_with_remote: settings.share_logs_with_remote,
     });
     let service = AssistantService {
         backend,

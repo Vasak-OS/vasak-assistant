@@ -20,13 +20,15 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{BoxFuture, ToolDef};
 use vasak_assistant_protocol::{
-    Error, PendingAction, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_MAIL, DOMAIN_WEB,
+    Error, PendingAction, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_LOGS, DOMAIN_MAIL,
+    DOMAIN_WEB,
 };
 
 pub mod calendar;
 pub mod contacts;
 pub mod dbus;
 pub mod files;
+pub mod logs;
 pub mod mail;
 pub mod web;
 
@@ -47,6 +49,14 @@ pub const PERMISSION_FILES: &str = "files";
 /// frontera: la frontera dura es el allowlist + SSRF del broker. El recurso `web`
 /// lo sirve `vasak-permissions` (PR A del épico).
 pub const PERMISSION_WEB: &str = "web";
+
+/// El recurso de permiso de los logs. **Uno solo**, aunque el journal de usuario
+/// y el de sistema se traten distinto (el de sistema pide además
+/// `logs_allow_system`): como `files` y `web`, es consentimiento y visibilidad,
+/// no una frontera. La frontera del journal de sistema la pone la pertenencia de
+/// la cuenta al grupo `systemd-journal`; sin ella, `journalctl --system` no
+/// devuelve nada y la capacidad se ve no disponible.
+pub const PERMISSION_LOGS: &str = "logs";
 
 /// Cuánto vive una acción pendiente antes de vencer. Pasado eso, confirmarla da
 /// `NotFound`: un borrador viejo no se manda por una confirmación tardía.
@@ -293,6 +303,10 @@ pub struct MailChat {
     pub share_contacts_with_remote: bool,
     /// `share_files_with_remote` de `vasak.conf`: lo mismo para los archivos.
     pub share_files_with_remote: bool,
+    /// `share_logs_with_remote` de `vasak.conf`: lo mismo para los logs del
+    /// sistema. Por omisión `false`: con un remoto, el dominio no sale ni se
+    /// ofrecen sus herramientas.
+    pub share_logs_with_remote: bool,
 }
 
 impl MailChat {
@@ -304,6 +318,7 @@ impl MailChat {
             DOMAIN_CALENDAR => self.share_calendar_with_remote,
             DOMAIN_CONTACTS => self.share_contacts_with_remote,
             DOMAIN_FILES => self.share_files_with_remote,
+            DOMAIN_LOGS => self.share_logs_with_remote,
             // El contenido web es público, y el allowlist + SSRF del broker acotan a
             // qué hosts se llega: aun con un modelo remoto, sólo alcanza los sitios
             // que la persona habilitó. Por eso la web se comparte siempre (no hay un
@@ -324,6 +339,7 @@ impl Default for MailChat {
             share_calendar_with_remote: false,
             share_contacts_with_remote: false,
             share_files_with_remote: false,
+            share_logs_with_remote: false,
         }
     }
 }

@@ -125,16 +125,18 @@ pub const DOMAIN_CONTACTS: &str = "contacts";
 pub const DOMAIN_FILES: &str = "files";
 pub const DOMAIN_WEB: &str = "web";
 pub const DOMAIN_MEMORY: &str = "memory";
+pub const DOMAIN_LOGS: &str = "logs";
 pub const DOMAIN_REMOTE_BACKENDS: &str = "remote_backends";
 
 /// Todos los dominios, en el orden en que se informan.
-pub const DOMAINS: [&str; 7] = [
+pub const DOMAINS: [&str; 8] = [
     DOMAIN_MAIL,
     DOMAIN_CALENDAR,
     DOMAIN_CONTACTS,
     DOMAIN_FILES,
     DOMAIN_WEB,
     DOMAIN_MEMORY,
+    DOMAIN_LOGS,
     DOMAIN_REMOTE_BACKENDS,
 ];
 
@@ -787,14 +789,22 @@ mod tests {
     }
 
     #[test]
-    fn los_dominios_son_siete_sin_repetirse_y_terminan_en_remote_backends() {
-        assert_eq!(DOMAINS.len(), 7);
+    fn los_dominios_son_ocho_sin_repetirse_y_terminan_en_remote_backends() {
+        assert_eq!(DOMAINS.len(), 8);
         let mut sorted = DOMAINS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), DOMAINS.len());
         assert_eq!(DOMAINS.last(), Some(&DOMAIN_REMOTE_BACKENDS));
         assert!(DOMAINS.contains(&DOMAIN_MAIL));
+    }
+
+    #[test]
+    fn los_logs_van_justo_antes_de_los_backends_remotos_y_con_su_nombre_propio() {
+        assert_eq!(DOMAIN_LOGS, "logs");
+        let n = DOMAINS.len();
+        assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
+        assert_eq!(DOMAINS[n - 1], DOMAIN_REMOTE_BACKENDS);
     }
 
     #[test]

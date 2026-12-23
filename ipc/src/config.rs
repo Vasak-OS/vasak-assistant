@@ -184,6 +184,22 @@ pub struct Settings {
     /// ve no disponible). Nunca toda la web por defecto. El recurso `web` de
     /// `vasak-permissions` es el on/off grueso; esto es a qué sitios puede llegar.
     pub web_allowed_hosts: Vec<String>,
+    /// Si los logs del sistema (lo que lee la habilidad de logs) se comparten con
+    /// un backend remoto. Decisión propia, aparte de las demás. Por omisión no:
+    /// con un remoto, las líneas del journal no se le mandan ni se ofrecen sus
+    /// herramientas.
+    pub share_logs_with_remote: bool,
+    /// Si la habilidad de logs puede leer el journal de **sistema** (`--system`),
+    /// y no sólo el del usuario (`--user`). Por omisión no: los logs de sistema
+    /// pueden traer datos de otras sesiones y servicios, así que se habilitan
+    /// aparte. El acceso real al journal de sistema lo da la pertenencia de la
+    /// cuenta al grupo `systemd-journal`; esto es el consentimiento del panel.
+    pub logs_allow_system: bool,
+    /// Las unidades de systemd que la habilidad de logs puede consultar (el
+    /// alcance fino de qué servicios se pueden mirar). Por omisión **ninguna
+    /// restricción**: con la lista vacía se puede pedir cualquier unidad; con una
+    /// lista, sólo las que figuran. Es un recorte opcional, no un on/off.
+    pub logs_allowed_units: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -662,7 +678,10 @@ pub fn read_settings() -> Settings {
         || settings.share_contacts_with_remote
         || settings.share_files_with_remote
         || !settings.lince_files_roots.is_empty()
-        || !settings.web_allowed_hosts.is_empty();
+        || !settings.web_allowed_hosts.is_empty()
+        || settings.share_logs_with_remote
+        || settings.logs_allow_system
+        || !settings.logs_allowed_units.is_empty();
     settings.share_memory_with_remote = false;
     settings.share_mail_with_remote = false;
     settings.share_calendar_with_remote = false;
@@ -670,6 +689,9 @@ pub fn read_settings() -> Settings {
     settings.share_files_with_remote = false;
     settings.lince_files_roots = Vec::new();
     settings.web_allowed_hosts = Vec::new();
+    settings.share_logs_with_remote = false;
+    settings.logs_allow_system = false;
+    settings.logs_allowed_units = Vec::new();
     match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
@@ -697,6 +719,9 @@ pub fn read_settings() -> Settings {
             settings.share_files_with_remote = scope.share_files_with_remote;
             settings.lince_files_roots = scope.lince_files_roots;
             settings.web_allowed_hosts = scope.web_allowed_hosts;
+            settings.share_logs_with_remote = scope.share_logs_with_remote;
+            settings.logs_allow_system = scope.logs_allow_system;
+            settings.logs_allowed_units = scope.logs_allowed_units;
         }
         None if conf_had_scope => {
             let destino = scope_path()
@@ -798,6 +823,12 @@ pub struct Scope {
     pub lince_files_roots: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub web_allowed_hosts: Vec<String>,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_logs_with_remote: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub logs_allow_system: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub logs_allowed_units: Vec<String>,
 }
 
 /// Para `skip_serializing_if` de los `bool` de [`Scope`]: un `false` (el valor por
@@ -870,6 +901,22 @@ pub fn write_scope(scope: &Scope) -> Result<(), String> {
     let mut scope = scope.clone();
     scope.lince_files_roots = tidy_list(scope.lince_files_roots);
     scope.web_allowed_hosts = tidy_list(scope.web_allowed_hosts);
+    // Fail-closed para la restricción de unidades. En la habilidad, una lista
+    // vacía significa **sin restricción** (todas las unidades; ver `parse_unit`).
+    // Por eso una lista que venía con entradas pero queda vacía tras recortar
+    // (sólo tenía blancos) NO se guarda: persistirla abriría el acceso a todas las
+    // unidades, lo contrario de lo que se pidió. Se rechaza y queda en pie la
+    // restricción anterior. Vaciar la restricción a propósito se hace mandando una
+    // lista ya vacía, que no entra en este caso.
+    let had_units = !scope.logs_allowed_units.is_empty();
+    scope.logs_allowed_units = tidy_list(scope.logs_allowed_units);
+    if had_units && scope.logs_allowed_units.is_empty() {
+        return Err(
+            "las unidades de logs permitidas quedaron todas en blanco; no se guarda \
+             para no abrir el acceso a todas las unidades"
+                .to_owned(),
+        );
+    }
     let path =
         scope_path().ok_or_else(|| "no se pudo resolver la ruta de scope.json".to_owned())?;
     let json = serde_json::to_vec_pretty(&scope)
@@ -943,6 +990,9 @@ mod tests {
             share_files_with_remote: false,
             lince_files_roots: Vec::new(),
             web_allowed_hosts: Vec::new(),
+            share_logs_with_remote: false,
+            logs_allow_system: false,
+            logs_allowed_units: Vec::new(),
         }
     }
 
@@ -1835,6 +1885,125 @@ mod tests {
             !text.contains("share_mail"),
             "lo apagado no se escribe: {text}"
         );
+    }
+
+    #[test]
+    fn los_campos_de_logs_del_alcance_hacen_ida_y_vuelta_y_recortan_las_unidades() {
+        let root = temp_root();
+        let scope = Scope {
+            share_logs_with_remote: true,
+            logs_allow_system: true,
+            logs_allowed_units: vec![
+                " sshd.service ".into(),
+                "sshd.service".into(),
+                "".into(),
+                "cron.service".into(),
+            ],
+            ..Scope::default()
+        };
+        let read = with_env(Some(&root), None, || {
+            write_scope(&scope).unwrap();
+            read_scope()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            read,
+            Scope {
+                share_logs_with_remote: true,
+                logs_allow_system: true,
+                logs_allowed_units: vec!["sshd.service".into(), "cron.service".into()],
+                ..Scope::default()
+            }
+        );
+    }
+
+    #[test]
+    fn write_scope_rechaza_unidades_de_logs_en_blanco_y_deja_la_restriccion_previa() {
+        let root = temp_root();
+        let previous = Scope {
+            logs_allowed_units: vec!["sshd.service".into()],
+            ..Scope::default()
+        };
+        let blank = Scope {
+            logs_allowed_units: vec!["".into(), "  ".into()],
+            ..Scope::default()
+        };
+        let (result, read) = with_env(Some(&root), None, || {
+            write_scope(&previous).unwrap();
+            (write_scope(&blank), read_scope())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err(), "no debía guardar una lista en blanco");
+        assert_eq!(read.logs_allowed_units, vec!["sshd.service"]);
+    }
+
+    #[test]
+    fn write_scope_acepta_vaciar_a_proposito_las_unidades_de_logs() {
+        let root = temp_root();
+        let previous = Scope {
+            logs_allowed_units: vec!["sshd.service".into()],
+            ..Scope::default()
+        };
+        let (result, read) = with_env(Some(&root), None, || {
+            write_scope(&previous).unwrap();
+            (write_scope(&Scope::default()), read_scope())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(read.logs_allowed_units.is_empty());
+    }
+
+    #[test]
+    fn un_scope_json_sin_los_campos_de_logs_los_deja_apagados_y_vacios() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_mail_with_remote":true}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_mail_with_remote);
+        assert!(!read.share_logs_with_remote);
+        assert!(!read.logs_allow_system);
+        assert!(read.logs_allowed_units.is_empty());
+        assert!(!Scope::default().logs_allow_system);
+    }
+
+    #[test]
+    fn scope_json_aporta_los_campos_de_logs_a_la_configuracion() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_logs_with_remote":true,"logs_allow_system":true,"logs_allowed_units":["a.service"]}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_logs_with_remote && read.logs_allow_system);
+        assert_eq!(read.logs_allowed_units, vec!["a.service"]);
+    }
+
+    #[test]
+    fn un_alcance_de_logs_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"share_logs_with_remote":true,"logs_allow_system":true,"logs_allowed_units":["x.service"]}}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
     }
 
     #[test]

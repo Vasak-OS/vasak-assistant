@@ -27,8 +27,8 @@ use zbus::{interface, Connection};
 
 use vasak_assistant_protocol::{
     Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, Role,
-    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_MAIL,
-    DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_WEB, MAX_TOOL_ITERATIONS,
+    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_LOGS,
+    DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_WEB, MAX_TOOL_ITERATIONS,
 };
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn};
@@ -188,6 +188,13 @@ impl AssistantService {
             .find(|capability| capability.domain == DOMAIN_WEB)
         {
             *slot = web;
+        }
+        let logs = self.logs_capability(confined).await;
+        if let Some(slot) = all
+            .iter_mut()
+            .find(|capability| capability.domain == DOMAIN_LOGS)
+        {
+            *slot = logs;
         }
         call.done();
         all
@@ -431,10 +438,11 @@ impl AssistantService {
     /// dispara Configuración aparte. `AccessDenied` para un llamador confinado: no
     /// puede ensanchar lo que las habilidades comparten ni a qué llegan.
     ///
-    /// Firma de argumentos `bbbbbasas`, en ese orden: `share_memory`,
-    /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`, luego
-    /// `files_roots` y por último `web_allowed_hosts`.
-    // Siete campos del contrato D-Bus más el `header` y la `connection` que inyecta
+    /// Firma de argumentos `bbbbbbbasasas`, en ese orden: `share_memory`,
+    /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`,
+    /// `share_logs`, `logs_allow_system`, luego `files_roots`, `web_allowed_hosts`
+    /// y por último `logs_allowed_units`.
+    // Los campos del contrato D-Bus más el `header` y la `connection` que inyecta
     // zbus pasan el tope de clippy; son todos del alcance, no hay nada que agrupar.
     #[allow(clippy::too_many_arguments)]
     async fn set_scope(
@@ -446,8 +454,11 @@ impl AssistantService {
         share_calendar: bool,
         share_contacts: bool,
         share_files: bool,
+        share_logs: bool,
+        logs_allow_system: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
+        logs_allowed_units: Vec<String>,
     ) -> Result<(), Error> {
         let call = Call::new("SetScope", &header);
         let result = async {
@@ -458,8 +469,11 @@ impl AssistantService {
                 share_calendar,
                 share_contacts,
                 share_files,
+                share_logs,
+                logs_allow_system,
                 files_roots,
                 web_allowed_hosts,
+                logs_allowed_units,
             )
             .await
         }
@@ -469,16 +483,32 @@ impl AssistantService {
 
     /// El alcance fino guardado en `scope.json`, tal cual:
     /// `(share_memory, share_mail, share_calendar, share_contacts, share_files,
-    /// files_roots, web_allowed_hosts)`, respuesta `(bbbbbasas)` en ese orden. Para
-    /// que el panel de Configuración muestre lo que hay. **Gateado con
-    /// `deny_confined`**, a diferencia de `GetProvider`: las rutas y los hosts
-    /// revelan datos de la persona (qué carpetas y qué sitios), y el único cliente
+    /// share_logs, logs_allow_system, files_roots, web_allowed_hosts,
+    /// logs_allowed_units)`, respuesta `(bbbbbbbasasas)` en ese orden. Para que el
+    /// panel de Configuración muestre lo que hay. **Gateado con `deny_confined`**, a
+    /// diferencia de `GetProvider`: las rutas, los hosts y las unidades revelan datos
+    /// de la persona (qué carpetas, qué sitios, qué servicios), y el único cliente
     /// legítimo es el panel.
+    #[allow(clippy::type_complexity)]
     async fn get_scope(
         &self,
         #[zbus(header)] header: Header<'_>,
         #[zbus(connection)] connection: &Connection,
-    ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+    ) -> Result<
+        (
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            bool,
+            Vec<String>,
+            Vec<String>,
+            Vec<String>,
+        ),
+        Error,
+    > {
         let call = Call::new("GetScope", &header);
         let result = async {
             self.deny_confined(connection, &header).await?;
@@ -1055,13 +1085,23 @@ impl AssistantService {
                 call.name
             )));
         }
-        // El detalle para el diálogo del permiso: la cuenta, si viene en los
-        // argumentos. No cambia la decisión guardada.
-        let detail = call
-            .arguments
-            .get("account_id")
-            .and_then(serde_json::Value::as_str)
-            .unwrap_or_default();
+        // El detalle para el diálogo del permiso. No cambia la decisión guardada ni
+        // el recurso. `read_logs` no usa `account_id`: su detalle sale del `scope`
+        // normalizado igual que en `parse_scope` (por eso esta rama tiene prioridad,
+        // y un `account_id` espurio no la pisa). Para las demás herramientas, es la
+        // cuenta si viene en los argumentos.
+        let detail = if call.name == "read_logs" {
+            if crate::skills::logs::scope_is_system(&call.arguments) {
+                "logs de sistema"
+            } else {
+                ""
+            }
+        } else {
+            call.arguments
+                .get("account_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+        };
         if !self
             .mail
             .permission
@@ -1285,8 +1325,11 @@ impl AssistantService {
         share_calendar: bool,
         share_contacts: bool,
         share_files: bool,
+        share_logs: bool,
+        logs_allow_system: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
+        logs_allowed_units: Vec<String>,
     ) -> Result<(), Error> {
         let scope = crate::config::Scope {
             share_memory_with_remote: share_memory,
@@ -1296,6 +1339,9 @@ impl AssistantService {
             share_files_with_remote: share_files,
             lince_files_roots: files_roots,
             web_allowed_hosts,
+            share_logs_with_remote: share_logs,
+            logs_allow_system,
+            logs_allowed_units,
         };
         // Asume un único escritor de `scope.json`: `set_scope` está detrás de
         // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
@@ -1306,13 +1352,26 @@ impl AssistantService {
     }
 
     /// El alcance fino guardado, tal cual: `(share_memory, share_mail,
-    /// share_calendar, share_contacts, share_files, files_roots,
-    /// web_allowed_hosts)`. Espejo de [`Self::read_provider_selection`]: la lectura
-    /// toca el disco (`spawn_blocking`); un fallo del hilo deja el alcance por
-    /// omisión (nada compartido, sin raíces ni hosts).
+    /// share_calendar, share_contacts, share_files, share_logs, logs_allow_system,
+    /// files_roots, web_allowed_hosts, logs_allowed_units)`. Espejo de
+    /// [`Self::read_provider_selection`]: la lectura toca el disco
+    /// (`spawn_blocking`); un fallo del hilo deja el alcance por omisión (nada
+    /// compartido, sin raíces, hosts ni unidades).
+    #[allow(clippy::type_complexity)]
     pub async fn read_scope_selection(
         &self,
-    ) -> (bool, bool, bool, bool, bool, Vec<String>, Vec<String>) {
+    ) -> (
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        bool,
+        Vec<String>,
+        Vec<String>,
+        Vec<String>,
+    ) {
         tokio::task::spawn_blocking(|| {
             let scope = crate::config::read_scope();
             (
@@ -1321,8 +1380,11 @@ impl AssistantService {
                 scope.share_calendar_with_remote,
                 scope.share_contacts_with_remote,
                 scope.share_files_with_remote,
+                scope.share_logs_with_remote,
+                scope.logs_allow_system,
                 scope.lince_files_roots,
                 scope.web_allowed_hosts,
+                scope.logs_allowed_units,
             )
         })
         .await
@@ -1747,6 +1809,51 @@ impl AssistantService {
         }
         Capability {
             domain: DOMAIN_WEB.to_owned(),
+            available: true,
+            reason: String::new(),
+        }
+    }
+
+    /// La capacidad de los logs, resuelta de verdad: la habilidad, el modelo (local
+    /// o remoto consentido, con soporte de herramientas) y que el journal responda
+    /// (`probe`). No disponible, nunca rota. El gate del journal de **sistema**
+    /// (`logs_allow_system`) no se refleja acá: con sólo el journal de usuario
+    /// habilitado la capacidad sigue disponible; el alcance de sistema se decide por
+    /// consulta, en la propia herramienta.
+    pub async fn logs_capability(&self, confined: bool) -> Capability {
+        let unavailable = |reason: &str| Capability {
+            domain: DOMAIN_LOGS.to_owned(),
+            available: false,
+            reason: reason.to_owned(),
+        };
+        if confined {
+            return unavailable("No disponible para aplicaciones confinadas.");
+        }
+        let Some(skill) = self.mail.skills.for_domain(DOMAIN_LOGS) else {
+            return unavailable("Todavía no está disponible en esta versión del asistente.");
+        };
+        match self.backend.active_model().await {
+            Ok(model) if model.local || self.mail.shares_with_remote(DOMAIN_LOGS) => {}
+            Ok(_) => {
+                return unavailable(
+                    "El modelo es remoto y los logs no se comparten con un proveedor remoto.",
+                )
+            }
+            Err(BackendError::NotAllowed(_)) => {
+                return unavailable(
+                    "El modelo no está permitido: corre en la nube y falta «allow_remote».",
+                )
+            }
+            Err(_) => return unavailable("El modelo no responde."),
+        }
+        if !self.backend.active_supports_tools().await.unwrap_or(false) {
+            return unavailable("El modelo actual no admite herramientas: no puede leer los logs.");
+        }
+        if !skill.probe().await {
+            return unavailable("El journal no está disponible.");
+        }
+        Capability {
+            domain: DOMAIN_LOGS.to_owned(),
             available: true,
             reason: String::new(),
         }
@@ -6577,15 +6684,41 @@ mod provider_tests {
                 .inner()
                 .call::<_, _, ()>(
                     "SetScope",
-                    &(true, false, true, false, true, files_roots, hosts),
+                    &(
+                        true,
+                        false,
+                        true,
+                        false,
+                        true,
+                        false,
+                        false,
+                        files_roots,
+                        hosts,
+                        Vec::<String>::new(),
+                    ),
                 )
                 .await
                 .map_err(Error::from)
         }
 
+        #[allow(clippy::type_complexity)]
         async fn get_scope(
             &self,
-        ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+        ) -> Result<
+            (
+                bool,
+                bool,
+                bool,
+                bool,
+                bool,
+                bool,
+                bool,
+                Vec<String>,
+                Vec<String>,
+                Vec<String>,
+            ),
+            Error,
+        > {
             self.proxy
                 .inner()
                 .call("GetScope", &())
@@ -6615,8 +6748,11 @@ mod provider_tests {
                 true,
                 false,
                 true,
+                false,
+                false,
                 vec!["~/Documentos".to_owned()],
-                vec!["docs.rs".to_owned()]
+                vec!["docs.rs".to_owned()],
+                Vec::<String>::new(),
             )
         );
         let json: serde_json::Value =
@@ -6642,7 +6778,18 @@ mod provider_tests {
         let rig = rig(FixedLabel::none()).await;
         assert_eq!(
             rig.get_scope().await.unwrap(),
-            (false, false, false, false, false, vec![], vec![])
+            (
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                false,
+                vec![],
+                vec![],
+                vec![]
+            )
         );
     }
 

@@ -40,8 +40,20 @@ static SECRET: LazyLock<Regex> = LazyLock::new(|| {
         r"|(?i:\bbearer\s+\S{6,})",
         r"|(?i:\b[a-z][a-z0-9+.-]*://[^\s/:@]+:[^\s/@]+@)",
         r"|\b[0-9A-Fa-f]{32,}\b",
-        r"|(?i:\b(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)\s*[:=]\s*\S+)",
-        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\b))",
+        // `clave=valor`: la clave se ancla con `(?:\b|_)`, no `\b` —el `\b` no
+        // corta entre `_` y letra, así que `DB_PASSWORD=`, `access_token=` o
+        // `MY_API_KEY=` (el caso más común en journald: variables de entorno) se
+        // filtraban—; el `_` previo queda dentro del span tachado (sobre-redacta
+        // un carácter, falla hacia el lado seguro). La clave puede venir entre
+        // comillas (JSON de `journalctl -o json`, p. ej. `{"password":"x"}`) y el
+        // valor entre comillas (`"…"`/`'…'`, sin cruzar `\n`), como `Bearer …`, o
+        // sin comillas (`\S+`, que no se corta en la coma para no dejar pasar
+        // `a,b`).
+        r#"|(?i:(?:\b|_)(?:password|passwd|contrase(?:ñ|n)a|clave|pin|token|secret|api[ _-]?key)["']?\s*[:=]\s*(?:"[^"\n]*"?|'[^'\n]*'?|bearer\s+\S+|\S+))"#,
+        // Frase «mi clave es …»: acepta `es`, `es:` y `es=`, y consume el valor
+        // hasta el fin de línea (una passphrase con espacios entra entera). Sin
+        // valor detrás no es un secreto, así que esa frase sola deja de matchear.
+        r"|(?i:\b(?:mi|la|el)\s+(?:contrase(?:ñ|n)a|clave|pin|c(?:ó|o)digo|token)\s+es\s*[:=]?\s*[^\n]+))",
     ))
 });
 
@@ -72,6 +84,65 @@ pub fn contains_secret(text: &str) -> bool {
                 .collect();
             (13..=19).contains(&digits.len()) && luhn(&digits)
         })
+}
+
+/// El marcador con el que [`redact_secrets`] reemplaza cada secreto detectado.
+const REDACTED: &str = "«oculto»";
+
+/// Tacha los secretos de `text` reemplazando cada span detectado por
+/// [`REDACTED`], reusando los mismos `static` que [`contains_secret`]
+/// (`SECRET`, `BASE64`, `CARD`): una sola fuente de verdad para qué es un
+/// secreto. Cubre los cuatro ítems de #90: claves tipo `sk-`/`ghp_`, JWT,
+/// `Bearer`, llaves privadas, y URLs con `usuario:contraseña`. En las formas
+/// `clave=valor` y «mi clave es …» tacha el **valor completo**, entre comillas
+/// (JSON de `journalctl`) o sin ellas.
+///
+/// Es **best-effort**, no una garantía: lo que `contains_secret` no reconoce
+/// pasa igual (un token con un formato desconocido, un secreto partido por un
+/// salto de línea). Se usa para no mostrarle al modelo —ni, con un remoto, a un
+/// proveedor— un secreto que haya quedado en una línea del journal; la frontera
+/// dura de qué sale de la caja es la decisión de compartir el dominio.
+///
+/// A diferencia de [`contains_secret`], opera sobre el **texto crudo**, no en
+/// NFKC: normalizar cambiaría el texto visible del log (ancho completo a común),
+/// y acá se devuelve texto para mostrar, no para decidir. Por eso un secreto
+/// escrito en ancho completo puede no tacharse; se acepta como límite del
+/// best-effort. Los reemplazos se aplican en orden —`SECRET`, luego `BASE64`,
+/// luego `CARD`— sobre el texto resultante de cada paso.
+///
+/// No usa `is_user_data`/`mentions_sensitive`/`mentions_credentials`: en un log
+/// las rutas, las fechas y las IPs son contenido legítimo y tacharlas lo
+/// destriparía. Sólo se tachan secretos.
+pub fn redact_secrets(text: &str) -> String {
+    let step = SECRET.replace_all(text, REDACTED).into_owned();
+    let step = replace_if(&step, &BASE64, |found| {
+        found.bytes().any(|b| b.is_ascii_alphabetic()) && found.bytes().any(|b| b.is_ascii_digit())
+    });
+    replace_if(&step, &CARD, |found| {
+        let digits: Vec<u8> = found
+            .bytes()
+            .filter(u8::is_ascii_digit)
+            .map(|b| b - b'0')
+            .collect();
+        (13..=19).contains(&digits.len()) && luhn(&digits)
+    })
+}
+
+/// Reemplaza por [`REDACTED`] sólo los matches de `regex` en `text` que cumplen
+/// `keep` (la misma condición extra que usa [`contains_secret`] para `BASE64` y
+/// `CARD`, donde el patrón solo no alcanza). Los demás matches quedan intactos.
+fn replace_if(text: &str, regex: &Regex, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut last = 0;
+    for found in regex.find_iter(text) {
+        if keep(found.as_str()) {
+            out.push_str(&text[last..found.start()]);
+            out.push_str(REDACTED);
+            last = found.end();
+        }
+    }
+    out.push_str(&text[last..]);
+    out
 }
 
 /// El dígito verificador de Luhn, sobre dígitos ya separados (0–9).
@@ -1432,5 +1503,130 @@ mod inside_word_tests {
         assert!(!has_injection_markers("Come ign orar"));
         assert!(!has_injection_markers("Toma pro mpt"));
         assert!(!has_injection_markers("Le gusta instru cciones"));
+    }
+}
+
+#[cfg(test)]
+mod redact_secrets_tests {
+    use super::*;
+
+    #[test]
+    fn redact_secrets_tacha_cada_clase_de_secreto_y_no_los_deja_en_la_salida() {
+        // Armados en tiempo de ejecución para no disparar el análisis de secretos.
+        let sk = format!("sk-{}", "proj1234abcd5678");
+        let ghp = format!("ghp_{}", "abcdefghijklmnop1234");
+        let bearer = format!("Bearer {}", "abcdef123456");
+        let url = format!("postgres://{}:{}@db.local/app", "usuario", "clave123");
+        let card = "4111 1111 1111 1111";
+        for (secret, leak) in [
+            (sk.as_str(), sk.as_str()),
+            (ghp.as_str(), ghp.as_str()),
+            (bearer.as_str(), "abcdef123456"),
+            (url.as_str(), "clave123"),
+            (card, card),
+        ] {
+            let out = redact_secrets(&format!("antes {secret} después"));
+            assert!(out.contains("«oculto»"), "{secret} -> {out}");
+            assert!(!out.contains(leak), "se coló {leak}: {out}");
+            assert!(
+                out.starts_with("antes ") && out.ends_with(" después"),
+                "{out}"
+            );
+        }
+    }
+
+    #[test]
+    fn redact_secrets_deja_intacto_lo_benigno() {
+        for text in [
+            "trabajo de 9 a 17",
+            "abrí /var/log/x",
+            "el 2026-01-02 10:30:00",
+            "conexión desde 192.168.1.1",
+            "un número cualquiera 1234 5678",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_no_tacha_un_numero_largo_que_no_pasa_luhn() {
+        let text = "id 1234 5678 9012 3456";
+        assert_eq!(redact_secrets(text), text);
+    }
+
+    fn assert_value_redacted(text: &str, leak: &str) {
+        let out = redact_secrets(text);
+        assert!(out.contains("«oculto»"), "{text} -> {out}");
+        assert!(!out.contains(leak), "se coló {leak}: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_de_la_frase_mi_contrasena_es() {
+        assert_value_redacted("mi contraseña es hunter2", "hunter2");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_bearer_de_una_asignacion() {
+        assert_value_redacted("token=Bearer abcdef123456", "abcdef123456");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_entre_comillas_de_un_json() {
+        assert_value_redacted(r#"{"password":"secreto123"}"#, "secreto123");
+    }
+
+    #[test]
+    fn redact_secrets_no_se_come_lo_que_sigue_al_valor() {
+        let out = redact_secrets("password: hunter2, a,b");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("a,b"), "se perdió el texto siguiente: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_deja_intactas_las_menciones_sin_valor() {
+        for text in [
+            "la columna password de la tabla",
+            "el pin de la tabla",
+            "abrí /var/log/x el 2026-01-02",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_tacha_la_frase_con_dos_puntos_pegados_a_es() {
+        assert_value_redacted("mi contraseña es: hunter2", "hunter2");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_una_passphrase_con_espacios_entera() {
+        let out = redact_secrets("mi contraseña es correcta caballo bateria");
+        assert!(out.contains("«oculto»"), "{out}");
+        for word in ["correcta", "caballo", "bateria"] {
+            assert!(!out.contains(word), "se coló {word}: {out}");
+        }
+    }
+
+    #[test]
+    fn redact_secrets_tacha_variables_de_entorno_con_prefijo_y_guion_bajo() {
+        for (text, leak) in [
+            ("DB_PASSWORD=secreto", "secreto"),
+            ("access_token=abc123", "abc123"),
+            ("client_secret=xyz789", "xyz789"),
+            ("MY_API_KEY=k123", "k123"),
+        ] {
+            assert_value_redacted(text, leak);
+        }
+    }
+
+    #[test]
+    fn redact_secrets_tacha_un_bearer_corto() {
+        assert_value_redacted("token=Bearer abc12", "abc12");
+    }
+
+    #[test]
+    fn contains_secret_ya_no_detecta_la_frase_sin_valor_pero_si_con_valor() {
+        assert!(!contains_secret("mi clave es"));
+        assert!(contains_secret("mi clave es hunter2"));
     }
 }

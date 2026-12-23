@@ -2,6 +2,33 @@
 
 Todas las novedades de este repositorio, por paquete.
 
+## vasak-assistant 0.3.50
+
+Lince aprende a leer los logs del sistema (journald) para ayudar a diagnosticar un
+problema (#90). Nueva habilidad `logs`, con el dominio `logs` en el contrato.
+
+- **`protocol`** — se suma `DOMAIN_LOGS` a la lista de dominios (antes de
+  `remote_backends`, que sigue último).
+- **`daemon`** — habilidad `logs` con la herramienta `read_logs`: lee el journal
+  corriendo `journalctl` como proceso hijo (nunca `libsystemd`), con el mismo patrón
+  endurecido del token del broker (`env_clear`, `PATH` acotado, binario por ruta
+  absoluta, plazo corto, `kill_on_drop`, sin registrar la salida del hijo). Devuelve
+  sólo campos curados (hora, prioridad, unidad, mensaje); la salida `-o json` se
+  parsea por línea. Dos alcances: el journal del usuario (por omisión) y el del
+  sistema (`scope=system`), que pide `logs_allow_system` y el grupo `systemd-journal`;
+  sin acceso se ve «no disponible», nunca roto. Cada argumento del modelo se valida o
+  se recorta antes de llegar a `journalctl` (unidad por charset y allowlist, `since`
+  sólo relativo y acotado a 7 días, prioridad y líneas con tope), con topes duros de
+  líneas, ventana y bytes; al mensaje se le tachan los secretos (best-effort,
+  reusando los patrones de la memoria). Al recortar se conservan las entradas más
+  nuevas.
+- **`ipc`** — el alcance suma `share_logs_with_remote`, `logs_allow_system` y
+  `logs_allowed_units` a `scope.json` (y a `Settings`/`Scope`).
+- **`daemon`** — `SetScope`/`GetScope` crecen a diez campos
+  (`bbbbbbbasasas`): los siete `share_*`/`logs_allow_system` y las tres listas
+  (`files_roots`, `web_allowed_hosts`, `logs_allowed_units`). **Cambio incompatible**
+  de la firma D-Bus: el panel de Configuración se actualiza aparte.
+
 ## vasak-assistant 0.3.44
 
 El alcance fino del asistente —qué datos se comparten con un modelo remoto y a qué
