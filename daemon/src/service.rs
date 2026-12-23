@@ -423,6 +423,71 @@ impl AssistantService {
         call.finish(Ok(result))
     }
 
+    /// Fija el alcance fino (`scope.json`): qué datos se comparten con un remoto
+    /// (`share_*`) y el alcance de las habilidades (`files_roots`,
+    /// `web_allowed_hosts`). Las dos listas se recortan y deduplican al guardar;
+    /// las rutas y los hosts no se validan acá (eso es de `FilesSkill` y del
+    /// broker). **Sólo escribe**: el cambio pide reiniciar el servicio, que
+    /// dispara Configuración aparte. `AccessDenied` para un llamador confinado: no
+    /// puede ensanchar lo que las habilidades comparten ni a qué llegan.
+    ///
+    /// Firma de argumentos `bbbbbasas`, en ese orden: `share_memory`,
+    /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`, luego
+    /// `files_roots` y por último `web_allowed_hosts`.
+    // Siete campos del contrato D-Bus más el `header` y la `connection` que inyecta
+    // zbus pasan el tope de clippy; son todos del alcance, no hay nada que agrupar.
+    #[allow(clippy::too_many_arguments)]
+    async fn set_scope(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+        share_memory: bool,
+        share_mail: bool,
+        share_calendar: bool,
+        share_contacts: bool,
+        share_files: bool,
+        files_roots: Vec<String>,
+        web_allowed_hosts: Vec<String>,
+    ) -> Result<(), Error> {
+        let call = Call::new("SetScope", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            self.store_scope(
+                share_memory,
+                share_mail,
+                share_calendar,
+                share_contacts,
+                share_files,
+                files_roots,
+                web_allowed_hosts,
+            )
+            .await
+        }
+        .await;
+        call.finish(result)
+    }
+
+    /// El alcance fino guardado en `scope.json`, tal cual:
+    /// `(share_memory, share_mail, share_calendar, share_contacts, share_files,
+    /// files_roots, web_allowed_hosts)`, respuesta `(bbbbbasas)` en ese orden. Para
+    /// que el panel de Configuración muestre lo que hay. **Gateado con
+    /// `deny_confined`**, a diferencia de `GetProvider`: las rutas y los hosts
+    /// revelan datos de la persona (qué carpetas y qué sitios), y el único cliente
+    /// legítimo es el panel.
+    async fn get_scope(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+    ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+        let call = Call::new("GetScope", &header);
+        let result = async {
+            self.deny_confined(connection, &header).await?;
+            Ok(self.read_scope_selection().await)
+        }
+        .await;
+        call.finish(result)
+    }
+
     /// Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible
     /// por `ant`. El login web es de Anthropic, pero la respuesta es independiente del
     /// proveedor configurado: dice si el login web está disponible, no contra qué backend
@@ -1173,6 +1238,63 @@ impl AssistantService {
                 provider.model.unwrap_or_default(),
                 provider.allow_remote,
                 provider.auth_method.as_str().to_owned(),
+            )
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    /// Escribe el alcance fino en `scope.json`. Espejo de [`Self::store_provider`]:
+    /// la escritura toca el disco, así que va por `spawn_blocking`; un fallo del
+    /// hilo o de la escritura es `Unavailable`. No valida las rutas ni los hosts
+    /// (eso es de `FilesSkill` y del broker); `write_scope` sólo recorta y
+    /// deduplica las listas.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn store_scope(
+        &self,
+        share_memory: bool,
+        share_mail: bool,
+        share_calendar: bool,
+        share_contacts: bool,
+        share_files: bool,
+        files_roots: Vec<String>,
+        web_allowed_hosts: Vec<String>,
+    ) -> Result<(), Error> {
+        let scope = crate::config::Scope {
+            share_memory_with_remote: share_memory,
+            share_mail_with_remote: share_mail,
+            share_calendar_with_remote: share_calendar,
+            share_contacts_with_remote: share_contacts,
+            share_files_with_remote: share_files,
+            lince_files_roots: files_roots,
+            web_allowed_hosts,
+        };
+        // Asume un único escritor de `scope.json`: `set_scope` está detrás de
+        // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
+        tokio::task::spawn_blocking(move || crate::config::write_scope(&scope))
+            .await
+            .map_err(|error| Error::Unavailable(format!("no se pudo guardar el alcance: {error}")))?
+            .map_err(Error::Unavailable)
+    }
+
+    /// El alcance fino guardado, tal cual: `(share_memory, share_mail,
+    /// share_calendar, share_contacts, share_files, files_roots,
+    /// web_allowed_hosts)`. Espejo de [`Self::read_provider_selection`]: la lectura
+    /// toca el disco (`spawn_blocking`); un fallo del hilo deja el alcance por
+    /// omisión (nada compartido, sin raíces ni hosts).
+    pub async fn read_scope_selection(
+        &self,
+    ) -> (bool, bool, bool, bool, bool, Vec<String>, Vec<String>) {
+        tokio::task::spawn_blocking(|| {
+            let scope = crate::config::read_scope();
+            (
+                scope.share_memory_with_remote,
+                scope.share_mail_with_remote,
+                scope.share_calendar_with_remote,
+                scope.share_contacts_with_remote,
+                scope.share_files_with_remote,
+                scope.lince_files_roots,
+                scope.web_allowed_hosts,
             )
         })
         .await
@@ -6401,6 +6523,127 @@ mod provider_tests {
             .find(|l| l.contains("la llamada se rechazó") && l.contains("method=\"SetProvider\""))
             .unwrap_or_else(|| panic!("falta la línea de rechazo:\n{text}"));
         assert!(l.contains("error=\"AccessDenied\""), "{l}");
+    }
+
+    // ── SetScope / GetScope: el alcance fino (scope.json) ───────────────────
+
+    impl Rig {
+        async fn set_scope(
+            &self,
+            files_roots: Vec<String>,
+            hosts: Vec<String>,
+        ) -> Result<(), Error> {
+            self.proxy
+                .inner()
+                .call::<_, _, ()>(
+                    "SetScope",
+                    &(true, false, true, false, true, files_roots, hosts),
+                )
+                .await
+                .map_err(Error::from)
+        }
+
+        async fn get_scope(
+            &self,
+        ) -> Result<(bool, bool, bool, bool, bool, Vec<String>, Vec<String>), Error> {
+            self.proxy
+                .inner()
+                .call("GetScope", &())
+                .await
+                .map_err(Error::from)
+        }
+
+        fn scope_file(&self) -> std::path::PathBuf {
+            self.state.path().join("scope.json")
+        }
+    }
+
+    #[tokio::test]
+    async fn lo_que_se_guarda_con_set_scope_lo_devuelve_get_scope_con_las_listas_limpias() {
+        let rig = rig(FixedLabel::none()).await;
+        rig.set_scope(
+            vec![" ~/Documentos ".into(), "~/Documentos".into(), "".into()],
+            vec!["docs.rs".into(), " docs.rs ".into()],
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            rig.get_scope().await.unwrap(),
+            (
+                true,
+                false,
+                true,
+                false,
+                true,
+                vec!["~/Documentos".to_owned()],
+                vec!["docs.rs".to_owned()]
+            )
+        );
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(rig.scope_file()).unwrap()).unwrap();
+        assert_eq!(
+            json,
+            serde_json::json!({
+                "share_memory_with_remote": true,
+                "share_calendar_with_remote": true,
+                "share_files_with_remote": true,
+                "lince_files_roots": ["~/Documentos"],
+                "web_allowed_hosts": ["docs.rs"]
+            })
+        );
+        // Lo que guardó el panel es lo que el demonio lee como configuración.
+        let settings = crate::config::read_settings();
+        assert!(settings.share_memory_with_remote);
+        assert_eq!(settings.web_allowed_hosts, vec!["docs.rs".to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn sin_scope_json_get_scope_devuelve_el_alcance_por_omision() {
+        let rig = rig(FixedLabel::none()).await;
+        assert_eq!(
+            rig.get_scope().await.unwrap(),
+            (false, false, false, false, false, vec![], vec![])
+        );
+    }
+
+    #[tokio::test]
+    async fn un_llamador_confinado_no_puede_fijar_ni_leer_el_alcance() {
+        for (name, label) in [
+            ("confinado", FixedLabel::of(CONFINED)),
+            ("el bus no contesta", FixedLabel::failing()),
+        ] {
+            let rig = rig(label).await;
+            // Con un alcance ya guardado: si la puerta de `GetScope` faltara, el
+            // confinado vería las rutas y los hosts.
+            std::fs::write(
+                rig.scope_file(),
+                r#"{"lince_files_roots":["~/secreto"],"web_allowed_hosts":["privado.example"]}"#,
+            )
+            .unwrap();
+            is_denied(
+                rig.set_scope(vec!["/".into()], vec!["atacante.example".into()])
+                    .await,
+            );
+            is_denied(rig.get_scope().await);
+            assert_eq!(
+                std::fs::read_to_string(rig.scope_file()).unwrap(),
+                r#"{"lince_files_roots":["~/secreto"],"web_allowed_hosts":["privado.example"]}"#,
+                "{name}: no se tocó el alcance guardado"
+            );
+        }
+    }
+
+    /// El broker es el que hace valer `web_allowed_hosts`: tiene que reiniciarse
+    /// con el demonio, o seguiría con el alcance viejo (#67, H1). Es un archivo,
+    /// no código: se guarda con una prueba sobre su texto.
+    #[test]
+    fn el_broker_se_reinicia_junto_con_el_demonio() {
+        let unit = include_str!("../../packaging/vasak-assistant-broker.service");
+        assert!(
+            unit.lines()
+                .any(|line| line.trim() == "PartOf=vasak-assistant.service"),
+            "falta PartOf=vasak-assistant.service:\n{unit}"
+        );
     }
 
     // ── el ayudante de argumentos ───────────────────────────────────────────

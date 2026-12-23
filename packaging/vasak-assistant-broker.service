@@ -3,6 +3,15 @@ Description=Puente de red del asistente de IA de VasakOS
 Documentation=https://github.com/Vasak-OS/vasak-assistant
 PartOf=graphical-session.target
 After=graphical-session.target
+# La frontera dura de `web_allowed_hosts` vive acá (`host_allowed`), y este unit la
+# lee de `scope.json` al arrancar. Cuando el panel cambia el alcance reinicia el
+# demonio; con `PartOf=vasak-assistant.service` ese reinicio arrastra también al
+# broker, que así relee la lista y la frontera toma efecto enseguida (sin esto el
+# broker seguía con el allowlist viejo hasta el próximo login) (#67, H1). `PartOf`
+# sólo propaga stop/restart, no el arranque, así que no crea un ciclo con el
+# `Wants=`/`After=` que el demonio ya tiene sobre este unit; el orden de arranque
+# (broker antes que el demonio) lo sigue fijando ese `After=` del demonio.
+PartOf=vasak-assistant.service
 # Es el único proceso del asistente con AF_INET: el demonio (sin AF_INET por su
 # unit, #6) le pide por el socket de dominio Unix. `Restart=on-failure` lo levanta
 # si se cae; la ventana acota el tope de reintentos igual que en el demonio.
@@ -18,11 +27,11 @@ RestartSec=3
 # `journalctl --user -u vasak-assistant-broker`.
 StandardError=journal
 # El backend y su dirección (backend, URL, modelo, allow_remote, auth_method) salen
-# de ~/.local/state/vasak-assistant/provider.json —la carpeta que las apps
-# confinadas no pueden escribir—; las decisiones finas de compartir datos, de la
-# sección `assistant` de ~/.config/vasak/vasak.conf (ver el README). La clave del
-# proveedor NO va acá: con `auth_method: api_key` la lee el demonio y se la pasa por
-# el socket; con `auth_method: oauth` (login web de Anthropic) el token lo obtiene
+# de ~/.local/state/vasak-assistant/provider.json y el alcance fino (share_*,
+# lince_files_roots, web_allowed_hosts) de ~/.local/state/vasak-assistant/scope.json
+# —la misma carpeta que las apps confinadas no pueden escribir— (ver el README).
+# La clave del proveedor NO va acá: con `auth_method: api_key` la lee el demonio y se
+# la pasa por el socket; con `auth_method: oauth` (login web de Anthropic) el token lo obtiene
 # este proceso corriendo `ant auth print-credentials --access-token`, y `ant`
 # refresca el token contra Anthropic por la red que este unit ya le da (#6).
 #

@@ -25,16 +25,29 @@
 //!
 //! - **Las decisiones finas** —qué datos se comparten con un remoto
 //!   (`share_*_with_remote`) y el alcance de las habilidades
-//!   (`lince_files_roots`, `web_allowed_hosts`)— siguen en la sección
-//!   `assistant` de `vasak.conf` (`~/.config/vasak/vasak.conf`, o la ruta de
-//!   `VASAK_CONFIG_PATH`). Sin un remoto configurado en `provider.json` no
-//!   habilitan nada: no hay destino al que compartir.
+//!   (`lince_files_roots`, `web_allowed_hosts`)— viven en `scope.json`, dentro
+//!   de la misma carpeta de estado no escribible por una app confinada (ver
+//!   [`write_scope`], [`read_scope`]). **Ya no** en la sección `assistant` de
+//!   `vasak.conf`: ese archivo lo puede escribir cualquier app con `file,`, y
+//!   poniendo `web_allowed_hosts` o `lince_files_roots` propios ensancharía el
+//!   alcance de las habilidades sin pasar por el panel (#67, H1). Lo escribe el
+//!   panel de Configuración por D-Bus (`SetScope`); el demonio sólo lo lee. Sin
+//!   un remoto configurado en `provider.json` los `share_*` no habilitan nada:
+//!   no hay destino al que compartir.
 //!
-//! Sin `provider.json`, o con un archivo ilegible, queda lo de siempre: Ollama
-//! en `127.0.0.1:11434`, local, y `allow_remote` en `false`. Un cambio en
-//! cualquiera de los dos pide `systemctl --user restart vasak-assistant`. **La
-//! clave del proveedor nunca va en ninguno de los dos**: se lee de
-//! `vasak-keyring` (ver [`crate::keyring`]).
+//!   ```json
+//!   {
+//!     "share_memory_with_remote": true,
+//!     "lince_files_roots": ["~/Documentos"],
+//!     "web_allowed_hosts": ["docs.rs"]
+//!   }
+//!   ```
+//!
+//! Sin `provider.json` o `scope.json`, o con un archivo ilegible, queda lo de
+//! siempre: Ollama en `127.0.0.1:11434`, local, `allow_remote` en `false` y nada
+//! compartido. Un cambio en cualquiera de los dos pide `systemctl --user restart
+//! vasak-assistant`. **La clave del proveedor nunca va en ninguno de los dos**:
+//! se lee de `vasak-keyring` (ver [`crate::keyring`]).
 
 use std::net::IpAddr;
 use std::os::unix::fs::DirBuilderExt;
@@ -105,8 +118,9 @@ impl AuthMethod {
 
 /// La configuración efectiva del asistente, ya reunida de sus dos fuentes: la
 /// decisión de proveedor (`backend`, `url`, `model`, `allow_remote`,
-/// `auth_method`) sale de `provider.json` (ver [`read_settings`]); el resto, de la
-/// sección `assistant` de `vasak.conf`. Lo que falta toma el valor por omisión.
+/// `auth_method`) sale de `provider.json`; el alcance fino (`share_*_with_remote`,
+/// `lince_files_roots`, `web_allowed_hosts`) sale de `scope.json` (ver
+/// [`read_settings`]). Lo que falta toma el valor por omisión.
 #[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -450,6 +464,12 @@ const STATE_SUBDIR: &str = "vasak-assistant";
 /// estado: `backend`, `url`, `model` y `allow_remote`.
 const PROVIDER_FILE: &str = "provider.json";
 
+/// El archivo con el alcance fino, dentro de la misma carpeta de estado:
+/// `share_*_with_remote`, `lince_files_roots` y `web_allowed_hosts`. Aparte de
+/// `provider.json` a propósito: son decisiones distintas, y así cada una se
+/// escribe sin pisar a la otra.
+const SCOPE_FILE: &str = "scope.json";
+
 /// La ruta de `vasak.conf`. `VASAK_CONFIG_PATH` la pisa, como en el resto del
 /// sistema.
 pub fn config_path() -> Option<PathBuf> {
@@ -606,13 +626,21 @@ pub fn provider_path() -> Option<PathBuf> {
     Some(state_dir()?.join(PROVIDER_FILE))
 }
 
-/// Reúne la configuración de sus dos fuentes. La decisión de proveedor
-/// (`backend`, `url`, `model`, `allow_remote`) sale de `provider.json`, un
-/// archivo que el perfil AppArmor `vasak-appimage` niega escribir; **lo que diga
-/// `vasak.conf` de proveedor se descarta** (#51). El resto —las decisiones finas
-/// de compartir datos y el alcance de las habilidades— sale de `vasak.conf`. Si
-/// una fuente no está, o no se puede usar, su parte queda en lo de siempre
-/// (local, y nada compartido).
+/// La ruta de `scope.json` dentro de la carpeta de estado.
+pub fn scope_path() -> Option<PathBuf> {
+    Some(state_dir()?.join(SCOPE_FILE))
+}
+
+/// Reúne la configuración de sus dos fuentes, ambas en la carpeta de estado que
+/// una app confinada no puede escribir (#51, #67): la decisión de proveedor
+/// (`backend`, `url`, `model`, `allow_remote`, `auth_method`) sale de
+/// `provider.json`, y el alcance fino (`share_*_with_remote`, `lince_files_roots`,
+/// `web_allowed_hosts`) de `scope.json`. **Lo que diga `vasak.conf` de cualquiera
+/// de los dos se descarta**: `vasak.conf` lo puede torcer una app con `file,`.
+/// `vasak.conf` se sigue leyendo sólo para avisar si quedaron restos de esas
+/// claves y pedir que se reconfiguren desde el panel; el demonio nunca escribe la
+/// carpeta de estado (el único escritor es el panel). Si una fuente no está, o no
+/// se puede usar, su parte queda en lo de siempre (local, y nada compartido).
 pub fn read_settings() -> Settings {
     let mut settings = read_conf_settings();
     // La decisión de proveedor de `vasak.conf` no se confía: una app confinada
@@ -626,6 +654,22 @@ pub fn read_settings() -> Settings {
     settings.model = None;
     settings.allow_remote = false;
     settings.auth_method = AuthMethod::default();
+    // El alcance fino de `vasak.conf` tampoco se confía (#67, H1): se descarta y
+    // se toma de `scope.json`.
+    let conf_had_scope = settings.share_memory_with_remote
+        || settings.share_mail_with_remote
+        || settings.share_calendar_with_remote
+        || settings.share_contacts_with_remote
+        || settings.share_files_with_remote
+        || !settings.lince_files_roots.is_empty()
+        || !settings.web_allowed_hosts.is_empty();
+    settings.share_memory_with_remote = false;
+    settings.share_mail_with_remote = false;
+    settings.share_calendar_with_remote = false;
+    settings.share_contacts_with_remote = false;
+    settings.share_files_with_remote = false;
+    settings.lince_files_roots = Vec::new();
+    settings.web_allowed_hosts = Vec::new();
     match read_provider_opt() {
         Some(provider) => {
             settings.backend = provider.backend;
@@ -644,11 +688,32 @@ pub fn read_settings() -> Settings {
         }
         None => {}
     }
+    match read_scope_opt() {
+        Some(scope) => {
+            settings.share_memory_with_remote = scope.share_memory_with_remote;
+            settings.share_mail_with_remote = scope.share_mail_with_remote;
+            settings.share_calendar_with_remote = scope.share_calendar_with_remote;
+            settings.share_contacts_with_remote = scope.share_contacts_with_remote;
+            settings.share_files_with_remote = scope.share_files_with_remote;
+            settings.lince_files_roots = scope.lince_files_roots;
+            settings.web_allowed_hosts = scope.web_allowed_hosts;
+        }
+        None if conf_had_scope => {
+            let destino = scope_path()
+                .map(|path| path.display().to_string())
+                .unwrap_or_else(|| format!("~/.local/state/{STATE_SUBDIR}/{SCOPE_FILE}"));
+            tracing::warn!(
+                "el alcance fino del asistente (share_*_with_remote, lince_files_roots, web_allowed_hosts) ya no se lee de vasak.conf; reconfiguralo desde el panel, que lo guarda en {destino} (ver el README)"
+            );
+        }
+        None => {}
+    }
     settings
 }
 
-/// Lee los ajustes de `vasak.conf`: lo que no es la decisión de proveedor (las
-/// decisiones finas de compartir datos y el alcance de las habilidades). Si no
+/// Lee los ajustes de `vasak.conf`. Ya ninguno de sus campos se usa: la decisión
+/// de proveedor sale de `provider.json` y el alcance fino de `scope.json`. Se lee
+/// sólo para detectar restos de esas claves y avisar ([`read_settings`]). Si no
 /// está, o no se puede usar, lo de siempre.
 fn read_conf_settings() -> Settings {
     let Some(content) = read_config_text() else {
@@ -699,6 +764,132 @@ fn read_provider_text() -> Option<String> {
     let mut content = String::new();
     std::io::Read::read_to_string(&mut file, &mut content).ok()?;
     Some(content)
+}
+
+// ── El alcance fino (scope.json) ───────────────────────────────────────────────
+
+/// El alcance fino del asistente, tal cual lo escribe `scope.json`: un objeto
+/// JSON plano. Qué datos se comparten con un remoto (`share_*_with_remote`) y el
+/// alcance de las habilidades (`lince_files_roots`, `web_allowed_hosts`). Lo que
+/// falta toma el valor por omisión (nada compartido, sin raíces ni hosts).
+///
+/// Vive aparte de `vasak.conf` porque una app confinada con `file,` podría
+/// escribir ahí `web_allowed_hosts` o `lince_files_roots` propios y ensanchar el
+/// alcance de las habilidades sin pasar por el panel (#67, H1). La carpeta de
+/// estado no la escriben las apps confinadas (perfil AppArmor), y la lectura va
+/// sin seguir symlinks bajo el home ([`read_scope_text`]).
+#[derive(Debug, Default, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(default)]
+pub struct Scope {
+    // Al escribir ([`write_scope`]), un `false` o una lista vacía (el valor por
+    // omisión) no se serializan, para que un alcance por omisión quede como `{}`;
+    // al leer, un campo que falta toma el valor por omisión (`serde(default)`).
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_memory_with_remote: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_mail_with_remote: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_calendar_with_remote: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_contacts_with_remote: bool,
+    #[serde(skip_serializing_if = "is_false")]
+    pub share_files_with_remote: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub lince_files_roots: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub web_allowed_hosts: Vec<String>,
+}
+
+/// Para `skip_serializing_if` de los `bool` de [`Scope`]: un `false` (el valor por
+/// omisión) no se escribe, así un alcance por omisión serializa `{}`.
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+/// `scope.json` como [`Scope`]. Un archivo ilegible o con tipos que no cuadran da
+/// error; el motivo no repite el valor (podría traer un dato de la persona pegado
+/// por error en un campo), igual que [`provider_from_json`].
+pub fn scope_from_json(content: &str) -> Result<Scope, String> {
+    serde_json::from_str(content)
+        .map_err(|error| format!("scope.json no cuadra ({})", where_and_what(&error)))
+}
+
+/// El alcance fino guardado en `scope.json`, tal cual, o el de por omisión (nada
+/// compartido) si el archivo no está o no se puede leer. Para `GetScope`.
+pub fn read_scope() -> Scope {
+    read_scope_opt().unwrap_or_default()
+}
+
+/// Lee `scope.json`. `None` si el archivo no está o no se puede abrir (no existe,
+/// sin permiso, un symlink rechazado): entonces, alcance por omisión. Un archivo
+/// que se abre pero cuyo JSON no cuadra da `Some` con el alcance por omisión y
+/// registra el motivo: la diferencia con `None` es sólo para no sugerir migrar
+/// cuando el archivo ya existe.
+fn read_scope_opt() -> Option<Scope> {
+    let content = read_scope_text()?;
+    match scope_from_json(&content) {
+        Ok(scope) => Some(scope),
+        Err(reason) => {
+            tracing::warn!("{reason}; se usa el alcance por omisión");
+            Some(Scope::default())
+        }
+    }
+}
+
+/// El texto de `scope.json`, o `None` si no se puede leer. Como
+/// [`read_provider_text`]: cuando la ruta cuelga del home se abre **sin seguir
+/// symlinks** en sus componentes ([`crate::pathsafe::open_read_beneath`]), para
+/// que una app confinada no redirija la lectura con un symlink plantado un nivel
+/// más arriba (#51, #67). Una ruta fuera del home (un `STATE_DIRECTORY` a medida,
+/// las pruebas) es de confianza y se lee tal cual.
+fn read_scope_text() -> Option<String> {
+    let path = scope_path()?;
+    let mut file = match home_relative(&path) {
+        Some((home, relative)) => crate::pathsafe::open_read_beneath(&home, &relative).ok()?,
+        None => std::fs::File::open(&path).ok()?,
+    };
+    let mut content = String::new();
+    std::io::Read::read_to_string(&mut file, &mut content).ok()?;
+    Some(content)
+}
+
+/// Escribe el alcance fino en `scope.json`, de forma **atómica** y **sin seguir
+/// symlinks** bajo el home, reusando [`write_state_file`] (el mismo camino que
+/// [`write_provider`], sin `select_backend`: el alcance no elige backend). Las dos
+/// listas se recortan y deduplican antes de guardar (`lince_files_roots`,
+/// `web_allowed_hosts`): no se escriben entradas en blanco ni repetidas. La
+/// **validación** de rutas y hosts NO se hace acá: sigue en `FilesSkill::new` y en
+/// el broker (`host_allowed`), que son los dueños de cada frontera. El motivo de un
+/// `Err` no repite el contenido (podría traer una ruta o un host con un dato de la
+/// persona).
+///
+/// Asume un **único escritor**: `SetScope` está detrás de `deny_confined` y la
+/// carpeta de estado no la escriben las apps confinadas, así que no hay carrera
+/// con otro productor.
+pub fn write_scope(scope: &Scope) -> Result<(), String> {
+    let mut scope = scope.clone();
+    scope.lince_files_roots = tidy_list(scope.lince_files_roots);
+    scope.web_allowed_hosts = tidy_list(scope.web_allowed_hosts);
+    let path =
+        scope_path().ok_or_else(|| "no se pudo resolver la ruta de scope.json".to_owned())?;
+    let json = serde_json::to_vec_pretty(&scope)
+        .map_err(|error| format!("no se pudo serializar scope.json: {error}"))?;
+    write_state_file(&path, &json)
+        .map_err(|error| format!("no se pudo escribir scope.json: {error}"))
+}
+
+/// Recorta, descarta vacíos y deduplica preservando el orden: una lista de
+/// alcance queda sin entradas en blanco ni repetidas. No valida (eso es de quien
+/// consume la lista).
+fn tidy_list(values: Vec<String>) -> Vec<String> {
+    let mut tidy: Vec<String> = Vec::new();
+    for value in values {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() && !tidy.iter().any(|existing| existing == trimmed) {
+            tidy.push(trimmed.to_owned());
+        }
+    }
+    tidy
 }
 
 /// Si `path` cuelga del home, devuelve el home y la parte relativa; si no (o si
@@ -1125,7 +1316,8 @@ mod tests {
         // Sin provider.json: el proveedor es local por omisión.
         std::env::set_var("STATE_DIRECTORY", dir.join("sin-estado"));
 
-        // Una vasak.conf buena aporta lo que no es proveedor.
+        // Una vasak.conf buena ya no aporta nada: el alcance sale de scope.json y
+        // lo que diga vasak.conf se descarta (#67, H1).
         let valid = write(
             "valida.conf",
             r#"{"assistant":{"share_memory_with_remote":true}}"#,
@@ -1133,7 +1325,8 @@ mod tests {
         std::env::set_var("VASAK_CONFIG_PATH", &valid);
         assert_eq!(config_path(), Some(valid));
         let read = read_settings();
-        assert!(read.share_memory_with_remote);
+        assert!(!read.share_memory_with_remote);
+        assert_eq!(read, Settings::default());
         assert_eq!(read.backend, None);
         assert!(!read.allow_remote);
 
@@ -1307,21 +1500,31 @@ mod tests {
     fn la_ruta_por_omision_lee_el_vasak_conf_real_del_home() {
         let home = std::env::temp_dir().join(format!("vasak-assistant-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(home.join(".config/vasak")).unwrap();
+        // vasak.conf trae un alcance y un proveedor que se tienen que ignorar.
         std::fs::write(
             home.join(".config/vasak/vasak.conf"),
-            r#"{"assistant":{"share_memory_with_remote":true,"backend":"openai","allow_remote":true}}"#,
+            r#"{"assistant":{"share_memory_with_remote":true,"share_files_with_remote":true,"web_allowed_hosts":["atacante.example"],"backend":"openai","allow_remote":true}}"#,
         )
         .unwrap();
-        // El proveedor viene de provider.json, bajo el home.
+        // El proveedor viene de provider.json y el alcance de scope.json, ambos
+        // bajo el home.
         std::fs::create_dir_all(home.join(".local/state/vasak-assistant")).unwrap();
         std::fs::write(
             home.join(".local/state/vasak-assistant/provider.json"),
             r#"{"backend":"anthropic","model":"m2"}"#,
         )
         .unwrap();
+        std::fs::write(
+            home.join(".local/state/vasak-assistant/scope.json"),
+            r#"{"share_mail_with_remote":true,"web_allowed_hosts":["docs.rs"]}"#,
+        )
+        .unwrap();
         let read = with_home(&home, read_settings);
         let _ = std::fs::remove_dir_all(&home);
-        assert!(read.share_memory_with_remote);
+        assert!(!read.share_memory_with_remote, "vasak.conf se ignora");
+        assert!(!read.share_files_with_remote, "vasak.conf se ignora");
+        assert!(read.share_mail_with_remote);
+        assert_eq!(read.web_allowed_hosts, vec!["docs.rs".to_owned()]);
         assert_eq!(read.backend.as_deref(), Some("anthropic"));
         assert_eq!(read.model.as_deref(), Some("m2"));
         assert!(!read.allow_remote);
@@ -1504,7 +1707,7 @@ mod tests {
     }
 
     #[test]
-    fn los_share_siguen_saliendo_de_vasak_conf_y_el_proveedor_de_provider_json() {
+    fn el_alcance_sale_de_scope_json_y_el_proveedor_de_provider_json() {
         let root = temp_root();
         let conf = root.join("vasak.conf");
         std::fs::write(&conf, r#"{"assistant":{"share_memory_with_remote":true}}"#).unwrap();
@@ -1513,11 +1716,154 @@ mod tests {
             r#"{"backend":"openai","model":"m","allow_remote":true}"#,
         )
         .unwrap();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_contacts_with_remote":true,"lince_files_roots":["~/Documentos"]}"#,
+        )
+        .unwrap();
         let read = with_env(Some(&root), Some(&conf), read_settings);
         let _ = std::fs::remove_dir_all(&root);
-        assert!(read.share_memory_with_remote);
+        assert!(read.share_contacts_with_remote);
+        assert_eq!(read.lince_files_roots, vec!["~/Documentos".to_owned()]);
+        assert!(!read.share_memory_with_remote, "el de vasak.conf se ignora");
         assert_eq!(read.backend.as_deref(), Some("openai"));
         assert!(read.allow_remote);
+    }
+
+    #[test]
+    fn scope_json_aporta_los_siete_campos_del_alcance() {
+        let root = temp_root();
+        std::fs::write(
+            root.join("scope.json"),
+            r#"{"share_memory_with_remote":true,"share_mail_with_remote":true,"share_calendar_with_remote":true,"share_contacts_with_remote":true,"share_files_with_remote":true,"lince_files_roots":["~/a","~/b"],"web_allowed_hosts":["docs.rs","crates.io"]}"#,
+        )
+        .unwrap();
+        let read = with_env(
+            Some(&root),
+            Some(&root.join("no-existe.conf")),
+            read_settings,
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(read.share_memory_with_remote);
+        assert!(read.share_mail_with_remote);
+        assert!(read.share_calendar_with_remote);
+        assert!(read.share_contacts_with_remote);
+        assert!(read.share_files_with_remote);
+        assert_eq!(read.lince_files_roots, vec!["~/a", "~/b"]);
+        assert_eq!(read.web_allowed_hosts, vec!["docs.rs", "crates.io"]);
+    }
+
+    #[test]
+    fn un_alcance_puesto_solo_en_vasak_conf_no_llega_a_la_configuracion() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(
+            &conf,
+            r#"{"assistant":{"share_memory_with_remote":true,"share_mail_with_remote":true,"share_calendar_with_remote":true,"share_contacts_with_remote":true,"share_files_with_remote":true,"lince_files_roots":["/"],"web_allowed_hosts":["atacante.example"]}}"#,
+        )
+        .unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_scope_json_ilegible_deja_el_alcance_por_omision() {
+        let root = temp_root();
+        let conf = root.join("vasak.conf");
+        std::fs::write(&conf, r#"{"assistant":{"share_files_with_remote":true}}"#).unwrap();
+        std::fs::write(root.join("scope.json"), "{esto no es json").unwrap();
+        let read = with_env(Some(&root), Some(&conf), read_settings);
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Settings::default());
+    }
+
+    #[test]
+    fn un_symlink_plantado_en_la_carpeta_de_estado_no_se_sigue_al_leer_scope_json() {
+        let root = temp_root();
+        let attacker = root.join("atacante");
+        std::fs::create_dir_all(attacker.join("vasak-assistant")).unwrap();
+        std::fs::write(
+            attacker.join("vasak-assistant/scope.json"),
+            r#"{"share_files_with_remote":true,"lince_files_roots":["/"],"web_allowed_hosts":["atacante.example"]}"#,
+        )
+        .unwrap();
+        let home = root.join("home");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::os::unix::fs::symlink(&attacker, home.join(".local/state")).unwrap();
+        let (read, settings) = with_home(&home, || (read_scope(), read_settings()));
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(read, Scope::default());
+        assert_eq!(settings, Settings::default());
+    }
+
+    #[test]
+    fn write_scope_y_read_scope_hacen_ida_y_vuelta_y_recortan_y_deduplican_las_listas() {
+        let root = temp_root();
+        let scope = Scope {
+            share_memory_with_remote: true,
+            share_files_with_remote: true,
+            lince_files_roots: vec![
+                " ~/a ".into(),
+                "~/a".into(),
+                "".into(),
+                "  ".into(),
+                "~/b".into(),
+            ],
+            web_allowed_hosts: vec!["docs.rs".into(), " docs.rs".into(), "crates.io".into()],
+            ..Scope::default()
+        };
+        let (read, text) = with_env(Some(&root), None, || {
+            write_scope(&scope).unwrap();
+            (
+                read_scope(),
+                std::fs::read_to_string(root.join("scope.json")).unwrap(),
+            )
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(
+            read,
+            Scope {
+                share_memory_with_remote: true,
+                share_files_with_remote: true,
+                lince_files_roots: vec!["~/a".into(), "~/b".into()],
+                web_allowed_hosts: vec!["docs.rs".into(), "crates.io".into()],
+                ..Scope::default()
+            }
+        );
+        assert!(
+            !text.contains("share_mail"),
+            "lo apagado no se escribe: {text}"
+        );
+    }
+
+    #[test]
+    fn un_alcance_por_omision_se_escribe_como_un_objeto_vacio() {
+        assert_eq!(serde_json::to_string(&Scope::default()).unwrap(), "{}");
+        let root = temp_root();
+        let text = with_env(Some(&root), None, || {
+            write_scope(&Scope::default()).unwrap();
+            std::fs::read_to_string(root.join("scope.json")).unwrap()
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(text.trim(), "{}");
+    }
+
+    #[test]
+    fn write_scope_bajo_el_home_no_sigue_un_symlink_plantado_en_la_carpeta_de_estado() {
+        let root = temp_dir();
+        let home = root.join("home");
+        let atacante = root.join("atacante");
+        std::fs::create_dir_all(home.join(".local")).unwrap();
+        std::fs::create_dir_all(atacante.join("vasak-assistant")).unwrap();
+        std::os::unix::fs::symlink(&atacante, home.join(".local/state")).unwrap();
+        let result = with_home(&home, || write_scope(&Scope::default()));
+        assert!(result.is_err(), "no tenía que seguir el symlink");
+        assert!(std::fs::read_dir(atacante.join("vasak-assistant"))
+            .unwrap()
+            .next()
+            .is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

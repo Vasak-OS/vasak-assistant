@@ -34,10 +34,11 @@ Restart=on-failure
 StandardError=journal
 RestartSec=3
 # El proveedor remoto (backend, URL, modelo, allow_remote) se elige en
-# ~/.local/state/vasak-assistant/provider.json —la carpeta que crea
-# `StateDirectory=`, que las apps confinadas no pueden escribir—; las decisiones
-# finas de compartir datos, en la sección `assistant` de ~/.config/vasak/vasak.conf
-# (ver el README); la clave de un proveedor, en el llavero. Nada de eso va acá.
+# ~/.local/state/vasak-assistant/provider.json y el alcance fino de compartir datos
+# (share_*, lince_files_roots, web_allowed_hosts) en
+# ~/.local/state/vasak-assistant/scope.json —la carpeta que crea `StateDirectory=`,
+# que las apps confinadas no pueden escribir— (ver el README); la clave de un
+# proveedor, en el llavero. Nada de eso va acá.
 #
 # `VASAK_CONFIG_PATH` pisa la ruta de vasak.conf y es un override de confianza
 # (lo fija este unit o las pruebas). La unidad de producción NO lo usa, así que se
