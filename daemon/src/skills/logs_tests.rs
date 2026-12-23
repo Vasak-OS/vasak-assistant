@@ -132,7 +132,7 @@ async fn un_since_mas_atras_del_tope_se_rechaza_y_no_se_lee_el_journal() {
         assert_invalid(run(&s, json!({"since": since})).await);
     }
     assert_eq!(reader.calls(), 0);
-    for since in ["-7d", "-168h", "-10080m", "2026-01-02", "2026-01-02 10:30"] {
+    for since in ["-7d", "-168h", "-10080m"] {
         run(&s, json!({"since": since})).await.unwrap();
         assert_eq!(reader.last_query().since, since);
     }
@@ -142,7 +142,16 @@ async fn un_since_mas_atras_del_tope_se_rechaza_y_no_se_lee_el_journal() {
 async fn un_since_con_forma_libre_se_rechaza() {
     let reader = FakeReader::ok(entry("hola"));
     let s = skill(&reader, false, &[]);
-    for since in ["yesterday", "-1h; rm -rf /", "--output=x", "1h", "-1w"] {
+    // Una fecha absoluta (ISO) también se rechaza: saltearía el tope de 7 días.
+    for since in [
+        "yesterday",
+        "-1h; rm -rf /",
+        "--output=x",
+        "1h",
+        "-1w",
+        "2026-01-02",
+        "2026-01-02 10:30",
+    ] {
         assert_invalid(run(&s, json!({"since": since})).await);
     }
     assert_invalid(run(&s, json!({"since": 5})).await);
@@ -408,20 +417,19 @@ fn la_habilidad_declara_su_dominio_su_permiso_y_una_sola_herramienta() {
     assert_eq!(tools[0].name, "read_logs");
 }
 
-#[tokio::test]
-async fn el_probe_da_verdadero_si_el_lector_responde_y_falso_si_falla() {
-    let ok = skill(&FakeReader::ok(""), false, &[]);
-    assert!(ok.probe().await);
-    for err in [JournalError::Unavailable, JournalError::Failed("x".into())] {
-        let reader = FakeReader::with(Err(err));
-        assert!(!skill(&reader, false, &[]).probe().await);
-    }
-}
+/// `probe` ya no pasa por el lector (no spawnea): sólo mira que el binario de
+/// `journalctl` exista. Se pisa con `VASAK_JOURNALCTL_BIN`, que es del proceso
+/// entero; este candado serializa a quien lo toca.
+static ENV_LOCK: Mutex<()> = Mutex::new(());
 
 #[tokio::test]
-async fn el_probe_pide_cero_lineas_del_journal_de_usuario() {
-    let reader = FakeReader::ok("");
-    assert!(skill(&reader, false, &[]).probe().await);
-    let q = reader.last_query();
-    assert_eq!((q.scope, q.lines), (LogScope::User, 0));
+async fn el_probe_es_verdadero_si_el_binario_de_journalctl_existe_y_falso_si_no() {
+    let _env = ENV_LOCK.lock();
+    let s = skill(&FakeReader::ok(""), false, &[]);
+    // Un binario que seguro existe: el propio ejecutable de prueba.
+    std::env::set_var("VASAK_JOURNALCTL_BIN", std::env::current_exe().unwrap());
+    assert!(s.probe().await);
+    std::env::set_var("VASAK_JOURNALCTL_BIN", "/no/existe/journalctl-de-mentira");
+    assert!(!s.probe().await);
+    std::env::remove_var("VASAK_JOURNALCTL_BIN");
 }

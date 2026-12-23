@@ -3,7 +3,7 @@
 //!
 //! No usa `libsystemd`: corre **`journalctl` como proceso hijo** y parsea su
 //! salida `-o json` línea por línea, con el mismo patrón ya auditado del token
-//! del broker ([`crate::...`] → `broker/src/token.rs`): `env_clear`, `PATH`
+//! del broker (`broker/src/token.rs`): `env_clear`, `PATH`
 //! acotado, binario por **ruta absoluta** (`/usr/bin/journalctl`, nunca por
 //! PATH), un plazo corto, `kill_on_drop`, y **nunca** se registra el stdout ni el
 //! stderr del hijo (sólo el código de salida, por categoría). Así una app
@@ -81,14 +81,13 @@ const SPAWN_TIMEOUT: Duration = Duration::from_secs(5);
 static UNIT_PATTERN: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^[A-Za-z0-9@._][A-Za-z0-9@._-]*$").expect("patrón válido"));
 
-/// Un `since` relativo: `-Nm`, `-Nh` o `-Nd`.
+/// Un `since` relativo: `-Nm`, `-Nh` o `-Nd`. Es la **única** forma aceptada: no
+/// hay forma absoluta (ISO) a propósito, porque una fecha lejana saltearía el
+/// tope duro [`MAX_LOOKBACK_DAYS`] (un tope de seguridad/DoS) y abriría todo el
+/// journal. Con sólo la forma relativa, el tope se hace valer sin sumar un crate
+/// de fechas.
 static RELATIVE_SINCE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"^-(\d+)([mhd])$").expect("patrón válido"));
-
-/// Un `since` absoluto ISO: `AAAA-MM-DD`, con hora opcional `HH:MM[:SS]`.
-static ISO_SINCE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"^\d{4}-\d{2}-\d{2}([ T]\d{2}:\d{2}(:\d{2})?)?$").expect("patrón válido")
-});
 
 /// Qué journal se mira.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -311,29 +310,54 @@ fn parse_scope(args: &Value) -> Result<LogScope, Error> {
     }
 }
 
-/// `unit`: opcional. Vacío o ausente, sin filtro. Si está, tiene que pasar el
-/// charset ([`UNIT_PATTERN`]) y, si hay una lista de unidades permitidas,
-/// pertenecer a ella. Un valor que no es texto es `InvalidArgs`.
+/// `unit`: opcional. Si está, tiene que pasar el charset ([`UNIT_PATTERN`]) y, si
+/// hay una lista de unidades permitidas, pertenecer a ella. Un valor que no es
+/// texto es `InvalidArgs`.
+///
+/// Cuando hay una lista de unidades permitidas (`logs_allowed_units` no vacía), la
+/// unidad es **obligatoria**: sin ella, `journalctl` traería el journal entero,
+/// salteando el recorte. Por eso, lista no vacía y `unit` ausente o vacía →
+/// `InvalidArgs`. Con la lista vacía (sin recorte), `unit` sigue siendo opcional.
 fn parse_unit(args: &Value, allowed: &[String]) -> Result<Option<String>, Error> {
     let raw = match args.get("unit") {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::String(value)) => value.trim().to_owned(),
+        None | Some(Value::Null) => None,
+        Some(Value::String(value)) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
         Some(_) => return Err(Error::InvalidArgs("«unit» no es texto.".into())),
     };
-    if raw.is_empty() {
+    let Some(unit) = raw else {
+        if !allowed.is_empty() {
+            return Err(Error::InvalidArgs(
+                "hay que especificar una de las unidades que se pueden consultar.".into(),
+            ));
+        }
         return Ok(None);
-    }
-    if !UNIT_PATTERN.is_match(&raw) {
+    };
+    if !UNIT_PATTERN.is_match(&unit) {
         return Err(Error::InvalidArgs(
             "«unit» no es un nombre de unidad válido.".into(),
         ));
     }
-    if !allowed.is_empty() && !allowed.iter().any(|u| u == &raw) {
+    if !allowed.is_empty() && !allowed.iter().any(|u| u == &unit) {
         return Err(Error::InvalidArgs(
             "esa unidad no está entre las que se pueden consultar.".into(),
         ));
     }
-    Ok(Some(raw))
+    Ok(Some(unit))
+}
+
+/// Un argumento numérico como entero, tolerando que el modelo mande un flotante
+/// entero (`50.0`): se redondea. `None` si no es número.
+fn as_int(value: &Value) -> Option<i64> {
+    value
+        .as_i64()
+        .or_else(|| value.as_f64().map(|f| f.round() as i64))
 }
 
 /// `priority`: opcional, recortada a 0..=7. Un valor que no es número es
@@ -342,18 +366,17 @@ fn parse_priority(args: &Value) -> Result<Option<u8>, Error> {
     match args.get("priority") {
         None | Some(Value::Null) => Ok(None),
         Some(value) => {
-            let number = value
-                .as_i64()
+            let number = as_int(value)
                 .ok_or_else(|| Error::InvalidArgs("«priority» no es un número.".into()))?;
             Ok(Some(number.clamp(0, 7) as u8))
         }
     }
 }
 
-/// `since`: opcional, por omisión [`DEFAULT_SINCE`]. Sólo una forma relativa
-/// acotada (`-Nm`/`-Nh`/`-Nd`, dentro de [`MAX_LOOKBACK_DAYS`]) o una fecha ISO;
-/// cualquier otra cosa es `InvalidArgs`, para no pasarle a `journalctl` una
-/// cadena libre.
+/// `since`: opcional, por omisión [`DEFAULT_SINCE`]. **Sólo** una forma relativa
+/// acotada (`-Nm`/`-Nh`/`-Nd`, dentro de [`MAX_LOOKBACK_DAYS`]); cualquier otra
+/// cosa es `InvalidArgs`. No se acepta una fecha absoluta (ISO): saltearía el tope
+/// duro de cuánto se mira hacia atrás (ver [`RELATIVE_SINCE`]).
 fn parse_since(args: &Value) -> Result<String, Error> {
     let raw = match args.get("since") {
         None | Some(Value::Null) => return Ok(DEFAULT_SINCE.into()),
@@ -365,29 +388,26 @@ fn parse_since(args: &Value) -> Result<String, Error> {
     }
     let invalid = || {
         Error::InvalidArgs(
-            "«since» no es válido: usá una forma relativa como «-1h», «-30m» o «-2d», o una fecha «AAAA-MM-DD [HH:MM]»."
+            "«since» no es válido: usá una forma relativa como «-1h», «-30m» o «-2d» (hasta 7 días)."
                 .into(),
         )
     };
-    if let Some(caps) = RELATIVE_SINCE.captures(&raw) {
-        let amount: u64 = caps[1].parse().map_err(|_| invalid())?;
-        let max = match &caps[2] {
-            "m" => MAX_LOOKBACK_MINUTES,
-            "h" => MAX_LOOKBACK_HOURS,
-            "d" => MAX_LOOKBACK_DAYS,
-            _ => return Err(invalid()),
-        };
-        if amount > max {
-            return Err(Error::InvalidArgs(format!(
-                "«since» mira demasiado atrás: el tope es {MAX_LOOKBACK_DAYS} días."
-            )));
-        }
-        return Ok(raw);
+    let Some(caps) = RELATIVE_SINCE.captures(&raw) else {
+        return Err(invalid());
+    };
+    let amount: u64 = caps[1].parse().map_err(|_| invalid())?;
+    let max = match &caps[2] {
+        "m" => MAX_LOOKBACK_MINUTES,
+        "h" => MAX_LOOKBACK_HOURS,
+        "d" => MAX_LOOKBACK_DAYS,
+        _ => return Err(invalid()),
+    };
+    if amount > max {
+        return Err(Error::InvalidArgs(format!(
+            "«since» mira demasiado atrás: el tope es {MAX_LOOKBACK_DAYS} días."
+        )));
     }
-    if ISO_SINCE.is_match(&raw) {
-        return Ok(raw);
-    }
-    Err(invalid())
+    Ok(raw)
 }
 
 /// `lines`: opcional, por omisión [`DEFAULT_LINES`], recortada a 1..=[`MAX_LINES`].
@@ -396,8 +416,7 @@ fn parse_lines(args: &Value) -> Result<usize, Error> {
     match args.get("lines") {
         None | Some(Value::Null) => Ok(DEFAULT_LINES),
         Some(value) => {
-            let number = value
-                .as_i64()
+            let number = as_int(value)
                 .ok_or_else(|| Error::InvalidArgs("«lines» no es un número.".into()))?;
             Ok(number.clamp(1, MAX_LINES as i64) as usize)
         }
@@ -406,32 +425,41 @@ fn parse_lines(args: &Value) -> Result<usize, Error> {
 
 /// Parsea el stdout `-o json` línea por línea y arma las entradas curadas. Cada
 /// línea se parsea con `serde_json`; una que no parsea se ignora (resistente a
-/// inyección de delimitadores falsos). Acumula hasta [`MAX_OUTPUT_BYTES`] sobre
-/// el JSON ensamblado; al pasarlo corta y marca `truncated`.
+/// inyección de delimitadores falsos).
+///
+/// `journalctl -n` devuelve las **últimas** entradas, en orden cronológico (la
+/// más nueva al final). Los dos recortes —por `max_lines` y por
+/// [`MAX_OUTPUT_BYTES`]— **conservan las más nuevas** (las que importan para
+/// diagnosticar), descartando desde el principio, y se devuelven en orden
+/// cronológico. Al recortar se marca `truncated`.
 fn parse_entries(raw: &str, max_lines: usize) -> (Vec<Value>, bool) {
-    let mut entries: Vec<Value> = Vec::new();
-    let mut bytes = 0usize;
+    let mut all: Vec<Value> = raw
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .map(|value| curated_entry(&value))
+        .collect();
     let mut truncated = false;
-    for line in raw.lines() {
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(value) = serde_json::from_str::<Value>(line) else {
-            continue;
-        };
-        let entry = curated_entry(&value);
-        let size = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+    // Recorte por líneas: `journalctl -n` ya acota, pero este es un segundo
+    // cinturón. Se queda con las últimas `max_lines` (las más nuevas).
+    if all.len() > max_lines {
+        all = all.split_off(all.len() - max_lines);
+        truncated = true;
+    }
+    // Recorte por bytes: se cuentan desde el final (las más nuevas) y se queda con
+    // las que entran en el tope, sin perder las recientes.
+    let mut bytes = 0usize;
+    let mut kept = 0usize;
+    for entry in all.iter().rev() {
+        let size = serde_json::to_string(entry).map(|s| s.len()).unwrap_or(0);
         if bytes + size > MAX_OUTPUT_BYTES {
             truncated = true;
             break;
         }
         bytes += size;
-        entries.push(entry);
-        // `journalctl -n` ya acota a `max_lines`; este corte es un segundo cinturón.
-        if entries.len() >= max_lines {
-            break;
-        }
+        kept += 1;
     }
+    let entries = all.split_off(all.len() - kept);
     (entries, truncated)
 }
 
@@ -464,12 +492,24 @@ fn field_str(value: Option<&Value>) -> Option<String> {
     }
 }
 
-/// El `MESSAGE` como texto. En `-o json` puede ser una cadena o, si no es UTF-8,
-/// un arreglo de bytes; acá sólo se maneja la cadena. Un `MESSAGE` que no es
-/// cadena (arreglo o ausente) se representa como vacío.
+/// El `MESSAGE` como texto. En `-o json`, `journalctl` emite el mensaje como
+/// cadena cuando es UTF-8 y como **arreglo de enteros (bytes)** cuando trae bytes
+/// que no lo son —muy común, por ejemplo con secuencias ANSI de color—. Se manejan
+/// los dos: el arreglo se decodifica con `String::from_utf8_lossy` (los bytes
+/// inválidos quedan como el carácter de reemplazo), así esas entradas no salen
+/// vacías. Un `MESSAGE` ausente o de otra forma se representa como vacío.
 fn message_text(value: Option<&Value>) -> String {
     match value {
         Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(items)) => {
+            let bytes: Vec<u8> = items
+                .iter()
+                .filter_map(serde_json::Value::as_u64)
+                .filter(|byte| *byte <= 255)
+                .map(|byte| byte as u8)
+                .collect();
+            String::from_utf8_lossy(&bytes).into_owned()
+        }
         _ => String::new(),
     }
 }
@@ -496,7 +536,7 @@ impl Skill for LogsSkill {
                 "properties": {
                     "unit": {"type": "string", "description": "La unidad de systemd a filtrar (p. ej. «NetworkManager.service»). Opcional."},
                     "priority": {"type": "integer", "description": "Prioridad máxima, de 0 (emergencia) a 7 (debug). Opcional."},
-                    "since": {"type": "string", "description": "Desde cuándo: forma relativa «-1h», «-30m», «-2d» (hasta 7 días), o una fecha «AAAA-MM-DD [HH:MM]». Por omisión la última hora."},
+                    "since": {"type": "string", "description": "Desde cuándo, sólo en forma relativa: «-1h», «-30m», «-2d» (hasta 7 días). Por omisión la última hora."},
                     "lines": {"type": "integer", "description": "Cuántas entradas traer (hasta 500). Por omisión 100."},
                     "scope": {"type": "string", "description": "«user» (por omisión) para los logs de la sesión, o «system» para los del sistema."}
                 },
@@ -522,20 +562,13 @@ impl Skill for LogsSkill {
     }
 
     fn probe(&self) -> BoxFuture<'_, bool> {
-        // Barato: una lectura del journal de usuario sin líneas (`-n 0`). Si el
-        // lector responde, el journal está en pie; ante cualquier error, no
-        // disponible. Va por el lector inyectado para que las pruebas lo
-        // controlen; el lector real spawnea `journalctl --user -o json -n 0`.
-        Box::pin(async move {
-            let probe = LogQuery {
-                scope: LogScope::User,
-                unit: None,
-                priority: None,
-                since: DEFAULT_SINCE.into(),
-                lines: 0,
-            };
-            self.reader.read(&probe).await.is_ok()
-        })
+        // Barato y **sin spawnear**: `Capabilities` lo llama por cada consulta, y
+        // los probes de `files`/`web` no hacen E/S pesada; éste tampoco. Sólo
+        // comprueba que el binario de `journalctl` esté presente (una de las
+        // opciones del diseño: «binario presente»). El acceso real al journal, el
+        // gate del journal de sistema y la degradación «no disponible» se resuelven
+        // por consulta, en `read_logs`.
+        Box::pin(async move { std::path::Path::new(&journalctl_bin()).exists() })
     }
 }
 
