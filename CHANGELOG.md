@@ -20,8 +20,13 @@ para ayudar a diagnosticar un problema de rendimiento (#93). Nueva habilidad
   reusando los patrones de secretos de la memoria; nunca `exe`, `environ`, `cwd`, el
   uid ni las conexiones. Topes duros de procesos, interfaces y bytes de salida
   (16 KiB); al recortar se marca `truncated`. Sin batería o sin red, degrada dentro
-  del resultado: «no disponible» nunca roto. La frontera de privacidad la pone el
-  unit (`ProtectProc=invisible`): el demonio sólo ve los procesos de su propio uid.
+  del resultado: «no disponible» nunca roto; cuando un contador o archivo no se
+  puede leer, el campo va `null`, nunca un 0 inventado. La frontera de privacidad la
+  pone el **código**: se descartan los procesos que no son del propio uid del
+  demonio, *fail-closed* (si no se puede saber el dueño del pid, se descarta). El
+  `ProtectProc=invisible` del unit es sólo defensa en profundidad —el *user manager*
+  no lo hace cumplir sin `PrivateUsers=`—. Cada pid se muestrea contra el reúso con
+  su `starttime`.
 - **`ipc`** — el alcance suma `share_status_with_remote` a `scope.json` (y a
   `Settings`/`Scope`).
 - **`daemon`** — `SetScope`/`GetScope` crecen a `bbbbbbbbasasas`: se agrega el bool

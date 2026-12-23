@@ -4,13 +4,17 @@
 //!
 //! No usa `sysinfo` ni ningún servicio: lee **directo** `/proc` y `/sys` con
 //! `std::fs`, igual que el espejo de la habilidad de logs lee el journal. La
-//! frontera de privacidad la pone el unit (`ProtectProc=invisible`): el demonio
-//! ve **sólo los procesos de su propio uid**, así que acá nunca aparecen los de
-//! otras personas. Como `files`, `web` y `logs`, el permiso `status` es
-//! consentimiento y visibilidad, no una frontera; lo que de verdad acota qué sale
-//! son los topes duros de abajo y que de cada proceso se expone sólo la línea de
-//! comandos **redactada y recortada**, nunca `exe`, `environ`, `cwd`, el uid, las
-//! conexiones, la IP ni la MAC.
+//! frontera de privacidad la pone **el código**: se enumeran los pids y se
+//! descartan los que no son del propio uid del demonio (el dueño de
+//! `/proc/<pid>`), *fail-closed* —si no se puede saber el dueño, el pid se
+//! descarta—, así que acá nunca aparecen los procesos de otras personas. El
+//! `ProtectProc=invisible` del unit es defensa en profundidad y nada más: el
+//! *user manager* de systemd no lo hace cumplir sin `PrivateUsers=`, de modo que
+//! no se puede confiar en él como frontera. Como `files`, `web` y `logs`, el
+//! permiso `status` es consentimiento y visibilidad, no una frontera; lo que de
+//! verdad acota qué sale son el filtro por uid, los topes duros de abajo y que de
+//! cada proceso se expone sólo la línea de comandos **redactada y recortada**,
+//! nunca `exe`, `environ`, `cwd`, el uid, las conexiones, la IP ni la MAC.
 //!
 //! # El %CPU
 //!
@@ -23,10 +27,9 @@
 //! muestra `top` por omisión (un proceso que satura un núcleo da ~100 %).
 
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock};
+use std::sync::Arc;
 use std::time::Duration;
 
-use regex::Regex;
 use serde_json::{json, Value};
 
 use super::{tool, Skill, SkillCtx, ToolOutcome, PERMISSION_STATUS};
@@ -69,11 +72,14 @@ const CPU_SAMPLE_WINDOW: Duration = Duration::from_millis(300);
 /// prueba). Cada método devuelve el **contenido crudo**; las funciones puras de
 /// abajo lo parsean.
 ///
-/// El muestreo del %CPU llama a [`SystemSource::read_stat`] y a
-/// [`SystemSource::read_pid_stat`] **dos veces** (una antes de la ventana y otra
-/// después): un `SystemSource` de prueba devuelve la primera muestra en la primera
-/// llamada y la segunda en la siguiente (con un contador interno), y así el delta
-/// —y con él el `%cpu`— queda determinista.
+/// El muestreo del %CPU llama a [`SystemSource::read_stat`] **dos veces** (una
+/// antes de la ventana y otra después) y a [`SystemSource::read_pid_stat`] **dos
+/// veces por pid**, más una **tercera** lectura al leer `comm`/`cmdline` de los N
+/// elegidos (para re-verificar el `starttime` contra el reúso de pid). Un
+/// `SystemSource` de prueba devuelve la primera muestra en la primera llamada y la
+/// segunda en las siguientes (con un contador interno), y así el delta —y con él el
+/// `%cpu`— queda determinista; la tercera lectura de un pid elegido ve la misma
+/// muestra que la segunda, salvo que la prueba quiera simular un reúso.
 pub trait SystemSource: Send + Sync {
     /// `/proc/stat`: la línea `cpu` agregada y las `cpuN` por núcleo.
     fn read_stat(&self) -> Option<String>;
@@ -81,16 +87,24 @@ pub trait SystemSource: Send + Sync {
     fn read_meminfo(&self) -> Option<String>;
     /// `/proc/loadavg`: las tres cargas (1, 5 y 15 minutos).
     fn read_loadavg(&self) -> Option<String>;
-    /// Los pid de los procesos visibles (las entradas numéricas de `/proc`). Con
-    /// `ProtectProc=invisible`, sólo los del uid del demonio.
+    /// Los pid de **todas** las entradas numéricas de `/proc`. El filtro por uid lo
+    /// hace la habilidad con [`SystemSource::own_uid`] y [`SystemSource::pid_uid`],
+    /// no esta lista: no se confía en `ProtectProc` para esconder los de otros.
     fn list_pids(&self) -> Vec<u32>;
-    /// `/proc/<pid>/stat`: los tiempos (utime, stime) y el rss.
+    /// El uid efectivo del propio demonio: el dueño de los procesos que sí se
+    /// informan.
+    fn own_uid(&self) -> u32;
+    /// El uid dueño de `/proc/<pid>` (el dueño del proceso), o `None` si no se puede
+    /// determinar. `None` hace que el pid se descarte (*fail-closed*).
+    fn pid_uid(&self, pid: u32) -> Option<u32>;
+    /// `/proc/<pid>/stat`: los tiempos (utime, stime), el rss y el `starttime`.
     fn read_pid_stat(&self, pid: u32) -> Option<String>;
     /// `/proc/<pid>/comm`: el nombre corto del proceso.
     fn read_pid_comm(&self, pid: u32) -> Option<String>;
-    /// `/proc/<pid>/cmdline`: la línea de comandos (los NUL ya pasados a espacios).
-    /// **Nunca** `exe`, `environ` ni `cwd`.
-    fn read_pid_cmdline(&self, pid: u32) -> Option<String>;
+    /// `/proc/<pid>/cmdline`: los argumentos **crudos**, ya separados por el NUL del
+    /// archivo (sin el NUL final), cada uno un elemento. La redacción es a nivel de
+    /// elemento, así que la fuente no los une. **Nunca** `exe`, `environ` ni `cwd`.
+    fn read_pid_cmdline(&self, pid: u32) -> Option<Vec<String>>;
     /// Las fuentes de energía de `/sys/class/power_supply` (`BAT0`, `AC`, …).
     fn list_power_supply(&self) -> Vec<String>;
     /// Un atributo de una fuente de energía (`type`, `capacity`, `status`).
@@ -147,6 +161,21 @@ impl SystemSource for ProcSource {
             .collect()
     }
 
+    fn own_uid(&self) -> u32 {
+        // SAFETY: `geteuid` no tiene precondiciones, no toca memoria del proceso y no
+        // puede fallar.
+        unsafe { libc::geteuid() }
+    }
+
+    fn pid_uid(&self, pid: u32) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        // El dueño de `/proc/<pid>` es el dueño del proceso. Si no se puede leer
+        // (carrera, permisos), se devuelve `None` y la habilidad descarta el pid.
+        std::fs::metadata(format!("/proc/{pid}"))
+            .ok()
+            .map(|m| m.uid())
+    }
+
     fn read_pid_stat(&self, pid: u32) -> Option<String> {
         std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
     }
@@ -155,21 +184,23 @@ impl SystemSource for ProcSource {
         std::fs::read_to_string(format!("/proc/{pid}/comm")).ok()
     }
 
-    fn read_pid_cmdline(&self, pid: u32) -> Option<String> {
+    fn read_pid_cmdline(&self, pid: u32) -> Option<Vec<String>> {
         use std::io::Read;
         // Se lee con un tope ([`CMDLINE_READ_CAP`]): no se carga entera una línea de
         // comandos gigante sólo para redactarla y recortarla después.
         let file = std::fs::File::open(format!("/proc/{pid}/cmdline")).ok()?;
         let mut raw = Vec::new();
         file.take(CMDLINE_READ_CAP).read_to_end(&mut raw).ok()?;
-        // Los argumentos van separados por NUL, con un NUL final: se pasan a
-        // espacios y se recorta.
-        Some(
-            String::from_utf8_lossy(&raw)
-                .replace('\0', " ")
-                .trim()
-                .to_owned(),
-        )
+        // Los argumentos van separados por NUL, con un NUL final: se parten por NUL y
+        // se descartan los vacíos del final (el que deja el NUL terminador, y uno más
+        // si el tope cortó justo en un NUL). Cada elemento queda crudo para redactarlo
+        // uno por uno.
+        let argv: Vec<String> = String::from_utf8_lossy(&raw)
+            .split('\0')
+            .filter(|arg| !arg.is_empty())
+            .map(str::to_owned)
+            .collect();
+        Some(argv)
     }
 
     fn list_power_supply(&self) -> Vec<String> {
@@ -288,26 +319,34 @@ pub fn parse_cpu_count(stat: &str) -> usize {
     count.max(1)
 }
 
-/// Los tiempos y el rss de un proceso, de `/proc/<pid>/stat`.
+/// Los tiempos, el rss y el `starttime` de un proceso, de `/proc/<pid>/stat`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PidStat {
     /// `utime + stime`, en jiffies.
     pub jiffies: u64,
     /// El rss, en páginas (campo 24).
     pub rss_pages: u64,
+    /// `starttime` (campo 22): los jiffies desde el arranque del sistema en que
+    /// arrancó el proceso. Es la **identidad** del pid entre muestras: si cambia, el
+    /// pid se reusó para otro proceso y la entrada se descarta.
+    pub starttime: u64,
 }
 
 /// Parsea `/proc/<pid>/stat`. El `comm` (campo 2) va entre paréntesis y **puede
 /// traer espacios y paréntesis**, así que se parsea desde el **último** `)`: lo que
 /// sigue son los campos 3 en adelante, separados por espacios. De ahí salen
-/// `utime` (campo 14), `stime` (campo 15) y `rss` (campo 24). `None` si falta el
-/// `)` o los tiempos no se pueden leer.
+/// `utime` (campo 14), `stime` (campo 15), `starttime` (campo 22) y `rss` (campo
+/// 24). `None` si falta el `)` o los tiempos no se pueden leer.
 pub fn parse_pid_stat(stat: &str) -> Option<PidStat> {
     let close = stat.rfind(')')?;
     let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
     // `fields[0]` es el campo 3 (el estado); `fields[i]` es el campo `i + 3`.
     let utime: u64 = fields.get(11)?.parse().ok()?;
     let stime: u64 = fields.get(12)?.parse().ok()?;
+    let starttime: u64 = fields
+        .get(19)
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(0);
     let rss_pages: u64 = fields
         .get(21)
         .and_then(|value| value.parse().ok())
@@ -315,6 +354,7 @@ pub fn parse_pid_stat(stat: &str) -> Option<PidStat> {
     Some(PidStat {
         jiffies: utime + stime,
         rss_pages,
+        starttime,
     })
 }
 
@@ -413,36 +453,96 @@ fn round1(value: f64) -> f64 {
     (value * 10.0).round() / 10.0
 }
 
-/// Las banderas sensibles de una línea de comandos cuyo **valor va separado por
-/// espacio** (o por `=`), más la forma pegada `-p<valor>` de mysql. El grupo 1 es el
-/// límite previo (inicio o espacio), el grupo 2 la bandera con su separador (o `-p`)
-/// y el grupo 3 el valor a tachar.
-///
-/// El límite previo (`^|\s`) es clave: sin él, el `-p` suelto matchearía dentro de
-/// `--port`, `--prefix`, etc. y tacharía un dato que no es secreto. Cada bandera es,
-/// además, un argumento propio (los `NUL` del cmdline ya son espacios), así que
-/// anclar al límite no pierde ninguna. Es sensible a mayúsculas a propósito: `-p` es
-/// la contraseña de mysql, pero `-P` es el puerto.
-static CMDLINE_SECRET_FLAG: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(
-        r"(^|\s)(--(?:password|passwd|pass|token|secret|api-key|apikey|key|access-token|client-secret)[\s=]+|-p)(\S+)",
-    )
-    .expect("patrón válido")
-});
+/// Los términos que marcan una clave o bandera como sensible. Se comparan por
+/// **inclusión** sobre el nombre normalizado (ver [`normalize_key`]), así
+/// `DB_PASSWORD`, `--api-key` o `access_token` caen igual que `password`. Se
+/// equivoca hacia **sobre-redactar**, el lado seguro (igual que el módulo de
+/// filtro): tachar de más no filtra nada, tachar de menos sí.
+const SENSITIVE_TERMS: &[&str] = &[
+    "password",
+    "passwd",
+    "pass",
+    "pwd",
+    "token",
+    "secret",
+    "apikey",
+    "accesstoken",
+    "clientsecret",
+    "key",
+    "clave",
+    "contraseña",
+    "contrasena",
+    "pin",
+];
 
-/// Tacha los secretos de una línea de comandos antes de mostrarla. Dos pasos, en
-/// orden: primero las **banderas sensibles con el valor separado por espacio**
-/// (`--password hunter2`, `--token abcd`, `--api-key sk-…`, el pegado `-phunter2`),
-/// que [`redact_secrets`] no reconoce porque no llevan `=`; luego el
-/// [`redact_secrets`] de la memoria, que cubre `clave=valor`/`clave:valor`, base64 y
-/// tarjetas. Reusa el mismo marcador [`REDACTED`], así la salida queda uniforme.
-/// Esto corre **antes** de [`truncate_bytes`], para que un secreto cortado a la
-/// mitad por el recorte nunca quede visible.
-fn redact_cmdline(cmdline: &str) -> String {
-    let step = CMDLINE_SECRET_FLAG.replace_all(cmdline, |caps: &regex::Captures| {
-        format!("{}{}{REDACTED}", &caps[1], &caps[2])
-    });
-    redact_secrets(&step)
+/// Normaliza el nombre de una clave/bandera para compararlo: le saca los guiones
+/// del principio, lo pasa a minúsculas y le quita `-`, `_` y espacios. Así
+/// `--api-key`, `API_KEY` y `apikey` quedan todos `apikey`.
+fn normalize_key(name: &str) -> String {
+    name.trim_start_matches('-')
+        .to_lowercase()
+        .replace(['-', '_', ' '], "")
+}
+
+/// Si el nombre de una clave o bandera es sensible (contiene alguno de
+/// [`SENSITIVE_TERMS`] ya normalizado).
+fn is_sensitive_name(name: &str) -> bool {
+    let norm = normalize_key(name);
+    !norm.is_empty() && SENSITIVE_TERMS.iter().any(|term| norm.contains(term))
+}
+
+/// Tacha los secretos de una línea de comandos **a nivel de argumento**, antes de
+/// unir con espacios, para que un valor con espacios (`--password "violet meadow"`,
+/// un argumento entero) no deje escapar la segunda palabra. Reglas, por elemento:
+///
+/// - `--clave valor` (bandera sensible suelta): el valor es el **siguiente**
+///   elemento completo, que se reemplaza entero por [`REDACTED`].
+/// - `--clave=valor` y `CLAVE=valor` (clave sensible con `=`): se tacha todo lo que
+///   va después del primer `=`.
+/// - `-p<valor>` pegado (la contraseña de mysql): se tacha el valor pegado y queda
+///   `-p«oculto»`. Sensible a mayúsculas: `-p` es la contraseña, `-P` es el puerto.
+///
+/// Después se une con espacios y se pasa por [`redact_secrets`] de la memoria, que
+/// cubre lo que no tiene forma de bandera: `clave:valor`, base64, tarjetas y URL con
+/// credenciales. El mismo marcador [`REDACTED`] deja la salida uniforme. Todo esto
+/// corre **antes** de [`truncate_bytes`], para que un secreto cortado a la mitad por
+/// el recorte nunca quede visible.
+fn redact_cmdline(argv: &[String]) -> String {
+    let mut out: Vec<String> = Vec::with_capacity(argv.len());
+    let mut redact_next = false;
+    for arg in argv {
+        if redact_next {
+            out.push(REDACTED.to_owned());
+            redact_next = false;
+            continue;
+        }
+        // `--clave=valor` o `CLAVE=valor`: se tacha lo que sigue al primer `=`.
+        if let Some((key, _)) = arg.split_once('=') {
+            if is_sensitive_name(key) {
+                out.push(format!("{key}={REDACTED}"));
+            } else {
+                out.push(arg.clone());
+            }
+            continue;
+        }
+        // `-p<valor>` pegado de mysql: antes del chequeo de bandera suelta, porque
+        // `-psecret` normaliza a algo que «contiene» un término sensible y no hay que
+        // tratarlo como bandera que se come el siguiente argumento.
+        if arg.starts_with("-p") && !arg.starts_with("--") && arg.len() > 2 {
+            out.push(format!("-p{REDACTED}"));
+            continue;
+        }
+        // Bandera sensible suelta (`--password`, `--token`, …): el valor es el
+        // siguiente elemento. Se exige el doble guion para no comerse el argumento
+        // que sigue a una opción corta cualquiera.
+        if arg.starts_with("--") && is_sensitive_name(arg) {
+            out.push(arg.clone());
+            redact_next = true;
+            continue;
+        }
+        out.push(arg.clone());
+    }
+    redact_secrets(&out.join(" "))
 }
 
 /// Recorta `text` a `max` bytes respetando los límites de carácter (no parte un
@@ -478,6 +578,10 @@ struct ProcSample {
     cpu_jiffies: u64,
     /// El rss en páginas. La métrica cruda de memoria.
     rss_pages: u64,
+    /// El `starttime` de la primera muestra: la identidad del pid. Al leer
+    /// `comm`/`cmdline` de los N elegidos se re-lee el `stat` y, si el `starttime`
+    /// cambió, el pid se reusó y la entrada se descarta.
+    starttime: u64,
     /// El `comm` del `stat`, de respaldo para el nombre.
     comm: String,
 }
@@ -526,27 +630,67 @@ impl SystemStatusSkill {
         let processes = Self::parse_processes(args)?;
         let sort_by = Self::parse_sort_by(args)?;
 
-        // Primera muestra de los contadores de CPU (el sistema y, si se piden
-        // procesos, cada pid). Luego la ventana. Luego la segunda muestra.
-        let stat_before = self.source.read_stat();
-        let pids = if processes > 0 {
-            self.source.list_pids()
+        // Los pids se enumeran y se **filtran por uid** ANTES de muestrear los
+        // contadores, para que las dos pasadas de jiffies queden pegadas a sus dos
+        // lecturas de `/proc/stat` y el delta del proceso se divida por el mismo
+        // intervalo que el total. El filtro es la frontera de privacidad (ver el
+        // encabezado): sólo los procesos del propio uid, *fail-closed* —si no se puede
+        // saber el dueño del pid, se descarta—.
+        let pids: Vec<u32> = if processes > 0 {
+            let own = self.source.own_uid();
+            self.source
+                .list_pids()
+                .into_iter()
+                .filter(|&pid| self.source.pid_uid(pid) == Some(own))
+                .collect()
         } else {
             Vec::new()
         };
-        let before: HashMap<u32, u64> = pids
+
+        // Primera muestra de la ventana de CPU: `/proc/stat` y, pegado, el `stat` de
+        // cada pid (jiffies + starttime).
+        let stat_before = self.source.read_stat();
+        let before: HashMap<u32, PidStat> = pids
             .iter()
             .filter_map(|&pid| {
                 let raw = self.source.read_pid_stat(pid)?;
-                Some((pid, parse_pid_stat(&raw)?.jiffies))
+                Some((pid, parse_pid_stat(&raw)?))
             })
             .collect();
 
         tokio::time::sleep(CPU_SAMPLE_WINDOW).await;
 
+        // Segunda muestra, también pegada: `/proc/stat` y el `stat` de cada pid. De
+        // acá salen los `ProcSample` (el delta de jiffies y el rss), descartando el
+        // pid cuyo `starttime` cambió entre muestras (se reusó para otro proceso) y el
+        // que no estaba en la primera muestra o desapareció.
         let stat_after = self.source.read_stat();
+        let mut samples: Vec<ProcSample> = Vec::new();
+        for &pid in &pids {
+            let Some(raw) = self.source.read_pid_stat(pid) else {
+                continue;
+            };
+            let Some(stat) = parse_pid_stat(&raw) else {
+                continue;
+            };
+            let Some(first) = before.get(&pid) else {
+                continue; // no estaba en la primera muestra
+            };
+            if first.starttime != stat.starttime {
+                continue; // el pid se reusó: no es el mismo proceso
+            }
+            samples.push(ProcSample {
+                pid,
+                cpu_jiffies: stat.jiffies.saturating_sub(first.jiffies),
+                rss_pages: stat.rss_pages,
+                starttime: first.starttime,
+                comm: comm_from_stat(&raw).unwrap_or_default(),
+            });
+        }
 
-        // Deltas del sistema (de las dos muestras de `/proc/stat`).
+        // Deltas del sistema (de las dos muestras de `/proc/stat`). Si alguna no se
+        // pudo leer/parsear, el `%cpu` va `null`, no 0: un 0 legítimo (contadores
+        // leídos, delta cero) y un «no se pudo leer» no se confunden.
         let cpu_before = stat_before.as_deref().and_then(parse_cpu_times);
         let cpu_after = stat_after.as_deref().and_then(parse_cpu_times);
         let (total_delta, idle_delta) = match (cpu_before, cpu_after) {
@@ -556,18 +700,37 @@ impl SystemStatusSkill {
             ),
             _ => (0, 0),
         };
+        let cpu_readable = cpu_before.is_some() && cpu_after.is_some();
+        let cpu_percent = if cpu_readable {
+            json!(global_cpu_percent(idle_delta, total_delta))
+        } else {
+            Value::Null
+        };
         let cpu_count = stat_after
             .as_deref()
             .or(stat_before.as_deref())
             .map(parse_cpu_count)
             .unwrap_or(1);
 
-        let meminfo = self
-            .source
-            .read_meminfo()
-            .as_deref()
-            .map(parse_meminfo)
-            .unwrap_or_default();
+        // Si `/proc/meminfo` no se puede leer, los campos de memoria van `null` (no
+        // 0): «no disponible nunca roto» (decisión 2).
+        let meminfo = self.source.read_meminfo().as_deref().map(parse_meminfo);
+        let memory = match meminfo {
+            Some(mi) => json!({
+                "total_kb": mi.mem_total_kb,
+                "available_kb": mi.mem_available_kb,
+                "used_percent": used_percent(mi.mem_total_kb, mi.mem_available_kb),
+                "swap_used_percent": used_percent(mi.swap_total_kb, mi.swap_free_kb),
+            }),
+            None => json!({
+                "total_kb": Value::Null,
+                "available_kb": Value::Null,
+                "used_percent": Value::Null,
+                "swap_used_percent": Value::Null,
+            }),
+        };
+        let mem_total_kb = meminfo.map(|mi| mi.mem_total_kb).unwrap_or(0);
+
         // Si `/proc/loadavg` no parsea, las cargas van como `null` (no 0.0): «no
         // disponible nunca roto» (decisión 2), sin fingir una carga cero.
         let (load1, load5, load15) = match self
@@ -581,33 +744,23 @@ impl SystemStatusSkill {
         };
 
         let cpu = json!({
-            "percent": global_cpu_percent(idle_delta, total_delta),
+            "percent": cpu_percent,
             "load1": load1,
             "load5": load5,
             "load15": load15,
         });
-        let memory = json!({
-            "total_kb": meminfo.mem_total_kb,
-            "available_kb": meminfo.mem_available_kb,
-            "used_percent": used_percent(meminfo.mem_total_kb, meminfo.mem_available_kb),
-            "swap_used_percent": used_percent(meminfo.swap_total_kb, meminfo.swap_free_kb),
-        });
 
         let battery = self.battery_status();
         let network = self.network_status();
-        let process_values = if processes > 0 {
-            self.process_list(
-                &pids,
-                &before,
-                total_delta,
-                cpu_count,
-                meminfo.mem_total_kb,
-                sort_by,
-                processes,
-            )
-        } else {
-            Vec::new()
-        };
+        let process_values = self.process_list(
+            samples,
+            total_delta,
+            cpu_readable,
+            cpu_count,
+            mem_total_kb,
+            sort_by,
+            processes,
+        );
 
         let json = assemble(&cpu, &memory, &battery, &network, process_values);
         Ok(ToolOutcome::Result(json))
@@ -651,10 +804,12 @@ impl SystemStatusSkill {
             if out.len() >= MAX_NET_IFACES {
                 break;
             }
-            let up = self
-                .source
-                .read_net_stat(&iface, "operstate")
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("up"));
+            // `up` va `null` si no se puede leer `operstate`, no `false`: no se afirma
+            // que esté caída cuando no se sabe. Los contadores, igual (decisión 2).
+            let up = match self.source.read_net_stat(&iface, "operstate") {
+                Some(value) => json!(value.trim().eq_ignore_ascii_case("up")),
+                None => Value::Null,
+            };
             let rx_bytes = self.net_counter(&iface, "rx_bytes");
             let tx_bytes = self.net_counter(&iface, "tx_bytes");
             out.push(json!({
@@ -667,54 +822,44 @@ impl SystemStatusSkill {
         out
     }
 
-    /// Un contador de red (`rx_bytes`/`tx_bytes`), o 0 si no se puede leer.
-    fn net_counter(&self, iface: &str, stat: &str) -> u64 {
-        self.source
+    /// Un contador de red (`rx_bytes`/`tx_bytes`) como número, o `null` si no se puede
+    /// leer o parsear.
+    fn net_counter(&self, iface: &str, stat: &str) -> Value {
+        match self
+            .source
             .read_net_stat(iface, stat)
-            .and_then(|value| value.trim().parse().ok())
-            .unwrap_or(0)
+            .and_then(|value| value.trim().parse::<u64>().ok())
+        {
+            Some(number) => json!(number),
+            None => Value::Null,
+        }
     }
 
     /// Los procesos que más consumen, ordenados por `sort_by` y recortados a `limit`.
     ///
-    /// Dos fases, para no leer ni redactar lo que se va a descartar: primero se toma
-    /// de **todos** los pids sólo lo barato —la segunda muestra de jiffies y el rss—
-    /// (es la segunda lectura de la ventana de CPU; un pid que desapareció a mitad se
-    /// saltea), se **ordena por el valor crudo** (jiffies o rss, no el porcentaje
-    /// redondeado, para no empatar de más) y se recorta a `limit`. Recién de esos N
-    /// se lee `comm`/`cmdline` y se redacta y recorta la línea de comandos; si queda
+    /// Recibe las muestras ya tomadas (las dos pasadas de la ventana de CPU, pegadas
+    /// a las lecturas de `/proc/stat`), para no leer ni redactar lo que se va a
+    /// descartar: se **ordena por el valor crudo** (jiffies o rss, no el porcentaje
+    /// redondeado, para no empatar de más) y se recorta a `limit`. Recién de esos N se
+    /// lee `comm`/`cmdline`; antes se **re-lee el `stat`** y, si el `starttime` cambió
+    /// (o el proceso desapareció), la entrada se descarta —el pid se reusó entre la
+    /// ventana y esta lectura—. La línea de comandos se redacta y recorta; si queda
     /// vacía, se usa el nombre corto.
+    ///
+    /// `cpu_readable` falso (no se pudo leer `/proc/stat`) deja `cpu_percent` en
+    /// `null`; `mem_total_kb` cero (no se pudo leer `/proc/meminfo`) deja
+    /// `mem_percent` en `null`. «No disponible nunca roto» (decisión 2).
     #[allow(clippy::too_many_arguments)]
     fn process_list(
         &self,
-        pids: &[u32],
-        before: &HashMap<u32, u64>,
+        mut samples: Vec<ProcSample>,
         total_delta: u64,
+        cpu_readable: bool,
         cpu_count: usize,
         mem_total_kb: u64,
         sort_by: SortBy,
         limit: usize,
     ) -> Vec<Value> {
-        // Fase 1: lo barato de cada pid (segunda muestra de la ventana de CPU).
-        let mut samples: Vec<ProcSample> = Vec::new();
-        for &pid in pids {
-            let Some(raw) = self.source.read_pid_stat(pid) else {
-                continue; // el proceso desapareció a mitad
-            };
-            let Some(stat) = parse_pid_stat(&raw) else {
-                continue;
-            };
-            let cpu_jiffies = before
-                .get(&pid)
-                .map(|first| stat.jiffies.saturating_sub(*first))
-                .unwrap_or(0);
-            samples.push(ProcSample {
-                pid,
-                cpu_jiffies,
-                rss_pages: stat.rss_pages,
-                comm: comm_from_stat(&raw).unwrap_or_default(),
-            });
-        }
         // Orden descendente por la **métrica cruda** (sin redondear); a empate real,
         // por pid ascendente, para que la lista sea determinista.
         samples.sort_by(|a, b| {
@@ -726,11 +871,20 @@ impl SystemStatusSkill {
         });
         samples.truncate(limit);
 
-        // Fase 2: sólo de los N elegidos se lee `comm`/`cmdline` y se redacta.
+        // Sólo de los N elegidos se lee `comm`/`cmdline`. Antes se re-verifica el
+        // `starttime`: si cambió (o el `stat` ya no se lee), el pid se reusó y la
+        // entrada se descarta, para no pegarle el nombre de otro proceso.
         let page_size = page_size_bytes();
         samples
             .into_iter()
-            .map(|sample| {
+            .filter_map(|sample| {
+                let current = self
+                    .source
+                    .read_pid_stat(sample.pid)
+                    .and_then(|raw| parse_pid_stat(&raw))?;
+                if current.starttime != sample.starttime {
+                    return None;
+                }
                 let name = self
                     .source
                     .read_pid_comm(sample.pid)
@@ -740,16 +894,34 @@ impl SystemStatusSkill {
                 let cmdline = self
                     .source
                     .read_pid_cmdline(sample.pid)
-                    .map(|raw| truncate_bytes(&redact_cmdline(&raw), MAX_CMDLINE_BYTES))
+                    .map(|argv| truncate_bytes(&redact_cmdline(&argv), MAX_CMDLINE_BYTES))
                     .filter(|value| !value.is_empty())
                     .unwrap_or_else(|| name.clone());
-                json!({
+                let cpu_percent = if cpu_readable {
+                    json!(process_cpu_percent(
+                        sample.cpu_jiffies,
+                        total_delta,
+                        cpu_count
+                    ))
+                } else {
+                    Value::Null
+                };
+                let mem_percent = if mem_total_kb > 0 {
+                    json!(process_mem_percent(
+                        sample.rss_pages,
+                        page_size,
+                        mem_total_kb
+                    ))
+                } else {
+                    Value::Null
+                };
+                Some(json!({
                     "pid": sample.pid,
                     "name": name,
-                    "cpu_percent": process_cpu_percent(sample.cpu_jiffies, total_delta, cpu_count),
-                    "mem_percent": process_mem_percent(sample.rss_pages, page_size, mem_total_kb),
+                    "cpu_percent": cpu_percent,
+                    "mem_percent": mem_percent,
                     "cmdline": cmdline,
-                })
+                }))
             })
             .collect()
     }
