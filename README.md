@@ -42,9 +42,14 @@ El servicio y el contrato:
 
   Las conversaciones viven en memoria y se pierden al cerrar el servicio.
 
-Todavía no tiene ninguna capacidad sobre datos del usuario —correo, calendario,
-contactos, archivos, web—: `Capabilities` las informa como **no disponibles**.
-La excepción es su propia memoria (`memory`), que figura disponible cuando está
+Los dominios sobre los que puede tener una capacidad son `mail`, `calendar`,
+`contacts`, `files`, `web`, `memory` y `logs`; `Capabilities` informa cada uno
+como disponible o no, con el motivo. Entre ellos, la habilidad de **logs**
+(dominio `logs`, permiso `logs`) ofrece la herramienta `read_logs`, que lee el
+registro del sistema (journald) corriendo `journalctl` como proceso hijo —hora,
+prioridad, unidad y mensaje— sólo de lectura: por omisión el journal de la sesión
+de la persona, y el del sistema (`scope=system`) si se habilitó
+(`logs_allow_system`). Su propia memoria (`memory`) figura disponible cuando está
 encendida y abierta (ver más abajo). Si el backend no responde, no tiene el modelo,
 pide una clave que no está o la configuración no se puede usar, `Status` lo dice
 con un motivo legible y `Chat` devuelve el error
@@ -129,9 +134,11 @@ el registro).
 | Clave | Por omisión |
 |---|---|
 | `share_memory_with_remote` | `false`: con un backend remoto, la memoria no se lee ni se escribe |
-| `share_mail_with_remote`, `share_calendar_with_remote`, `share_contacts_with_remote`, `share_files_with_remote` | `false` |
+| `share_mail_with_remote`, `share_calendar_with_remote`, `share_contacts_with_remote`, `share_files_with_remote`, `share_logs_with_remote` | `false` |
 | `lince_files_roots` | ninguna carpeta: sin configurar, Lince no ve archivos |
 | `web_allowed_hosts` | ningún host: sin configurar, Lince no sale a la web |
+| `logs_allow_system` | `false`: la habilidad de logs sólo mira el journal del usuario; el de sistema (`scope=system`) pide habilitarlo (y que la cuenta esté en el grupo `systemd-journal`) |
+| `logs_allowed_units` | ninguna: sin lista, se puede consultar cualquier unidad; con lista, sólo las que figuran (y la unidad pasa a ser obligatoria) |
 
 **Local o remoto.** Lo decide la dirección, no una declaración: un host
 `localhost` o una IP de loopback es **local**; cualquier otro es **remoto**. Un
@@ -220,8 +227,8 @@ viene apagada y queda para quien la encienda sabiendo este límite.
 | `HasProviderKey(s url) → b` | Si hay una clave guardada para esa dirección (aunque el llavero esté bloqueado). Con más de una para la misma dirección da `false`, porque el servicio no usa ninguna. Nunca devuelve la clave. |
 | `SetProvider(s backend, s url, s model, b allow_remote, s auth_method) → ()` | Escribe la selección de proveedor en `provider.json` (atómicamente y sin seguir symlinks). Una cadena vacía es un campo omitido (toma el default del backend). `auth_method` es `api_key` (por omisión) u `oauth` (login web); el parseo es tolerante (lo desconocido cae a `api_key`) y se sanea según el backend (sólo Anthropic puede quedar en `oauth`; para los demás vuelve a `api_key`). Valida con las mismas reglas que al elegir el backend (un remoto pide `allow_remote`, `https` y modelo); si no pasan, `InvalidArgs` con el motivo, sin tocar el archivo. La URL se guarda **normalizada** (sin consulta ni fragmento): una clave pegada en la dirección no queda en `provider.json` ni vuelve por `GetProvider`. Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte. La clave va en el llavero (`SetProviderKey`), no acá. |
 | `GetProvider() → (s backend, s url, s model, b allow_remote, s auth_method)` | La selección guardada en `provider.json`, tal cual, con cadenas vacías para los campos de texto omitidos y `api_key` para el método por omisión. Refleja lo guardado aunque sea una configuración que el servicio rechazaría, para que el formulario muestre lo que hay. Nunca devuelve la clave. |
-| `SetScope(b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, as files_roots, as web_allowed_hosts) → ()` | Escribe el alcance fino en `scope.json` (atómicamente y sin seguir symlinks). Las dos listas se recortan y deduplican al guardar; las rutas y los hosts no se validan acá (eso es de la habilidad de archivos y del broker). Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte, y el reinicio arrastra también al broker (`PartOf=`) para que los hosts tomen efecto enseguida. `AccessDenied` para un llamador confinado: no puede ensanchar lo que las habilidades comparten ni a qué llegan. |
-| `GetScope() → (b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, as files_roots, as web_allowed_hosts)` | El alcance guardado en `scope.json`, tal cual, para que el formulario muestre lo que hay. A diferencia de `GetProvider`, va **gateado**: `AccessDenied` para un llamador confinado, porque las rutas y los hosts revelan qué carpetas y qué sitios usa la persona. |
+| `SetScope(b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, b share_logs, b logs_allow_system, as files_roots, as web_allowed_hosts, as logs_allowed_units) → ()` | Escribe el alcance fino en `scope.json` (atómicamente y sin seguir symlinks). Las tres listas se recortan y deduplican al guardar; las rutas, los hosts y las unidades no se validan acá (eso es de las habilidades y del broker). Sólo escribe: el cambio surte efecto al reiniciar el servicio (`systemctl --user restart vasak-assistant`), que dispara Configuración aparte, y el reinicio arrastra también al broker (`PartOf=`) para que los hosts tomen efecto enseguida. `AccessDenied` para un llamador confinado: no puede ensanchar lo que las habilidades comparten ni a qué llegan. |
+| `GetScope() → (b share_memory, b share_mail, b share_calendar, b share_contacts, b share_files, b share_logs, b logs_allow_system, as files_roots, as web_allowed_hosts, as logs_allowed_units)` | El alcance guardado en `scope.json`, tal cual, para que el formulario muestre lo que hay. A diferencia de `GetProvider`, va **gateado**: `AccessDenied` para un llamador confinado, porque las rutas, los hosts y las unidades revelan qué carpetas, qué sitios y qué servicios usa la persona. |
 | `HasProviderSession() → b` | Si hay una sesión de login web (OAuth) iniciada, según haya un token disponible por `ant`. **Es independiente del proveedor configurado**: dice si el login web está disponible, no contra qué backend se usaría. La respuesta la sabe el broker (el único que corre `ant`); si no se lo puede alcanzar (no corre, socket caído, configuración rechazada) devuelve `false`. Nunca devuelve el token. |
 
 La clave queda atada a esa dirección: si la configuración cambia de servidor, la
