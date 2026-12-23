@@ -24,6 +24,7 @@ mod service;
 mod skills;
 #[cfg(test)]
 mod test_support;
+mod untrusted;
 mod wiring;
 
 use std::sync::Arc;
