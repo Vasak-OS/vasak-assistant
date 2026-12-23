@@ -1918,6 +1918,42 @@ mod tests {
     }
 
     #[test]
+    fn write_scope_rechaza_unidades_de_logs_en_blanco_y_deja_la_restriccion_previa() {
+        let root = temp_root();
+        let previo = Scope {
+            logs_allowed_units: vec!["sshd.service".into()],
+            ..Scope::default()
+        };
+        let nuevo = Scope {
+            logs_allowed_units: vec!["".into(), "  ".into()],
+            ..Scope::default()
+        };
+        let (result, read) = with_env(Some(&root), None, || {
+            write_scope(&previo).unwrap();
+            (write_scope(&nuevo), read_scope())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_err(), "no debía guardar una lista en blanco");
+        assert_eq!(read.logs_allowed_units, vec!["sshd.service"]);
+    }
+
+    #[test]
+    fn write_scope_acepta_vaciar_a_proposito_las_unidades_de_logs() {
+        let root = temp_root();
+        let previo = Scope {
+            logs_allowed_units: vec!["sshd.service".into()],
+            ..Scope::default()
+        };
+        let (result, read) = with_env(Some(&root), None, || {
+            write_scope(&previo).unwrap();
+            (write_scope(&Scope::default()), read_scope())
+        });
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(result.is_ok(), "{result:?}");
+        assert!(read.logs_allowed_units.is_empty());
+    }
+
+    #[test]
     fn un_scope_json_sin_los_campos_de_logs_los_deja_apagados_y_vacios() {
         let root = temp_root();
         std::fs::write(

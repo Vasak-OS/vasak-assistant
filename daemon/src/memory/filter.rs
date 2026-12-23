@@ -1548,4 +1548,43 @@ mod redact_secrets_tests {
         let text = "id 1234 5678 9012 3456";
         assert_eq!(redact_secrets(text), text);
     }
+
+    fn assert_value_redacted(text: &str, leak: &str) {
+        let out = redact_secrets(text);
+        assert!(out.contains("«oculto»"), "{text} -> {out}");
+        assert!(!out.contains(leak), "se coló {leak}: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_de_la_frase_mi_contrasena_es() {
+        assert_value_redacted("mi contraseña es hunter2", "hunter2");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_bearer_de_una_asignacion() {
+        assert_value_redacted("token=Bearer abcdef123456", "abcdef123456");
+    }
+
+    #[test]
+    fn redact_secrets_tacha_el_valor_entre_comillas_de_un_json() {
+        assert_value_redacted(r#"{"password":"secreto123"}"#, "secreto123");
+    }
+
+    #[test]
+    fn redact_secrets_no_se_come_lo_que_sigue_al_valor() {
+        let out = redact_secrets("password: hunter2, a,b");
+        assert!(!out.contains("hunter2"), "{out}");
+        assert!(out.contains("a,b"), "se perdió el texto siguiente: {out}");
+    }
+
+    #[test]
+    fn redact_secrets_deja_intactas_las_menciones_sin_valor() {
+        for text in [
+            "la columna password de la tabla",
+            "el pin de la tabla",
+            "abrí /var/log/x el 2026-01-02",
+        ] {
+            assert_eq!(redact_secrets(text), text);
+        }
+    }
 }

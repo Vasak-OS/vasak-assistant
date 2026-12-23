@@ -801,3 +801,130 @@ async fn el_recorte_por_bytes_prefiere_las_nuevas_aunque_las_viejas_sean_mas_chi
     assert_eq!(entries.last().unwrap()["time"], "19");
     assert_eq!(entries.first().unwrap()["time"], "14", "{}", entries.len());
 }
+
+// ── Tercera ronda: truncado por cantidad y curado de unidades y entradas ────────
+
+/// Un `journalctl` de mentira que se porta como el real con `-n N`: de las diez
+/// entradas del journal devuelve las **últimas N**, en orden cronológico.
+fn journal_with_ten_entries(scratch: &Scratch) -> PathBuf {
+    scratch.fake_journalctl(
+        r#"n=10
+while [ $# -gt 0 ]; do
+  if [ "$1" = "-n" ]; then n=$2; fi
+  shift
+done
+seq 1 10 | tail -n "$n" | while read -r i; do
+  printf '{"__REALTIME_TIMESTAMP":"%s","MESSAGE":"m%s"}\n' "$i" "$i"
+done"#,
+    )
+}
+
+#[tokio::test]
+async fn con_mas_entradas_que_las_pedidas_se_devuelven_las_pedidas_y_se_marca_truncada() {
+    let scratch = Scratch::new();
+    let bin = journal_with_ten_entries(&scratch);
+    let _env = use_journalctl(&bin).await;
+    let s = LogsSkill::new(Arc::new(JournalctlReader::new()), false, vec![]);
+    let out = result_json(run(&s, json!({"lines": 3})).await);
+    assert_eq!(out["truncated"], true, "había 10 y se pidieron 3");
+    let times: Vec<&str> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["time"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        times,
+        ["8", "9", "10"],
+        "las más nuevas, en orden cronológico"
+    );
+}
+
+#[tokio::test]
+async fn con_exactamente_las_entradas_pedidas_no_se_marca_truncada() {
+    let scratch = Scratch::new();
+    let bin = journal_with_ten_entries(&scratch);
+    let _env = use_journalctl(&bin).await;
+    let s = LogsSkill::new(Arc::new(JournalctlReader::new()), false, vec![]);
+    let out = result_json(run(&s, json!({"lines": 10})).await);
+    assert_eq!(out["truncated"], false, "había justo 10 y se pidieron 10");
+    assert_eq!(out["entries"].as_array().unwrap().len(), 10);
+}
+
+#[tokio::test]
+async fn si_el_lector_devuelve_una_de_mas_se_descarta_la_mas_vieja_y_se_marca_truncada() {
+    let raw = (1..=4)
+        .map(|n| raw_entry(&n.to_string(), json!(format!("m{n}"))))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let reader = FakeReader::ok(raw);
+    let out = result_json(run(&skill(&reader, false, &[]), json!({"lines": 3})).await);
+    assert_eq!(out["truncated"], true);
+    let times: Vec<&str> = out["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["time"].as_str().unwrap())
+        .collect();
+    assert_eq!(times, ["2", "3", "4"]);
+}
+
+#[tokio::test]
+async fn las_unidades_con_dos_puntos_y_escapes_de_systemd_se_aceptan() {
+    let reader = FakeReader::ok(entry("hola"));
+    let s = skill(&reader, false, &[]);
+    for unit in [
+        r"dev-disk-by\x2duuid-1234-ABCD.device",
+        "foo:bar.service",
+        r"systemd-fsck@dev-disk-by\x2dlabel-EFI.service",
+    ] {
+        run(&s, json!({"unit": unit})).await.unwrap();
+        assert_eq!(reader.last_query().unit.as_deref(), Some(unit));
+    }
+}
+
+#[tokio::test]
+async fn ampliar_los_caracteres_de_unidad_no_deja_pasar_lo_peligroso() {
+    let reader = FakeReader::ok(entry("hola"));
+    let s = skill(&reader, false, &[]);
+    for unit in [
+        "-x",
+        "--output=export",
+        "a b",
+        "a;b",
+        "a/b",
+        "a\nb",
+        r"\x2d",
+    ] {
+        assert_invalid(run(&s, json!({"unit": unit})).await);
+    }
+    assert_eq!(reader.calls(), 0);
+}
+
+#[tokio::test]
+async fn el_campo_unit_usa_la_unidad_de_usuario_si_no_hay_unidad_de_sistema() {
+    let raw = json!({
+        "__REALTIME_TIMESTAMP": "1",
+        "PRIORITY": "6",
+        "_SYSTEMD_USER_UNIT": "pipewire.service",
+        "SYSLOG_IDENTIFIER": "otro",
+        "MESSAGE": "listo",
+    })
+    .to_string();
+    let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["unit"], "pipewire.service");
+}
+
+#[tokio::test]
+async fn un_message_repetido_conserva_todo_el_texto_unido_por_saltos_de_linea() {
+    let raw = raw_entry("1", json!(["primera", "segunda"]));
+    let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["message"], "primera\nsegunda");
+}
+
+#[tokio::test]
+async fn un_message_omitido_por_tamano_se_marca_en_vez_de_quedar_vacio() {
+    let raw = raw_entry("1", Value::Null);
+    let out = result_json(run(&skill(&FakeReader::ok(raw), false, &[]), json!({})).await);
+    assert_eq!(out["entries"][0]["message"], "«mensaje omitido por tamaño»");
+}
