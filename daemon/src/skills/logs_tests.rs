@@ -420,11 +420,11 @@ fn la_habilidad_declara_su_dominio_su_permiso_y_una_sola_herramienta() {
 /// `probe` ya no pasa por el lector (no spawnea): sólo mira que el binario de
 /// `journalctl` exista. Se pisa con `VASAK_JOURNALCTL_BIN`, que es del proceso
 /// entero; este candado serializa a quien lo toca.
-static ENV_LOCK: Mutex<()> = Mutex::new(());
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test]
 async fn el_probe_es_verdadero_si_el_binario_de_journalctl_existe_y_falso_si_no() {
-    let _env = ENV_LOCK.lock();
+    let _env = ENV_LOCK.lock().await;
     let s = skill(&FakeReader::ok(""), false, &[]);
     // Un binario que seguro existe: el propio ejecutable de prueba.
     std::env::set_var("VASAK_JOURNALCTL_BIN", std::env::current_exe().unwrap());
@@ -607,11 +607,11 @@ impl Drop for Scratch {
 /// tomado, y lo devuelve a lo que era.
 struct EnvGuard {
     old: Option<std::ffi::OsString>,
-    _lock: parking_lot::MutexGuard<'static, ()>,
+    _lock: tokio::sync::MutexGuard<'static, ()>,
 }
 
-fn use_journalctl(bin: &Path) -> EnvGuard {
-    let lock = ENV_LOCK.lock();
+async fn use_journalctl(bin: &Path) -> EnvGuard {
+    let lock = ENV_LOCK.lock().await;
     let old = std::env::var_os(JOURNALCTL_BIN_ENV);
     std::env::set_var(JOURNALCTL_BIN_ENV, bin);
     EnvGuard { old, _lock: lock }
@@ -640,7 +640,7 @@ fn query(scope: LogScope) -> LogQuery {
 async fn el_lector_real_devuelve_el_stdout_del_journalctl() {
     let scratch = Scratch::new();
     let bin = scratch.fake_journalctl(r#"printf '%s\n' '{"MESSAGE":"hola"}'"#);
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
     let raw = JournalctlReader::new()
         .read(&query(LogScope::User))
         .await
@@ -653,8 +653,8 @@ async fn el_lector_real_arma_la_linea_de_comandos_con_los_valores_validados() {
     let scratch = Scratch::new();
     // El script devuelve sus propios argumentos, uno por línea.
     let bin = scratch.fake_journalctl(r#"for a in "$@"; do printf '%s\n' "$a"; done"#);
-    let _env = use_journalctl(&bin);
-    let reader = JournalctlReader::default();
+    let _env = use_journalctl(&bin).await;
+    let reader = JournalctlReader::new();
     let user = reader.read(&query(LogScope::User)).await.unwrap();
     assert_eq!(
         user.lines().collect::<Vec<_>>(),
@@ -678,7 +678,7 @@ async fn el_lector_real_arma_la_linea_de_comandos_con_los_valores_validados() {
 async fn el_lector_real_omite_unidad_y_prioridad_si_no_se_pidieron() {
     let scratch = Scratch::new();
     let bin = scratch.fake_journalctl(r#"for a in "$@"; do printf '%s\n' "$a"; done"#);
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
     let mut q = query(LogScope::User);
     q.unit = None;
     q.priority = None;
@@ -697,7 +697,7 @@ async fn el_lector_real_corre_con_el_entorno_vaciado_y_un_path_acotado() {
     let scratch = Scratch::new();
     let bin = scratch
         .fake_journalctl(r#"printf 'PATH=%s\nSECRETO=%s\n' "$PATH" "$VASAK_SECRETO_DE_PRUEBA""#);
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
     std::env::set_var("VASAK_SECRETO_DE_PRUEBA", "no-deberia-verse");
     let out = JournalctlReader::new().read(&query(LogScope::User)).await;
     std::env::remove_var("VASAK_SECRETO_DE_PRUEBA");
@@ -714,7 +714,7 @@ async fn el_lector_real_corre_con_el_entorno_vaciado_y_un_path_acotado() {
 async fn el_lector_real_con_salida_distinta_de_cero_es_no_disponible() {
     let scratch = Scratch::new();
     let bin = scratch.fake_journalctl("echo 'Permission denied' >&2\nexit 1");
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
     let result = JournalctlReader::new().read(&query(LogScope::System)).await;
     assert!(
         matches!(result, Err(JournalError::Unavailable)),
@@ -725,7 +725,7 @@ async fn el_lector_real_con_salida_distinta_de_cero_es_no_disponible() {
 #[tokio::test]
 async fn el_lector_real_con_un_binario_inexistente_es_no_disponible() {
     let scratch = Scratch::new();
-    let _env = use_journalctl(&scratch.0.join("no-existe"));
+    let _env = use_journalctl(&scratch.0.join("no-existe")).await;
     let result = JournalctlReader::new().read(&query(LogScope::User)).await;
     assert!(
         matches!(result, Err(JournalError::Unavailable)),
@@ -737,8 +737,14 @@ async fn el_lector_real_con_un_binario_inexistente_es_no_disponible() {
 async fn el_lector_real_que_no_responde_a_tiempo_falla_con_su_motivo() {
     let scratch = Scratch::new();
     let bin = scratch.fake_journalctl("sleep 30");
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
+    let start = tokio::time::Instant::now();
     let result = JournalctlReader::new().read(&query(LogScope::User)).await;
+    assert_eq!(
+        start.elapsed(),
+        SPAWN_TIMEOUT,
+        "el plazo es el de SPAWN_TIMEOUT"
+    );
     assert!(
         matches!(result, Err(JournalError::Failed(ref why)) if why.contains("a tiempo")),
         "{result:?}"
@@ -751,7 +757,7 @@ async fn la_habilidad_de_punta_a_punta_con_el_lector_real_devuelve_entradas_reda
     let token = format!("ghp_{}", "abcdefghijklmnop1234");
     let line = raw_entry("5", json!(format!("token {token}")));
     let bin = scratch.fake_journalctl(&format!("printf '%s\\n' '{line}'"));
-    let _env = use_journalctl(&bin);
+    let _env = use_journalctl(&bin).await;
     let s = LogsSkill::new(Arc::new(JournalctlReader::new()), false, vec![]);
     let text = match run(&s, json!({})).await.unwrap() {
         ToolOutcome::Result(text) => text,
