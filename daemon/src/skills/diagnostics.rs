@@ -21,19 +21,24 @@
 //! **no** se implementa acá.
 
 use std::os::unix::fs::DirBuilderExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
-use zbus::Connection;
 
 use super::dbus::{opt_string_arg, string_arg};
 use super::{tool, Skill, SkillCtx, ToolOutcome, PERMISSION_DIAGNOSTICS};
 use crate::backend::{BoxFuture, ToolDef};
 use crate::memory::filter::redact_secrets;
 use vasak_assistant_protocol::{Error, PendingAction, DOMAIN_DIAGNOSTICS};
-use vasak_system_protocol::{Crash, FailedUnit, SystemHealthProxy};
+use vasak_system_protocol::{Crash, FailedUnit};
+
+// La fuente real de datos de salud (`DbusHealthSource`) vive en un archivo aparte
+// —el envoltorio irreducible de D-Bus, que no se puede cubrir con pruebas sin un
+// bus y el servicio— y se reexporta acá para que el resto del árbol la construya
+// por la misma ruta (`skills::diagnostics::DbusHealthSource`).
+pub use super::diagnostics_dbus::DbusHealthSource;
 
 /// Cuántos crashes recientes trae `diagnose_system` por omisión.
 const DEFAULT_CRASHES: u32 = 10;
@@ -44,12 +49,13 @@ const MAX_CRASHES: u32 = 50;
 
 /// Plazo de una llamada al servicio de salud del sistema: zbus 5 no tiene timeout
 /// por método, y un servicio conectado pero que no responde dejaría la llamada
-/// esperando para siempre.
-const CALL_TIMEOUT: Duration = Duration::from_secs(10);
+/// esperando para siempre. Lo usa [`DbusHealthSource`] (en `diagnostics_dbus.rs`);
+/// vive acá, cubierto por pruebas, no en el envoltorio excluido.
+pub(crate) const CALL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Plazo corto del sondeo de capacidad ([`SystemHealthSource::probe`]): barato,
-/// sólo para saber si el servicio está en pie.
-const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+/// sólo para saber si el servicio está en pie. Como [`CALL_TIMEOUT`], vive acá.
+pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// El subdirectorio del asistente dentro de la carpeta de estado (el mismo que
 /// usan la memoria y la configuración).
@@ -75,67 +81,12 @@ pub trait SystemHealthSource: Send + Sync {
     fn probe(&self) -> BoxFuture<'_, bool>;
 }
 
-/// La fuente real: envuelve el `SystemHealthProxy` del contrato sobre una conexión
-/// al bus de **sistema**, donde publica `vasak-system-health`. El proxy se arma por
-/// llamada, que es barato.
-pub struct DbusHealthSource {
-    connection: Connection,
-}
-
-impl DbusHealthSource {
-    pub fn new(connection: Connection) -> Self {
-        Self { connection }
-    }
-
-    /// Un proxy al servicio de salud sobre la conexión guardada.
-    async fn proxy(&self) -> Result<SystemHealthProxy<'_>, Error> {
-        SystemHealthProxy::new(&self.connection)
-            .await
-            .map_err(health_error)
-    }
-}
-
-impl SystemHealthSource for DbusHealthSource {
-    fn failed_units(&self) -> BoxFuture<'_, Result<Vec<FailedUnit>, Error>> {
-        Box::pin(async move {
-            let proxy = self.proxy().await?;
-            call_with_timeout(CALL_TIMEOUT, proxy.failed_units()).await
-        })
-    }
-
-    fn recent_crashes(&self, max: u32) -> BoxFuture<'_, Result<Vec<Crash>, Error>> {
-        Box::pin(async move {
-            let proxy = self.proxy().await?;
-            call_with_timeout(CALL_TIMEOUT, proxy.recent_crashes(max)).await
-        })
-    }
-
-    fn summary(&self) -> BoxFuture<'_, Result<(u32, u32), Error>> {
-        Box::pin(async move {
-            let proxy = self.proxy().await?;
-            call_with_timeout(CALL_TIMEOUT, proxy.summary()).await
-        })
-    }
-
-    fn probe(&self) -> BoxFuture<'_, bool> {
-        // Un `summary()` con plazo corto: si contesta, el servicio está en pie.
-        // Ante cualquier error —sin servicio, sin bus, plazo vencido—, `false`.
-        Box::pin(async move {
-            let Ok(proxy) = self.proxy().await else {
-                return false;
-            };
-            matches!(
-                tokio::time::timeout(PROBE_TIMEOUT, proxy.summary()).await,
-                Ok(Ok(_))
-            )
-        })
-    }
-}
-
 /// Envuelve una llamada D-Bus en un plazo y traduce su error: zbus 5 no tiene
 /// timeout por método. Si se vence, el servicio está conectado pero no responde, y
-/// la llamada no espera para siempre.
-async fn call_with_timeout<T>(
+/// la llamada no espera para siempre. La usa [`DbusHealthSource`] (en
+/// `diagnostics_dbus.rs`); vive acá, cubierta por pruebas, porque es lógica —no el
+/// envoltorio del bus—.
+pub(crate) async fn call_with_timeout<T>(
     timeout: Duration,
     call: impl std::future::Future<Output = zbus::Result<T>>,
 ) -> Result<T, Error> {
@@ -149,7 +100,7 @@ async fn call_with_timeout<T>(
 
 /// Un error del servicio de salud, para la persona, sin filtrar nada delicado del
 /// cable.
-fn health_error(error: impl std::fmt::Display) -> Error {
+pub(crate) fn health_error(error: impl std::fmt::Display) -> Error {
     Error::Backend(format!(
         "el servicio de salud del sistema no respondió: {error}"
     ))
@@ -176,11 +127,31 @@ pub trait ReportSink: Send + Sync {
 /// del servicio (`$STATE_DIRECTORY/reports/`, con respaldo a la de XDG). **Sólo
 /// filesystem, sin red**: el demonio no tiene red, y el foro futuro irá por el
 /// broker (otro sink).
-pub struct FileReportSink;
+pub struct FileReportSink {
+    /// La carpeta donde van los reportes. `None` cuando no se pudo resolver (sin
+    /// `$STATE_DIRECTORY` ni carpeta de estado XDG, o una ruta relativa): entonces
+    /// `deliver` falla con un motivo, no finge haber guardado nada.
+    dir: Option<PathBuf>,
+}
 
 impl FileReportSink {
+    /// El sink real: la carpeta sale de `$STATE_DIRECTORY/reports` (systemd), con
+    /// respaldo a la de XDG (ver [`reports_dir`]). Delega en
+    /// [`FileReportSink::with_dir`] cuando se pudo resolver; si no, queda sin
+    /// carpeta y `deliver` falla con el motivo.
     pub fn new() -> Self {
-        Self
+        match reports_dir() {
+            Some(dir) => Self::with_dir(dir),
+            None => Self { dir: None },
+        }
+    }
+
+    /// Con una carpeta explícita, sin leer el entorno: es el gancho de prueba —qa
+    /// le pasa un directorio temporal y verifica el armado de la ruta y la
+    /// escritura— y también el punto por donde [`FileReportSink::new`] inyecta la
+    /// carpeta real.
+    pub fn with_dir(dir: PathBuf) -> Self {
+        Self { dir: Some(dir) }
     }
 }
 
@@ -194,8 +165,9 @@ impl ReportSink for FileReportSink {
     fn deliver(&self, report: String) -> BoxFuture<'_, Result<ReportReceipt, Error>> {
         // La escritura toca el disco: va a un hilo de bloqueo para no trabar el
         // runtime.
+        let dir = self.dir.clone();
         Box::pin(async move {
-            tokio::task::spawn_blocking(move || write_report(&report))
+            tokio::task::spawn_blocking(move || write_report(dir.as_deref(), &report))
                 .await
                 .map_err(|error| {
                     Error::Backend(format!("no se pudo guardar el reporte: {error}"))
@@ -217,16 +189,18 @@ fn reports_dir() -> Option<PathBuf> {
     base.is_absolute().then(|| base.join(REPORTS_SUBDIR))
 }
 
-/// Escribe el reporte (ya redactado) en `reports/<timestamp>-<uuid>.md`, creando
-/// la carpeta en modo `0700` si falta. Síncrono: lo corre `deliver` en un hilo de
-/// bloqueo.
-fn write_report(report: &str) -> Result<ReportReceipt, Error> {
-    let dir = reports_dir()
-        .ok_or_else(|| Error::Backend("no se pudo resolver la carpeta de reportes".into()))?;
+/// Escribe el reporte (ya redactado) en `<dir>/<timestamp>-<uuid>.md`, creando la
+/// carpeta en modo `0700` si falta. `dir` es `None` cuando no se pudo resolver la
+/// carpeta de reportes: entonces falla con el motivo, sin escribir nada. Síncrona
+/// (toca el disco): la corre `deliver` en un hilo de bloqueo, y es el punto que
+/// cubren las pruebas pasándole un directorio temporal.
+pub(crate) fn write_report(dir: Option<&Path>, report: &str) -> Result<ReportReceipt, Error> {
+    let dir =
+        dir.ok_or_else(|| Error::Backend("no se pudo resolver la carpeta de reportes".into()))?;
     std::fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
-        .create(&dir)
+        .create(dir)
         .map_err(|error| {
             Error::Backend(format!("no se pudo crear la carpeta de reportes: {error}"))
         })?;

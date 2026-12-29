@@ -28,6 +28,9 @@ pub mod calendar;
 pub mod contacts;
 pub mod dbus;
 pub mod diagnostics;
+/// El envoltorio de D-Bus de la habilidad de diagnóstico (`DbusHealthSource`),
+/// aparte para excluirlo de cobertura; se reexporta por `diagnostics`.
+pub(crate) mod diagnostics_dbus;
 pub mod files;
 pub mod logs;
 pub mod mail;
