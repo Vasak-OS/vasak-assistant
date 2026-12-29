@@ -466,3 +466,168 @@ async fn una_llamada_que_no_responde_se_corta_por_plazo_en_vez_de_esperar_para_s
         other => panic!("se esperaba Backend por plazo, vino {other:?}"),
     }
 }
+
+// ── La escritura del reporte a disco ────────────────────────────────────────────
+
+/// Un directorio temporal único por prueba, que se borra al soltarlo (aun si la
+/// prueba falla). `tempfile` no es dependencia del crate: se arma a mano.
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("vasak-diagnostics-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).expect("crear el directorio temporal");
+        Self(path)
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        // Si una prueba dejó una carpeta sin permisos, se restauran para borrar.
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+use std::os::unix::fs::PermissionsExt;
+
+fn mode_of(path: &Path) -> u32 {
+    std::fs::metadata(path)
+        .expect("metadata")
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+#[test]
+fn el_reporte_se_escribe_con_el_contenido_exacto_en_la_carpeta_dada() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("reports");
+    let report = "# Reporte\n\nla unidad foo.service falló\n";
+
+    let receipt = write_report(Some(&dir), report).expect("debe escribir");
+
+    let path = PathBuf::from(&receipt.location);
+    assert_eq!(path.parent(), Some(dir.as_path()), "en la carpeta pedida");
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), report);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+}
+
+#[test]
+fn el_nombre_del_reporte_es_timestamp_guion_uuid_md() {
+    let tmp = TempDir::new();
+    let receipt = write_report(Some(&tmp.0), "x").unwrap();
+
+    let name = Path::new(&receipt.location)
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let stem = name.strip_suffix(".md").expect("termina en .md");
+    let (ts, id) = stem.split_once('-').expect("timestamp-uuid");
+    assert!(ts.parse::<u64>().is_ok(), "timestamp numérico: {ts}");
+    assert!(uuid::Uuid::parse_str(id).is_ok(), "uuid válido: {id}");
+}
+
+#[test]
+fn dos_reportes_seguidos_no_se_pisan() {
+    let tmp = TempDir::new();
+    let first = write_report(Some(&tmp.0), "uno").unwrap();
+    let second = write_report(Some(&tmp.0), "dos").unwrap();
+
+    assert_ne!(first.location, second.location);
+    assert_eq!(std::fs::read_to_string(first.location).unwrap(), "uno");
+    assert_eq!(std::fs::read_to_string(second.location).unwrap(), "dos");
+}
+
+#[test]
+fn la_carpeta_de_reportes_nueva_se_crea_con_permisos_0700() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("reports");
+
+    write_report(Some(&dir), "x").unwrap();
+
+    assert_eq!(mode_of(&dir), 0o700);
+}
+
+#[test]
+fn una_carpeta_anidada_inexistente_se_crea_y_se_escribe_igual() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("sub").join("dir");
+    assert!(!dir.exists());
+
+    let receipt = write_report(Some(&dir), "anidado").unwrap();
+
+    assert!(dir.is_dir());
+    assert_eq!(
+        std::fs::read_to_string(receipt.location).unwrap(),
+        "anidado"
+    );
+}
+
+#[test]
+fn sin_carpeta_resuelta_el_reporte_falla_con_motivo_y_sin_panico() {
+    let error = write_report(None, "x").expect_err("sin carpeta debe fallar");
+
+    match error {
+        Error::Backend(message) => {
+            assert!(message.contains("carpeta de reportes"), "{message}")
+        }
+        other => panic!("error inesperado: {other:?}"),
+    }
+}
+
+#[test]
+fn una_carpeta_que_es_un_archivo_falla_al_crearla() {
+    let tmp = TempDir::new();
+    let blocker = tmp.0.join("archivo");
+    std::fs::write(&blocker, "soy un archivo").unwrap();
+
+    let error = write_report(Some(&blocker.join("reports")), "x").expect_err("debe fallar");
+
+    match error {
+        Error::Backend(message) => assert!(message.contains("no se pudo crear"), "{message}"),
+        other => panic!("error inesperado: {other:?}"),
+    }
+}
+
+#[test]
+fn una_carpeta_sin_permiso_de_escritura_falla_al_escribir() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("ro");
+    std::fs::create_dir(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
+    // Como root los permisos no frenan nada: no hay nada que probar.
+    if std::fs::write(dir.join("sonda"), "").is_ok() {
+        return;
+    }
+
+    let error = write_report(Some(&dir), "x").expect_err("debe fallar");
+
+    match error {
+        Error::Backend(message) => assert!(message.contains("no se pudo escribir"), "{message}"),
+        other => panic!("error inesperado: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn el_sink_de_archivo_entrega_el_reporte_y_el_recibo_apunta_al_archivo() {
+    let tmp = TempDir::new();
+    let dir = tmp.0.join("a").join("b");
+    let sink = FileReportSink::with_dir(dir.clone());
+
+    let receipt = sink.deliver("reporte entregado".into()).await.unwrap();
+
+    let path = PathBuf::from(&receipt.location);
+    assert!(path.starts_with(&dir));
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "reporte entregado");
+}
+
+#[tokio::test]
+async fn el_sink_sin_carpeta_resuelta_falla_sin_fingir_que_guardó() {
+    let sink = FileReportSink { dir: None };
+
+    let error = sink.deliver("x".into()).await.expect_err("debe fallar");
+
+    assert!(matches!(error, Error::Backend(_)));
+}
