@@ -6979,3 +6979,157 @@ mod provider_tests {
         assert_eq!(clean_arg("a b"), Some("a b".to_owned()));
     }
 }
+
+/// El diagnóstico del sistema: la ruta del reporte en el mensaje de confirmación y la
+/// capacidad sin el servicio de salud (sin bus de sistema la habilidad no se registra).
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use crate::skills::diagnostics::{
+        DiagnosticsSkill, ReportReceipt, ReportSink, SystemHealthSource,
+    };
+    use crate::skills::SkillRegistry;
+    use crate::test_support::{memory_off, FakeBackend, FixedKey, FixedLabel};
+    use vasak_system_protocol::{Crash, FailedUnit};
+
+    const OWNER: &str = ":1.1";
+    const REPORT_PATH: &str = "/home/prueba/reportes/20260101-abc.md";
+
+    /// Una fuente de salud que responde bien y vacía.
+    struct HealthyHealth;
+
+    impl SystemHealthSource for HealthyHealth {
+        fn failed_units(&self) -> BoxFuture<'_, Result<Vec<FailedUnit>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn recent_crashes(&self, _max: u32) -> BoxFuture<'_, Result<Vec<Crash>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn summary(&self) -> BoxFuture<'_, Result<(u32, u32), Error>> {
+            Box::pin(async { Ok((0, 0)) })
+        }
+        fn probe(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    /// Un sink que "guarda" en una ruta conocida.
+    struct KnownPathSink;
+
+    impl ReportSink for KnownPathSink {
+        fn deliver(&self, _report: String) -> BoxFuture<'_, Result<ReportReceipt, Error>> {
+            Box::pin(async {
+                Ok(ReportReceipt {
+                    location: REPORT_PATH.into(),
+                })
+            })
+        }
+    }
+
+    /// El backend de prueba, pero con un modelo que admite herramientas.
+    struct ToolsBackend(FakeBackend);
+
+    impl ModelBackend for ToolsBackend {
+        fn info(&self) -> vasak_assistant_protocol::ModelInfo {
+            self.0.info()
+        }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+            self.0.models()
+        }
+        fn active_model(
+            &self,
+        ) -> BoxFuture<'_, Result<vasak_assistant_protocol::ModelInfo, BackendError>> {
+            self.0.active_model()
+        }
+        fn chat<'a>(
+            &'a self,
+            messages: &'a [Message],
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
+            self.0.chat(messages)
+        }
+        fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    fn diagnostics_skill() -> Arc<DiagnosticsSkill> {
+        Arc::new(DiagnosticsSkill::new(
+            Arc::new(HealthyHealth),
+            Arc::new(KnownPathSink),
+        ))
+    }
+
+    fn service_with(skills: Vec<Arc<dyn crate::skills::Skill>>) -> AssistantService {
+        AssistantService {
+            mail: Arc::new(MailChat {
+                skills: SkillRegistry::new(skills),
+                ..MailChat::default()
+            }),
+            backend: Arc::new(ToolsBackend(FakeBackend::replying("hola"))),
+            conversations: Arc::default(),
+            remote_allowed: false,
+            secrets: FixedKey::new(None),
+            memory: memory_off(),
+            labels: FixedLabel::none(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sin_la_habilidad_de_diagnostico_registrada_la_capacidad_no_esta_disponible() {
+        // Sin bus de sistema, `main` no registra la habilidad: el servicio arranca igual
+        // y la capacidad se informa no disponible, nunca rota.
+        let service = service_with(Vec::new());
+        let capability = service.diagnostics_capability(false).await;
+        assert_eq!(capability.domain, DOMAIN_DIAGNOSTICS);
+        assert!(!capability.available);
+        assert!(
+            capability.reason.contains("no está disponible"),
+            "{}",
+            capability.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn con_la_habilidad_registrada_y_el_servicio_sano_la_capacidad_esta_disponible() {
+        let service = service_with(vec![diagnostics_skill()]);
+        let capability = service.diagnostics_capability(false).await;
+        assert!(capability.available, "{}", capability.reason);
+        assert!(capability.reason.is_empty());
+    }
+
+    #[tokio::test]
+    async fn al_confirmar_un_reporte_el_mensaje_dice_donde_quedo_guardado() {
+        let service = service_with(vec![diagnostics_skill()]);
+        let skill = diagnostics_skill();
+        let (action, execute) = crate::test_support::tool_pending(
+            &*skill,
+            "report_problem",
+            serde_json::json!({"title": "nginx no levanta", "details": "falla al boot"}),
+        )
+        .await
+        .unwrap();
+        service
+            .mail
+            .pending
+            .lock()
+            .insert(OWNER, &action.conversation_id, action.clone(), execute);
+
+        let message = service.confirm_pending(OWNER, &action.id).await.unwrap();
+        assert!(message.starts_with("Reporte guardado en "), "{message}");
+        assert!(message.contains(REPORT_PATH), "{message}");
+        assert!(!message.contains("cola"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn el_execute_de_report_problem_devuelve_la_ruta_del_recibo() {
+        let skill = diagnostics_skill();
+        let (_, execute) = crate::test_support::tool_pending(
+            &*skill,
+            "report_problem",
+            serde_json::json!({"title": "algo falla"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(execute().await.unwrap(), Some(REPORT_PATH.to_owned()));
+    }
+}
