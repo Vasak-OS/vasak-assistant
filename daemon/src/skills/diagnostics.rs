@@ -420,3 +420,7 @@ impl Skill for DiagnosticsSkill {
         self.source.probe()
     }
 }
+
+#[cfg(test)]
+#[path = "diagnostics_tests.rs"]
+mod tests;
