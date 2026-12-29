@@ -243,7 +243,7 @@ impl Skill for FakeSkill {
                             if fails {
                                 Err(Error::Backend("no se pudo encolar".into()))
                             } else {
-                                Ok(())
+                                Ok(None)
                             }
                         })
                     });
@@ -308,6 +308,7 @@ fn mail_chat(skill: Option<Arc<FakeSkill>>, perm: Arc<FakePerm>, share: bool) ->
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     })
 }
 
@@ -713,7 +714,7 @@ async fn confirmar_un_movimiento_informa_que_el_archivo_se_movio() {
     let execute: SendAction = Box::new(move || {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         })
     });
     r.service
@@ -748,7 +749,7 @@ async fn confirmar_la_creacion_de_un_evento_una_tarea_o_un_contacto_lo_informa()
         let execute: SendAction = Box::new(move || {
             Box::pin(async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             })
         });
         r.service
@@ -1470,7 +1471,7 @@ fn action(id: &str) -> PendingAction {
 }
 
 fn noop() -> SendAction {
-    Box::new(|| Box::pin(async { Ok(()) }))
+    Box::new(|| Box::pin(async { Ok(None) }))
 }
 
 #[test]
@@ -1719,6 +1720,7 @@ fn duo(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -1916,6 +1918,7 @@ async fn calendar_capability(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false)
         .calendar_capability(confined)
@@ -2118,6 +2121,7 @@ fn pair(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -2303,6 +2307,7 @@ async fn contacts_capability(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false)
         .contacts_capability(confined)
@@ -2662,6 +2667,7 @@ async fn files_capability(
         share_contacts_with_remote: true,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false).files_capability(confined).await
 }

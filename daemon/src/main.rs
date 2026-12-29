@@ -147,6 +147,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // verificador de permisos necesita ese otro bus: por el de sesión el nombre
     // no está y toda consulta de permiso fallaría.
     let permissions_bus = skills::dbus::permission_bus().await?;
+    // La salud del sistema (unidades fallidas y crashes) la sirve
+    // `vasak-system-health` en el bus de **sistema** (es de la máquina, no de la
+    // sesión): la habilidad de diagnóstico le habla por una conexión aparte, como
+    // el verificador de permisos tiene la suya.
+    //
+    // El bus de sistema es **opcional**, igual que el broker web: sin él (p. ej. un
+    // build de depuración con `VASAK_PERMISSIONS_TEST_ROOT`, donde `permission_bus`
+    // usa el de sesión), el arranque no se cae —la habilidad de diagnóstico no se
+    // registra y la capacidad se ve no disponible, nunca rota (decisión 2)—.
+    let system_bus = match Connection::system().await {
+        Ok(bus) => Some(bus),
+        Err(error) => {
+            warn!(%error, "sin bus de sistema: la habilidad de diagnóstico queda sin registrar");
+            None
+        }
+    };
     let mut skill_list: Vec<Arc<dyn skills::Skill>> = vec![
         Arc::new(skills::mail::MailSkill::new(skills_bus.clone())),
         Arc::new(skills::calendar::CalendarSkill::new(skills_bus.clone())),
@@ -169,6 +185,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             skills::system::ProcSource::new(),
         ))),
     ];
+    // El diagnóstico del sistema lee la salud de la máquina (unidades fallidas y
+    // crashes) del servicio `vasak-system-health` en el bus de sistema, y arma un
+    // reporte del problema a un archivo local (sin red; el reporte lo confirma la
+    // persona antes de escribirse). Como la web por el broker: sin bus de sistema no
+    // se registra, y la capacidad se ve no disponible.
+    if let Some(system_bus) = system_bus {
+        skill_list.push(Arc::new(skills::diagnostics::DiagnosticsSkill::new(
+            Arc::new(skills::diagnostics::DbusHealthSource::new(system_bus)),
+            Arc::new(skills::diagnostics::FileReportSink::new()),
+        )));
+    }
     // La web va por el broker (el único con red); sin broker (socket caído o
     // backend rechazado) no se registra, y la capacidad se ve no disponible.
     if let Some(broker) = web_broker {
@@ -187,6 +214,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         share_files_with_remote: settings.share_files_with_remote,
         share_logs_with_remote: settings.share_logs_with_remote,
         share_status_with_remote: settings.share_status_with_remote,
+        share_diagnostics_with_remote: settings.share_diagnostics_with_remote,
     });
     let service = AssistantService {
         backend,

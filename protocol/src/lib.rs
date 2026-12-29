@@ -128,11 +128,17 @@ pub const DOMAIN_MEMORY: &str = "memory";
 /// El estado del sistema (CPU, memoria, batería, red, procesos): lo lee la
 /// habilidad `system` directo de `/proc` y `/sys`, sin servicio ni red.
 pub const DOMAIN_STATUS: &str = "status";
+/// El diagnóstico del sistema: la habilidad `diagnostics` lee la salud de la
+/// máquina (unidades fallidas y crashes) por D-Bus del servicio
+/// `vasak-system-health` y puede armar un reporte del problema. Aparte de
+/// `status` (que lee `/proc`/`/sys`): mira el estado del sistema, no el uso de
+/// recursos.
+pub const DOMAIN_DIAGNOSTICS: &str = "diagnostics";
 pub const DOMAIN_LOGS: &str = "logs";
 pub const DOMAIN_REMOTE_BACKENDS: &str = "remote_backends";
 
 /// Todos los dominios, en el orden en que se informan.
-pub const DOMAINS: [&str; 9] = [
+pub const DOMAINS: [&str; 10] = [
     DOMAIN_MAIL,
     DOMAIN_CALENDAR,
     DOMAIN_CONTACTS,
@@ -140,6 +146,7 @@ pub const DOMAINS: [&str; 9] = [
     DOMAIN_WEB,
     DOMAIN_MEMORY,
     DOMAIN_STATUS,
+    DOMAIN_DIAGNOSTICS,
     DOMAIN_LOGS,
     DOMAIN_REMOTE_BACKENDS,
 ];
@@ -793,8 +800,8 @@ mod tests {
     }
 
     #[test]
-    fn los_dominios_son_nueve_sin_repetirse_y_terminan_en_remote_backends() {
-        assert_eq!(DOMAINS.len(), 9);
+    fn los_dominios_son_diez_sin_repetirse_y_terminan_en_remote_backends() {
+        assert_eq!(DOMAINS.len(), 10);
         let mut sorted = DOMAINS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
@@ -812,16 +819,20 @@ mod tests {
     }
 
     #[test]
-    fn el_estado_del_sistema_va_justo_antes_de_los_logs_y_con_su_nombre_propio() {
+    fn el_estado_y_el_diagnostico_van_antes_de_los_logs_y_con_su_nombre_propio() {
         assert_eq!(DOMAIN_STATUS, "status");
+        assert_eq!(DOMAIN_DIAGNOSTICS, "diagnostics");
         let n = DOMAINS.len();
-        assert_eq!(DOMAINS[n - 3], DOMAIN_STATUS);
+        assert_eq!(DOMAINS[n - 4], DOMAIN_STATUS);
+        assert_eq!(DOMAINS[n - 3], DOMAIN_DIAGNOSTICS);
         assert_eq!(DOMAINS[n - 2], DOMAIN_LOGS);
-        assert_eq!(
-            DOMAINS.iter().filter(|&&d| d == DOMAIN_STATUS).count(),
-            1,
-            "no se repite"
-        );
+        for domain in [DOMAIN_STATUS, DOMAIN_DIAGNOSTICS] {
+            assert_eq!(
+                DOMAINS.iter().filter(|&&d| d == domain).count(),
+                1,
+                "{domain} no se repite"
+            );
+        }
     }
 
     #[test]

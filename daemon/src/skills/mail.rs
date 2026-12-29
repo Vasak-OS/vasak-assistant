@@ -206,18 +206,19 @@ impl MailSkill {
         // El envío se corre recién al confirmar. Captura una copia de la
         // conexión y el borrador completo; el borrador no viaja a la persona.
         let connection = self.connection.clone();
-        let execute = Box::new(move || -> BoxFuture<'static, Result<(), Error>> {
-            Box::pin(async move {
-                let proxy =
-                    zbus::Proxy::new(&connection, ACCOUNTS_SERVICE, SYNC_PATH, SYNC_INTERFACE)
-                        .await
-                        .map_err(backend_error)?;
-                // `not_before` vacío: "cuando se pueda". Con plazo: si se vence,
-                // el resultado es desconocido (el correo pudo haber salido) y no
-                // se reintenta.
-                let args = (account_id, draft, String::new());
-                let send = proxy.call::<_, _, String>("SendMessage", &args);
-                let _queued: String = match tokio::time::timeout(SEND_TIMEOUT, send).await {
+        let execute = Box::new(
+            move || -> BoxFuture<'static, Result<Option<String>, Error>> {
+                Box::pin(async move {
+                    let proxy =
+                        zbus::Proxy::new(&connection, ACCOUNTS_SERVICE, SYNC_PATH, SYNC_INTERFACE)
+                            .await
+                            .map_err(backend_error)?;
+                    // `not_before` vacío: "cuando se pueda". Con plazo: si se vence,
+                    // el resultado es desconocido (el correo pudo haber salido) y no
+                    // se reintenta.
+                    let args = (account_id, draft, String::new());
+                    let send = proxy.call::<_, _, String>("SendMessage", &args);
+                    let _queued: String = match tokio::time::timeout(SEND_TIMEOUT, send).await {
                     Ok(result) => result.map_err(backend_error)?,
                     Err(_) => {
                         return Err(Error::Backend(
@@ -226,9 +227,10 @@ impl MailSkill {
                         ))
                     }
                 };
-                Ok(())
-            })
-        });
+                    Ok(None)
+                })
+            },
+        );
 
         Ok(ToolOutcome::Pending { action, execute })
     }

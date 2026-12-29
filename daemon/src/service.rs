@@ -27,8 +27,8 @@ use zbus::{interface, Connection};
 
 use vasak_assistant_protocol::{
     Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, Role,
-    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_LOGS,
-    DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB,
+    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
+    DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB,
     MAX_TOOL_ITERATIONS,
 };
 
@@ -203,6 +203,13 @@ impl AssistantService {
             .find(|capability| capability.domain == DOMAIN_STATUS)
         {
             *slot = status;
+        }
+        let diagnostics = self.diagnostics_capability(confined).await;
+        if let Some(slot) = all
+            .iter_mut()
+            .find(|capability| capability.domain == DOMAIN_DIAGNOSTICS)
+        {
+            *slot = diagnostics;
         }
         call.done();
         all
@@ -446,10 +453,10 @@ impl AssistantService {
     /// dispara Configuración aparte. `AccessDenied` para un llamador confinado: no
     /// puede ensanchar lo que las habilidades comparten ni a qué llegan.
     ///
-    /// Firma de argumentos `bbbbbbbbasasas`, en ese orden: `share_memory`,
+    /// Firma de argumentos `bbbbbbbbbasasas`, en ese orden: `share_memory`,
     /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`,
-    /// `share_logs`, `logs_allow_system`, `share_status`, luego `files_roots`,
-    /// `web_allowed_hosts` y por último `logs_allowed_units`.
+    /// `share_logs`, `logs_allow_system`, `share_status`, `share_diagnostics`,
+    /// luego `files_roots`, `web_allowed_hosts` y por último `logs_allowed_units`.
     // Los campos del contrato D-Bus más el `header` y la `connection` que inyecta
     // zbus pasan el tope de clippy; son todos del alcance, no hay nada que agrupar.
     #[allow(clippy::too_many_arguments)]
@@ -465,6 +472,7 @@ impl AssistantService {
         share_logs: bool,
         logs_allow_system: bool,
         share_status: bool,
+        share_diagnostics: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
         logs_allowed_units: Vec<String>,
@@ -481,6 +489,7 @@ impl AssistantService {
                 share_logs,
                 logs_allow_system,
                 share_status,
+                share_diagnostics,
                 files_roots,
                 web_allowed_hosts,
                 logs_allowed_units,
@@ -493,12 +502,12 @@ impl AssistantService {
 
     /// El alcance fino guardado en `scope.json`, tal cual:
     /// `(share_memory, share_mail, share_calendar, share_contacts, share_files,
-    /// share_logs, logs_allow_system, share_status, files_roots, web_allowed_hosts,
-    /// logs_allowed_units)`, respuesta `(bbbbbbbbasasas)` en ese orden. Para que el
-    /// panel de Configuración muestre lo que hay. **Gateado con `deny_confined`**, a
-    /// diferencia de `GetProvider`: las rutas, los hosts y las unidades revelan datos
-    /// de la persona (qué carpetas, qué sitios, qué servicios), y el único cliente
-    /// legítimo es el panel.
+    /// share_logs, logs_allow_system, share_status, share_diagnostics, files_roots,
+    /// web_allowed_hosts, logs_allowed_units)`, respuesta `(bbbbbbbbbasasas)` en ese
+    /// orden. Para que el panel de Configuración muestre lo que hay. **Gateado con
+    /// `deny_confined`**, a diferencia de `GetProvider`: las rutas, los hosts y las
+    /// unidades revelan datos de la persona (qué carpetas, qué sitios, qué
+    /// servicios), y el único cliente legítimo es el panel.
     #[allow(clippy::type_complexity)]
     async fn get_scope(
         &self,
@@ -506,6 +515,7 @@ impl AssistantService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<
         (
+            bool,
             bool,
             bool,
             bool,
@@ -1165,18 +1175,24 @@ impl AssistantService {
     pub async fn confirm_pending(&self, owner: &str, action_id: &str) -> Result<String, Error> {
         let entry = self.mail.pending.lock().take(action_id, owner)?;
         let kind = entry.kind.clone();
-        (entry.execute)().await?;
+        // El `execute` devuelve un detalle opcional de cómo quedó la acción: hoy, la
+        // ruta del reporte guardado (`report_problem`).
+        let detail = (entry.execute)().await?;
         // El mensaje de cierre depende de la acción: `AccountsSync.SendMessage`
         // vuelve al aceptar el draft en la cola, no al entregarlo (se informa eso,
-        // no «Enviado»); un movimiento ya ocurrió cuando el `rename` volvió bien.
+        // no «Enviado»); un movimiento ya ocurrió cuando el `rename` volvió bien; un
+        // reporte lleva la ruta donde quedó guardado.
         Ok(match kind.as_str() {
-            "move_file" => MOVED_FILE,
-            "create_event" => CREATED_EVENT,
-            "create_task" => CREATED_TASK,
-            "create_contact" => CREATED_CONTACT,
-            _ => QUEUED_FOR_SEND,
-        }
-        .to_owned())
+            "move_file" => MOVED_FILE.to_owned(),
+            "create_event" => CREATED_EVENT.to_owned(),
+            "create_task" => CREATED_TASK.to_owned(),
+            "create_contact" => CREATED_CONTACT.to_owned(),
+            "report_problem" => match detail {
+                Some(location) => format!("{REPORT_SAVED} {location}"),
+                None => REPORT_SAVED.to_owned(),
+            },
+            _ => QUEUED_FOR_SEND.to_owned(),
+        })
     }
 
     /// Descarta una acción pendiente sin ejecutarla.
@@ -1339,6 +1355,7 @@ impl AssistantService {
         share_logs: bool,
         logs_allow_system: bool,
         share_status: bool,
+        share_diagnostics: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
         logs_allowed_units: Vec<String>,
@@ -1355,6 +1372,7 @@ impl AssistantService {
             logs_allow_system,
             logs_allowed_units,
             share_status_with_remote: share_status,
+            share_diagnostics_with_remote: share_diagnostics,
         };
         // Asume un único escritor de `scope.json`: `set_scope` está detrás de
         // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
@@ -1366,14 +1384,15 @@ impl AssistantService {
 
     /// El alcance fino guardado, tal cual: `(share_memory, share_mail,
     /// share_calendar, share_contacts, share_files, share_logs, logs_allow_system,
-    /// share_status, files_roots, web_allowed_hosts, logs_allowed_units)`. Espejo de
-    /// [`Self::read_provider_selection`]: la lectura toca el disco
-    /// (`spawn_blocking`); un fallo del hilo deja el alcance por omisión (nada
-    /// compartido, sin raíces, hosts ni unidades).
+    /// share_status, share_diagnostics, files_roots, web_allowed_hosts,
+    /// logs_allowed_units)`. Espejo de [`Self::read_provider_selection`]: la lectura
+    /// toca el disco (`spawn_blocking`); un fallo del hilo deja el alcance por
+    /// omisión (nada compartido, sin raíces, hosts ni unidades).
     #[allow(clippy::type_complexity)]
     pub async fn read_scope_selection(
         &self,
     ) -> (
+        bool,
         bool,
         bool,
         bool,
@@ -1397,6 +1416,7 @@ impl AssistantService {
                 scope.share_logs_with_remote,
                 scope.logs_allow_system,
                 scope.share_status_with_remote,
+                scope.share_diagnostics_with_remote,
                 scope.lince_files_roots,
                 scope.web_allowed_hosts,
                 scope.logs_allowed_units,
@@ -1543,6 +1563,9 @@ const MOVED_FILE: &str = "Archivo movido";
 const CREATED_EVENT: &str = "Evento creado";
 const CREATED_TASK: &str = "Tarea creada";
 const CREATED_CONTACT: &str = "Contacto creado";
+/// El prefijo del mensaje de cierre del reporte: se completa con la ruta donde
+/// quedó guardado (p. ej. «Reporte guardado en /…/reports/…md»).
+const REPORT_SAVED: &str = "Reporte guardado en";
 
 /// Cuántas llamadas a herramienta puede ejecutar un turno en total, sumadas
 /// sobre todas las respuestas del modelo. [`MAX_TOOL_ITERATIONS`] sólo acota
@@ -1914,6 +1937,50 @@ impl AssistantService {
         }
         Capability {
             domain: DOMAIN_STATUS.to_owned(),
+            available: true,
+            reason: String::new(),
+        }
+    }
+
+    /// La capacidad del diagnóstico del sistema, resuelta de verdad: la habilidad,
+    /// el modelo (local o remoto consentido, con soporte de herramientas) y que el
+    /// servicio de salud del sistema responda (`probe`). No disponible, nunca rota.
+    pub async fn diagnostics_capability(&self, confined: bool) -> Capability {
+        let unavailable = |reason: &str| Capability {
+            domain: DOMAIN_DIAGNOSTICS.to_owned(),
+            available: false,
+            reason: reason.to_owned(),
+        };
+        if confined {
+            return unavailable("No disponible para aplicaciones confinadas.");
+        }
+        let Some(skill) = self.mail.skills.for_domain(DOMAIN_DIAGNOSTICS) else {
+            return unavailable("Todavía no está disponible en esta versión del asistente.");
+        };
+        match self.backend.active_model().await {
+            Ok(model) if model.local || self.mail.shares_with_remote(DOMAIN_DIAGNOSTICS) => {}
+            Ok(_) => {
+                return unavailable(
+                    "El modelo es remoto y el diagnóstico del sistema no se comparte con un proveedor remoto.",
+                )
+            }
+            Err(BackendError::NotAllowed(_)) => {
+                return unavailable(
+                    "El modelo no está permitido: corre en la nube y falta «allow_remote».",
+                )
+            }
+            Err(_) => return unavailable("El modelo no responde."),
+        }
+        if !self.backend.active_supports_tools().await.unwrap_or(false) {
+            return unavailable(
+                "El modelo actual no admite herramientas: no puede diagnosticar el sistema.",
+            );
+        }
+        if !skill.probe().await {
+            return unavailable("El servicio de salud del sistema no está disponible.");
+        }
+        Capability {
+            domain: DOMAIN_DIAGNOSTICS.to_owned(),
             available: true,
             reason: String::new(),
         }
@@ -6753,6 +6820,7 @@ mod provider_tests {
                         false,
                         false,
                         true,
+                        false,
                         files_roots,
                         hosts,
                         Vec::<String>::new(),
@@ -6767,6 +6835,7 @@ mod provider_tests {
             &self,
         ) -> Result<
             (
+                bool,
                 bool,
                 bool,
                 bool,
@@ -6813,6 +6882,7 @@ mod provider_tests {
                 false,
                 false,
                 true,
+                false,
                 vec!["~/Documentos".to_owned()],
                 vec!["docs.rs".to_owned()],
                 Vec::<String>::new(),
@@ -6843,6 +6913,7 @@ mod provider_tests {
         assert_eq!(
             rig.get_scope().await.unwrap(),
             (
+                false,
                 false,
                 false,
                 false,
@@ -6906,5 +6977,159 @@ mod provider_tests {
         assert_eq!(clean_arg("  \t\n "), None);
         assert_eq!(clean_arg("  openai "), Some("openai".to_owned()));
         assert_eq!(clean_arg("a b"), Some("a b".to_owned()));
+    }
+}
+
+/// El diagnóstico del sistema: la ruta del reporte en el mensaje de confirmación y la
+/// capacidad sin el servicio de salud (sin bus de sistema la habilidad no se registra).
+#[cfg(test)]
+mod diagnostics_tests {
+    use super::*;
+    use crate::skills::diagnostics::{
+        DiagnosticsSkill, ReportReceipt, ReportSink, SystemHealthSource,
+    };
+    use crate::skills::SkillRegistry;
+    use crate::test_support::{memory_off, FakeBackend, FixedKey, FixedLabel};
+    use vasak_system_protocol::{Crash, FailedUnit};
+
+    const OWNER: &str = ":1.1";
+    const REPORT_PATH: &str = "/home/prueba/reportes/20260101-abc.md";
+
+    /// Una fuente de salud que responde bien y vacía.
+    struct HealthyHealth;
+
+    impl SystemHealthSource for HealthyHealth {
+        fn failed_units(&self) -> BoxFuture<'_, Result<Vec<FailedUnit>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn recent_crashes(&self, _max: u32) -> BoxFuture<'_, Result<Vec<Crash>, Error>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn summary(&self) -> BoxFuture<'_, Result<(u32, u32), Error>> {
+            Box::pin(async { Ok((0, 0)) })
+        }
+        fn probe(&self) -> BoxFuture<'_, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    /// Un sink que "guarda" en una ruta conocida.
+    struct KnownPathSink;
+
+    impl ReportSink for KnownPathSink {
+        fn deliver(&self, _report: String) -> BoxFuture<'_, Result<ReportReceipt, Error>> {
+            Box::pin(async {
+                Ok(ReportReceipt {
+                    location: REPORT_PATH.into(),
+                })
+            })
+        }
+    }
+
+    /// El backend de prueba, pero con un modelo que admite herramientas.
+    struct ToolsBackend(FakeBackend);
+
+    impl ModelBackend for ToolsBackend {
+        fn info(&self) -> vasak_assistant_protocol::ModelInfo {
+            self.0.info()
+        }
+        fn models(&self) -> BoxFuture<'_, Result<Vec<String>, BackendError>> {
+            self.0.models()
+        }
+        fn active_model(
+            &self,
+        ) -> BoxFuture<'_, Result<vasak_assistant_protocol::ModelInfo, BackendError>> {
+            self.0.active_model()
+        }
+        fn chat<'a>(
+            &'a self,
+            messages: &'a [Message],
+        ) -> BoxFuture<'a, Result<String, BackendError>> {
+            self.0.chat(messages)
+        }
+        fn active_supports_tools(&self) -> BoxFuture<'_, Result<bool, BackendError>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    fn diagnostics_skill() -> Arc<DiagnosticsSkill> {
+        Arc::new(DiagnosticsSkill::new(
+            Arc::new(HealthyHealth),
+            Arc::new(KnownPathSink),
+        ))
+    }
+
+    fn service_with(skills: Vec<Arc<dyn crate::skills::Skill>>) -> AssistantService {
+        AssistantService {
+            mail: Arc::new(MailChat {
+                skills: SkillRegistry::new(skills),
+                ..MailChat::default()
+            }),
+            backend: Arc::new(ToolsBackend(FakeBackend::replying("hola"))),
+            conversations: Arc::default(),
+            remote_allowed: false,
+            secrets: FixedKey::new(None),
+            memory: memory_off(),
+            labels: FixedLabel::none(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sin_la_habilidad_de_diagnostico_registrada_la_capacidad_no_esta_disponible() {
+        // Sin bus de sistema, `main` no registra la habilidad: el servicio arranca igual
+        // y la capacidad se informa no disponible, nunca rota.
+        let service = service_with(Vec::new());
+        let capability = service.diagnostics_capability(false).await;
+        assert_eq!(capability.domain, DOMAIN_DIAGNOSTICS);
+        assert!(!capability.available);
+        assert!(
+            capability.reason.contains("no está disponible"),
+            "{}",
+            capability.reason
+        );
+    }
+
+    #[tokio::test]
+    async fn con_la_habilidad_registrada_y_el_servicio_sano_la_capacidad_esta_disponible() {
+        let service = service_with(vec![diagnostics_skill()]);
+        let capability = service.diagnostics_capability(false).await;
+        assert!(capability.available, "{}", capability.reason);
+        assert!(capability.reason.is_empty());
+    }
+
+    #[tokio::test]
+    async fn al_confirmar_un_reporte_el_mensaje_dice_donde_quedo_guardado() {
+        let service = service_with(vec![diagnostics_skill()]);
+        let skill = diagnostics_skill();
+        let (action, execute) = crate::test_support::tool_pending(
+            &*skill,
+            "report_problem",
+            serde_json::json!({"title": "nginx no levanta", "details": "falla al boot"}),
+        )
+        .await
+        .unwrap();
+        service
+            .mail
+            .pending
+            .lock()
+            .insert(OWNER, &action.conversation_id, action.clone(), execute);
+
+        let message = service.confirm_pending(OWNER, &action.id).await.unwrap();
+        assert!(message.starts_with("Reporte guardado en "), "{message}");
+        assert!(message.contains(REPORT_PATH), "{message}");
+        assert!(!message.contains("cola"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn el_execute_de_report_problem_devuelve_la_ruta_del_recibo() {
+        let skill = diagnostics_skill();
+        let (_, execute) = crate::test_support::tool_pending(
+            &*skill,
+            "report_problem",
+            serde_json::json!({"title": "algo falla"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(execute().await.unwrap(), Some(REPORT_PATH.to_owned()));
     }
 }
