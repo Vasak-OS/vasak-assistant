@@ -55,6 +55,11 @@ regex = "1"
 unicode-normalization = "0.1"
 sha2 = "0.11"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+# El contrato D-Bus del servicio de salud del sistema (unidades fallidas y
+# crashes), que la habilidad `diagnostics` consulta en el bus de sistema. Trae el
+# `SystemHealthProxy` async en zbus 5 (la misma versión del workspace), así que no
+# suma otra copia de zbus.
+vasak-system-protocol = "0.1"
 
 [dev-dependencies]
 # Las pruebas del demonio usan la captura del registro compartida del crate `ipc`.

@@ -27,8 +27,8 @@ use zbus::{interface, Connection};
 
 use vasak_assistant_protocol::{
     Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, Role,
-    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_LOGS,
-    DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB,
+    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
+    DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB,
     MAX_TOOL_ITERATIONS,
 };
 
@@ -203,6 +203,13 @@ impl AssistantService {
             .find(|capability| capability.domain == DOMAIN_STATUS)
         {
             *slot = status;
+        }
+        let diagnostics = self.diagnostics_capability(confined).await;
+        if let Some(slot) = all
+            .iter_mut()
+            .find(|capability| capability.domain == DOMAIN_DIAGNOSTICS)
+        {
+            *slot = diagnostics;
         }
         call.done();
         all
@@ -446,10 +453,10 @@ impl AssistantService {
     /// dispara Configuración aparte. `AccessDenied` para un llamador confinado: no
     /// puede ensanchar lo que las habilidades comparten ni a qué llegan.
     ///
-    /// Firma de argumentos `bbbbbbbbasasas`, en ese orden: `share_memory`,
+    /// Firma de argumentos `bbbbbbbbbasasas`, en ese orden: `share_memory`,
     /// `share_mail`, `share_calendar`, `share_contacts`, `share_files`,
-    /// `share_logs`, `logs_allow_system`, `share_status`, luego `files_roots`,
-    /// `web_allowed_hosts` y por último `logs_allowed_units`.
+    /// `share_logs`, `logs_allow_system`, `share_status`, `share_diagnostics`,
+    /// luego `files_roots`, `web_allowed_hosts` y por último `logs_allowed_units`.
     // Los campos del contrato D-Bus más el `header` y la `connection` que inyecta
     // zbus pasan el tope de clippy; son todos del alcance, no hay nada que agrupar.
     #[allow(clippy::too_many_arguments)]
@@ -465,6 +472,7 @@ impl AssistantService {
         share_logs: bool,
         logs_allow_system: bool,
         share_status: bool,
+        share_diagnostics: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
         logs_allowed_units: Vec<String>,
@@ -481,6 +489,7 @@ impl AssistantService {
                 share_logs,
                 logs_allow_system,
                 share_status,
+                share_diagnostics,
                 files_roots,
                 web_allowed_hosts,
                 logs_allowed_units,
@@ -493,12 +502,12 @@ impl AssistantService {
 
     /// El alcance fino guardado en `scope.json`, tal cual:
     /// `(share_memory, share_mail, share_calendar, share_contacts, share_files,
-    /// share_logs, logs_allow_system, share_status, files_roots, web_allowed_hosts,
-    /// logs_allowed_units)`, respuesta `(bbbbbbbbasasas)` en ese orden. Para que el
-    /// panel de Configuración muestre lo que hay. **Gateado con `deny_confined`**, a
-    /// diferencia de `GetProvider`: las rutas, los hosts y las unidades revelan datos
-    /// de la persona (qué carpetas, qué sitios, qué servicios), y el único cliente
-    /// legítimo es el panel.
+    /// share_logs, logs_allow_system, share_status, share_diagnostics, files_roots,
+    /// web_allowed_hosts, logs_allowed_units)`, respuesta `(bbbbbbbbbasasas)` en ese
+    /// orden. Para que el panel de Configuración muestre lo que hay. **Gateado con
+    /// `deny_confined`**, a diferencia de `GetProvider`: las rutas, los hosts y las
+    /// unidades revelan datos de la persona (qué carpetas, qué sitios, qué
+    /// servicios), y el único cliente legítimo es el panel.
     #[allow(clippy::type_complexity)]
     async fn get_scope(
         &self,
@@ -506,6 +515,7 @@ impl AssistantService {
         #[zbus(connection)] connection: &Connection,
     ) -> Result<
         (
+            bool,
             bool,
             bool,
             bool,
@@ -1339,6 +1349,7 @@ impl AssistantService {
         share_logs: bool,
         logs_allow_system: bool,
         share_status: bool,
+        share_diagnostics: bool,
         files_roots: Vec<String>,
         web_allowed_hosts: Vec<String>,
         logs_allowed_units: Vec<String>,
@@ -1355,6 +1366,7 @@ impl AssistantService {
             logs_allow_system,
             logs_allowed_units,
             share_status_with_remote: share_status,
+            share_diagnostics_with_remote: share_diagnostics,
         };
         // Asume un único escritor de `scope.json`: `set_scope` está detrás de
         // `deny_confined` y la carpeta de estado no la escriben las apps confinadas.
@@ -1366,14 +1378,15 @@ impl AssistantService {
 
     /// El alcance fino guardado, tal cual: `(share_memory, share_mail,
     /// share_calendar, share_contacts, share_files, share_logs, logs_allow_system,
-    /// share_status, files_roots, web_allowed_hosts, logs_allowed_units)`. Espejo de
-    /// [`Self::read_provider_selection`]: la lectura toca el disco
-    /// (`spawn_blocking`); un fallo del hilo deja el alcance por omisión (nada
-    /// compartido, sin raíces, hosts ni unidades).
+    /// share_status, share_diagnostics, files_roots, web_allowed_hosts,
+    /// logs_allowed_units)`. Espejo de [`Self::read_provider_selection`]: la lectura
+    /// toca el disco (`spawn_blocking`); un fallo del hilo deja el alcance por
+    /// omisión (nada compartido, sin raíces, hosts ni unidades).
     #[allow(clippy::type_complexity)]
     pub async fn read_scope_selection(
         &self,
     ) -> (
+        bool,
         bool,
         bool,
         bool,
@@ -1397,6 +1410,7 @@ impl AssistantService {
                 scope.share_logs_with_remote,
                 scope.logs_allow_system,
                 scope.share_status_with_remote,
+                scope.share_diagnostics_with_remote,
                 scope.lince_files_roots,
                 scope.web_allowed_hosts,
                 scope.logs_allowed_units,
@@ -1914,6 +1928,50 @@ impl AssistantService {
         }
         Capability {
             domain: DOMAIN_STATUS.to_owned(),
+            available: true,
+            reason: String::new(),
+        }
+    }
+
+    /// La capacidad del diagnóstico del sistema, resuelta de verdad: la habilidad,
+    /// el modelo (local o remoto consentido, con soporte de herramientas) y que el
+    /// servicio de salud del sistema responda (`probe`). No disponible, nunca rota.
+    pub async fn diagnostics_capability(&self, confined: bool) -> Capability {
+        let unavailable = |reason: &str| Capability {
+            domain: DOMAIN_DIAGNOSTICS.to_owned(),
+            available: false,
+            reason: reason.to_owned(),
+        };
+        if confined {
+            return unavailable("No disponible para aplicaciones confinadas.");
+        }
+        let Some(skill) = self.mail.skills.for_domain(DOMAIN_DIAGNOSTICS) else {
+            return unavailable("Todavía no está disponible en esta versión del asistente.");
+        };
+        match self.backend.active_model().await {
+            Ok(model) if model.local || self.mail.shares_with_remote(DOMAIN_DIAGNOSTICS) => {}
+            Ok(_) => {
+                return unavailable(
+                    "El modelo es remoto y el diagnóstico del sistema no se comparte con un proveedor remoto.",
+                )
+            }
+            Err(BackendError::NotAllowed(_)) => {
+                return unavailable(
+                    "El modelo no está permitido: corre en la nube y falta «allow_remote».",
+                )
+            }
+            Err(_) => return unavailable("El modelo no responde."),
+        }
+        if !self.backend.active_supports_tools().await.unwrap_or(false) {
+            return unavailable(
+                "El modelo actual no admite herramientas: no puede diagnosticar el sistema.",
+            );
+        }
+        if !skill.probe().await {
+            return unavailable("El servicio de salud del sistema no está disponible.");
+        }
+        Capability {
+            domain: DOMAIN_DIAGNOSTICS.to_owned(),
             available: true,
             reason: String::new(),
         }
@@ -6753,6 +6811,7 @@ mod provider_tests {
                         false,
                         false,
                         true,
+                        false,
                         files_roots,
                         hosts,
                         Vec::<String>::new(),
@@ -6767,6 +6826,7 @@ mod provider_tests {
             &self,
         ) -> Result<
             (
+                bool,
                 bool,
                 bool,
                 bool,
@@ -6813,6 +6873,7 @@ mod provider_tests {
                 false,
                 false,
                 true,
+                false,
                 vec!["~/Documentos".to_owned()],
                 vec!["docs.rs".to_owned()],
                 Vec::<String>::new(),
@@ -6843,6 +6904,7 @@ mod provider_tests {
         assert_eq!(
             rig.get_scope().await.unwrap(),
             (
+                false,
                 false,
                 false,
                 false,

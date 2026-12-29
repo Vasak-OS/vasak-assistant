@@ -308,6 +308,7 @@ fn mail_chat(skill: Option<Arc<FakeSkill>>, perm: Arc<FakePerm>, share: bool) ->
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     })
 }
 
@@ -1719,6 +1720,7 @@ fn duo(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -1916,6 +1918,7 @@ async fn calendar_capability(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false)
         .calendar_capability(confined)
@@ -2118,6 +2121,7 @@ fn pair(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     let service = build(backend.clone(), chat, false);
     let conversation = service.conversations.lock().create(OWNER, false).unwrap();
@@ -2303,6 +2307,7 @@ async fn contacts_capability(
         share_files_with_remote: false,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false)
         .contacts_capability(confined)
@@ -2662,6 +2667,7 @@ async fn files_capability(
         share_contacts_with_remote: true,
         share_logs_with_remote: false,
         share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
     });
     build(backend, chat, false).files_capability(confined).await
 }

@@ -529,7 +529,7 @@ dependencies = [
  "libc",
  "option-ext",
  "redox_users",
- "windows-sys 0.61.2",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -1627,7 +1627,7 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys",
- "windows-sys 0.52.0",
+ "windows-sys 0.101.0",
 ]
 
 [[package]]
@@ -2237,6 +2237,7 @@ dependencies = [
  "vasak-assistant-broker",
  "vasak-assistant-ipc",
  "vasak-assistant-protocol",
+ "vasak-system-protocol",
  "zbus",
  "zeroize",
 ]
@@ -2264,6 +2265,16 @@ version = "0.3.51"
 dependencies = [
  "serde",
  "tokio",
+ "zbus",
+]
+
+[[package]]
+name = "vasak-system-protocol"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5bd9e8068352bd226dfdce43e7750c192028c095e985c949d7051887e64a1a1"
+dependencies = [
+ "serde",
  "zbus",
 ]
 

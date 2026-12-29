@@ -20,13 +20,14 @@ use std::time::{Duration, Instant};
 
 use crate::backend::{BoxFuture, ToolDef};
 use vasak_assistant_protocol::{
-    Error, PendingAction, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_FILES, DOMAIN_LOGS, DOMAIN_MAIL,
-    DOMAIN_STATUS, DOMAIN_WEB,
+    Error, PendingAction, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
+    DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_STATUS, DOMAIN_WEB,
 };
 
 pub mod calendar;
 pub mod contacts;
 pub mod dbus;
+pub mod diagnostics;
 pub mod files;
 pub mod logs;
 pub mod mail;
@@ -65,6 +66,14 @@ pub const PERMISSION_LOGS: &str = "logs";
 /// procesos de su propio uid. El recurso `status` acota qué se expone (procesos,
 /// uso de CPU y memoria) y que la persona lo haya consentido.
 pub const PERMISSION_STATUS: &str = "status";
+
+/// El recurso de permiso del diagnóstico del sistema. Como `status`, `files`,
+/// `web` y `logs`, es consentimiento y visibilidad, no una frontera: el
+/// diagnóstico (unidades fallidas y crashes) lo sirve `vasak-system-health` en el
+/// bus de sistema, que decide qué expone; el recurso `diagnostics` acota que la
+/// persona lo haya consentido. El reporte del problema, además, pasa por una
+/// confirmación humana ([`ToolOutcome::Pending`]).
+pub const PERMISSION_DIAGNOSTICS: &str = "diagnostics";
 
 /// Cuánto vive una acción pendiente antes de vencer. Pasado eso, confirmarla da
 /// `NotFound`: un borrador viejo no se manda por una confirmación tardía.
@@ -320,6 +329,11 @@ pub struct MailChat {
     /// las demás. Por omisión `false`: con un remoto, el dominio no sale ni se
     /// ofrecen sus herramientas.
     pub share_status_with_remote: bool,
+    /// `share_diagnostics_with_remote` de `vasak.conf`: lo mismo para el
+    /// diagnóstico del sistema (unidades fallidas y crashes). Decisión propia,
+    /// aparte de las demás. Por omisión `false`: con un remoto, el dominio no sale
+    /// ni se ofrecen sus herramientas.
+    pub share_diagnostics_with_remote: bool,
 }
 
 impl MailChat {
@@ -333,6 +347,7 @@ impl MailChat {
             DOMAIN_FILES => self.share_files_with_remote,
             DOMAIN_LOGS => self.share_logs_with_remote,
             DOMAIN_STATUS => self.share_status_with_remote,
+            DOMAIN_DIAGNOSTICS => self.share_diagnostics_with_remote,
             // El contenido web es público, y el allowlist + SSRF del broker acotan a
             // qué hosts se llega: aun con un modelo remoto, sólo alcanza los sitios
             // que la persona habilitó. Por eso la web se comparte siempre (no hay un
@@ -355,6 +370,7 @@ impl Default for MailChat {
             share_files_with_remote: false,
             share_logs_with_remote: false,
             share_status_with_remote: false,
+            share_diagnostics_with_remote: false,
         }
     }
 }

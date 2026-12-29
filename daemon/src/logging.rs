@@ -394,6 +394,7 @@ mod startup_tests {
             web_allowed_hosts: Vec::new(),
             share_logs_with_remote: false,
             share_status_with_remote: false,
+            share_diagnostics_with_remote: false,
             logs_allow_system: false,
             logs_allowed_units: Vec::new(),
         }

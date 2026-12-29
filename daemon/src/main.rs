@@ -147,6 +147,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // verificador de permisos necesita ese otro bus: por el de sesión el nombre
     // no está y toda consulta de permiso fallaría.
     let permissions_bus = skills::dbus::permission_bus().await?;
+    // La salud del sistema (unidades fallidas y crashes) la sirve
+    // `vasak-system-health` en el bus de **sistema** (es de la máquina, no de la
+    // sesión): la habilidad de diagnóstico le habla por una conexión aparte, como
+    // el verificador de permisos tiene la suya.
+    let system_bus = Connection::system().await?;
     let mut skill_list: Vec<Arc<dyn skills::Skill>> = vec![
         Arc::new(skills::mail::MailSkill::new(skills_bus.clone())),
         Arc::new(skills::calendar::CalendarSkill::new(skills_bus.clone())),
@@ -168,6 +173,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Arc::new(skills::system::SystemStatusSkill::new(Arc::new(
             skills::system::ProcSource::new(),
         ))),
+        // El diagnóstico del sistema lee la salud de la máquina (unidades fallidas y
+        // crashes) del servicio `vasak-system-health` en el bus de sistema, y arma
+        // un reporte del problema a un archivo local (sin red; el reporte lo
+        // confirma la persona antes de escribirse).
+        Arc::new(skills::diagnostics::DiagnosticsSkill::new(
+            Arc::new(skills::diagnostics::DbusHealthSource::new(system_bus)),
+            Arc::new(skills::diagnostics::FileReportSink::new()),
+        )),
     ];
     // La web va por el broker (el único con red); sin broker (socket caído o
     // backend rechazado) no se registra, y la capacidad se ve no disponible.
@@ -187,6 +200,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         share_files_with_remote: settings.share_files_with_remote,
         share_logs_with_remote: settings.share_logs_with_remote,
         share_status_with_remote: settings.share_status_with_remote,
+        share_diagnostics_with_remote: settings.share_diagnostics_with_remote,
     });
     let service = AssistantService {
         backend,
