@@ -243,7 +243,7 @@ impl Skill for FakeSkill {
                             if fails {
                                 Err(Error::Backend("no se pudo encolar".into()))
                             } else {
-                                Ok(())
+                                Ok(None)
                             }
                         })
                     });
@@ -714,7 +714,7 @@ async fn confirmar_un_movimiento_informa_que_el_archivo_se_movio() {
     let execute: SendAction = Box::new(move || {
         Box::pin(async move {
             counter.fetch_add(1, Ordering::SeqCst);
-            Ok(())
+            Ok(None)
         })
     });
     r.service
@@ -749,7 +749,7 @@ async fn confirmar_la_creacion_de_un_evento_una_tarea_o_un_contacto_lo_informa()
         let execute: SendAction = Box::new(move || {
             Box::pin(async move {
                 counter.fetch_add(1, Ordering::SeqCst);
-                Ok(())
+                Ok(None)
             })
         });
         r.service
@@ -1471,7 +1471,7 @@ fn action(id: &str) -> PendingAction {
 }
 
 fn noop() -> SendAction {
-    Box::new(|| Box::pin(async { Ok(()) }))
+    Box::new(|| Box::pin(async { Ok(None) }))
 }
 
 #[test]

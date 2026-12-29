@@ -294,35 +294,41 @@ impl FilesSkill {
         // afuera. Clona lo que la resolución necesita.
         let roots = self.roots.clone();
         let deny = self.deny.clone();
-        let execute = Box::new(move || -> BoxFuture<'static, Result<(), Error>> {
-            Box::pin(async move {
-                // La parte de filesystem es bloqueante; va a un hilo de bloqueo
-                // para no trabar el runtime.
-                tokio::task::spawn_blocking(move || {
-                    let Some(source) = within_scope(&roots, &deny, &from_raw) else {
-                        return Err(Error::InvalidArgs(
-                            "el origen ya no está dentro del alcance".into(),
-                        ));
-                    };
-                    if !source.is_file() {
-                        return Err(Error::InvalidArgs("el origen ya no es un archivo".into()));
-                    }
-                    let Some(target) = resolve_destination(&roots, &deny, &to_raw) else {
-                        return Err(Error::InvalidArgs(
-                            "el destino ya no sirve: apareció algo ahí o salió del alcance".into(),
-                        ));
-                    };
-                    if source == target {
-                        return Err(Error::InvalidArgs(
-                            "el origen y el destino son el mismo archivo".into(),
-                        ));
-                    }
-                    rename_no_replace(&source, &target)
+        let execute = Box::new(
+            move || -> BoxFuture<'static, Result<Option<String>, Error>> {
+                Box::pin(async move {
+                    // La parte de filesystem es bloqueante; va a un hilo de bloqueo
+                    // para no trabar el runtime.
+                    tokio::task::spawn_blocking(move || {
+                        let Some(source) = within_scope(&roots, &deny, &from_raw) else {
+                            return Err(Error::InvalidArgs(
+                                "el origen ya no está dentro del alcance".into(),
+                            ));
+                        };
+                        if !source.is_file() {
+                            return Err(Error::InvalidArgs("el origen ya no es un archivo".into()));
+                        }
+                        let Some(target) = resolve_destination(&roots, &deny, &to_raw) else {
+                            return Err(Error::InvalidArgs(
+                                "el destino ya no sirve: apareció algo ahí o salió del alcance"
+                                    .into(),
+                            ));
+                        };
+                        if source == target {
+                            return Err(Error::InvalidArgs(
+                                "el origen y el destino son el mismo archivo".into(),
+                            ));
+                        }
+                        rename_no_replace(&source, &target)
+                    })
+                    .await
+                    .map_err(|e| Error::Backend(format!("no se pudo mover: {e}")))??;
+                    // Un movimiento no tiene ruta que devolver al mensaje de cierre: el
+                    // handler lo arma por su `kind`.
+                    Ok(None)
                 })
-                .await
-                .map_err(|e| Error::Backend(format!("no se pudo mover: {e}")))?
-            })
-        });
+            },
+        );
         Ok(ToolOutcome::Pending { action, execute })
     }
 }

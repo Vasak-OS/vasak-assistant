@@ -306,12 +306,17 @@ impl DiagnosticsSkill {
             format!("Guardar un reporte del problema: «{safe_title}»"),
         );
         let sink = self.sink.clone();
-        let execute = Box::new(move || -> BoxFuture<'static, Result<(), Error>> {
-            Box::pin(async move {
-                sink.deliver(report).await?;
-                Ok(())
-            })
-        });
+        let execute = Box::new(
+            move || -> BoxFuture<'static, Result<Option<String>, Error>> {
+                Box::pin(async move {
+                    // La ruta del archivo guardado (`location` del recibo) viaja al
+                    // mensaje de finalización: el handler la muestra en vez del genérico
+                    // de la cola de envío.
+                    let receipt = sink.deliver(report).await?;
+                    Ok(Some(receipt.location))
+                })
+            },
+        );
         Ok(ToolOutcome::Pending { action, execute })
     }
 }

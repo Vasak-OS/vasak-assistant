@@ -85,7 +85,12 @@ pub const PENDING_TTL: Duration = Duration::from_secs(180);
 /// La ejecución diferida de una acción pendiente (encolar el correo). Se guarda
 /// en el registro y se corre recién al confirmar. Es `FnOnce` porque una acción
 /// se ejecuta una sola vez.
-pub type SendAction = Box<dyn FnOnce() -> BoxFuture<'static, Result<(), Error>> + Send>;
+///
+/// Devuelve un detalle opcional de cómo quedó la acción, para el mensaje de
+/// finalización: hoy la ruta del reporte guardado (`report_problem`). Las acciones
+/// que no tienen nada que decir devuelven `None` y el handler arma el mensaje por
+/// su `kind`.
+pub type SendAction = Box<dyn FnOnce() -> BoxFuture<'static, Result<Option<String>, Error>> + Send>;
 
 /// Lo que produce una herramienta: un resultado textual para devolverle al
 /// modelo, o una acción que la persona tiene que confirmar antes de que ocurra.

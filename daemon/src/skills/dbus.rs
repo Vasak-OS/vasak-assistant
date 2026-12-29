@@ -67,12 +67,12 @@ pub(crate) fn store_create(
     args: (String, String, String, String),
 ) -> super::SendAction {
     Box::new(
-        move || -> crate::backend::BoxFuture<'static, Result<(), Error>> {
+        move || -> crate::backend::BoxFuture<'static, Result<Option<String>, Error>> {
             Box::pin(async move {
                 let proxy = store_proxy(&connection).await?;
                 let _created: String =
                     call_with_timeout(CALL_TIMEOUT, proxy.call(method, &args)).await?;
-                Ok(())
+                Ok(None)
             })
         },
     )

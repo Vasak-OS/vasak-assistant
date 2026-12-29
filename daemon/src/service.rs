@@ -1175,18 +1175,24 @@ impl AssistantService {
     pub async fn confirm_pending(&self, owner: &str, action_id: &str) -> Result<String, Error> {
         let entry = self.mail.pending.lock().take(action_id, owner)?;
         let kind = entry.kind.clone();
-        (entry.execute)().await?;
+        // El `execute` devuelve un detalle opcional de cómo quedó la acción: hoy, la
+        // ruta del reporte guardado (`report_problem`).
+        let detail = (entry.execute)().await?;
         // El mensaje de cierre depende de la acción: `AccountsSync.SendMessage`
         // vuelve al aceptar el draft en la cola, no al entregarlo (se informa eso,
-        // no «Enviado»); un movimiento ya ocurrió cuando el `rename` volvió bien.
+        // no «Enviado»); un movimiento ya ocurrió cuando el `rename` volvió bien; un
+        // reporte lleva la ruta donde quedó guardado.
         Ok(match kind.as_str() {
-            "move_file" => MOVED_FILE,
-            "create_event" => CREATED_EVENT,
-            "create_task" => CREATED_TASK,
-            "create_contact" => CREATED_CONTACT,
-            _ => QUEUED_FOR_SEND,
-        }
-        .to_owned())
+            "move_file" => MOVED_FILE.to_owned(),
+            "create_event" => CREATED_EVENT.to_owned(),
+            "create_task" => CREATED_TASK.to_owned(),
+            "create_contact" => CREATED_CONTACT.to_owned(),
+            "report_problem" => match detail {
+                Some(location) => format!("{REPORT_SAVED} {location}"),
+                None => REPORT_SAVED.to_owned(),
+            },
+            _ => QUEUED_FOR_SEND.to_owned(),
+        })
     }
 
     /// Descarta una acción pendiente sin ejecutarla.
@@ -1557,6 +1563,9 @@ const MOVED_FILE: &str = "Archivo movido";
 const CREATED_EVENT: &str = "Evento creado";
 const CREATED_TASK: &str = "Tarea creada";
 const CREATED_CONTACT: &str = "Contacto creado";
+/// El prefijo del mensaje de cierre del reporte: se completa con la ruta donde
+/// quedó guardado (p. ej. «Reporte guardado en /…/reports/…md»).
+const REPORT_SAVED: &str = "Reporte guardado en";
 
 /// Cuántas llamadas a herramienta puede ejecutar un turno en total, sumadas
 /// sobre todas las respuestas del modelo. [`MAX_TOOL_ITERATIONS`] sólo acota
