@@ -703,11 +703,45 @@ fn rename_no_replace_rechaza_una_ruta_fuera_de_las_raices() {
 #[test]
 fn open_dir_beneath_no_sigue_un_symlink_en_un_componente_intermedio() {
     let t = tree();
-    t.write("root/real/x.txt", "x");
+    // El descendiente EXISTE: `enlace/nested` resuelve a `real/nested`. Si el opener
+    // siguiera el symlink, abriría bien; el rechazo prueba que no lo sigue.
+    t.write("root/real/nested/x.txt", "x");
     std::os::unix::fs::symlink(t.root.join("real"), t.root.join("enlace")).unwrap();
+    assert!(std::fs::metadata(t.root.join("enlace/nested"))
+        .unwrap()
+        .is_dir());
     assert!(open_dir_beneath(&t.root, &t.root.join("real")).is_ok());
+    assert!(open_dir_beneath(&t.root, &t.root.join("real/nested")).is_ok());
     assert!(open_dir_beneath(&t.root, &t.root.join("enlace")).is_err());
-    assert!(open_dir_beneath(&t.root, &t.root.join("enlace/real")).is_err());
+    assert!(open_dir_beneath(&t.root, &t.root.join("enlace/nested")).is_err());
+}
+
+/// Devuelve los permisos de una carpeta a 0o755 al salir (incluso si el test
+/// entra en pánico), para que el `remove_dir_all` del `Tmp` pueda limpiar.
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+    }
+}
+
+#[test]
+fn rename_no_replace_mueve_a_traves_de_una_carpeta_solo_busqueda() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree();
+    let source = t.write("root/traverse/data/a.txt", "hola");
+    let source = std::fs::canonicalize(source).unwrap();
+    let traverse = t.root.join("traverse");
+    let _restore = RestoreMode(traverse.clone());
+    // `--x------`: se puede atravesar pero no listar ni leer.
+    std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let target = source.with_file_name("b.txt");
+    let roots = vec![std::fs::canonicalize(&t.root).unwrap()];
+    rename_no_replace(&roots, &source, &target).unwrap();
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola");
 }
 
 // ── new y probe ─────────────────────────────────────────────────────────────────

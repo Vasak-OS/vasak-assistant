@@ -551,9 +551,10 @@ fn split_parent(path: &Path) -> Result<(&Path, &OsStr), Error> {
 /// Abre la carpeta `dir` (ya canónica y contenida en `root`) devolviendo un
 /// descriptor que la nombra, **sin seguir symlinks** en ningún componente por
 /// debajo de `root`. Ancla en `root` —la raíz canónica, el punto de confianza— y
-/// baja componente a componente con `openat(O_NOFOLLOW)`: si entre la validación y
-/// esta apertura un directorio intermedio pasó a ser un symlink, `openat` falla con
-/// `ELOOP` y el movimiento se rechaza en vez de desviarse afuera del alcance. Es el
+/// baja componente a componente con `openat(O_PATH|O_DIRECTORY|O_NOFOLLOW)`: si entre
+/// la validación y esta apertura un directorio intermedio pasó a ser un symlink,
+/// `openat` falla con `ENOTDIR` (el enlace no es carpeta) y el movimiento se rechaza
+/// en vez de desviarse afuera del alcance. Es el
 /// equivalente, hecho a mano con descriptores, de `openat2(RESOLVE_BENEATH)`.
 /// Cualquier error de apertura es un rechazo, nunca una segunda resolución abierta.
 fn open_dir_beneath(root: &Path, dir: &Path) -> Result<OwnedFd, Error> {
@@ -574,14 +575,21 @@ fn open_dir_beneath(root: &Path, dir: &Path) -> Result<OwnedFd, Error> {
     Ok(dirfd)
 }
 
-/// `openat(parent, name, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`; sin `parent`,
-/// un `open` de la ruta `name` (el ancla). `O_NOFOLLOW` **sin** `O_PATH` hace que un
-/// componente final que es un symlink falle con `ELOOP`: es justo lo que corta el
-/// escape del alcance. `O_DIRECTORY` exige que sea una carpeta.
+/// `openat(parent, name, O_PATH|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`; sin `parent`,
+/// un `open` de la ruta `name` (el ancla). La combinación corta el escape del alcance
+/// y no pide más permiso del necesario:
+/// - `O_NOFOLLOW` no sigue el componente final; con `O_PATH` un symlink se "abriría"
+///   como el enlace mismo, pero `O_DIRECTORY` entonces lo rechaza con `ENOTDIR`
+///   (un enlace no es carpeta). Así un componente symlink no deja pasar.
+/// - `O_PATH` (en vez de `O_RDONLY`) abre la carpeta sin requerir permiso de lectura:
+///   un directorio sólo-búsqueda (modo `0100`, `--x`) se puede atravesar pero no leer,
+///   y el movimiento legítimo a través de él —que el `renameat2` absoluto previo sí
+///   hacía— se preserva. El descriptor `O_PATH` sirve igual como `dirfd` de `openat`
+///   y `renameat2`.
 fn open_dir_nofollow(parent: Option<&OwnedFd>, name: &OsStr) -> Result<OwnedFd, Error> {
     let name = CString::new(name.as_bytes())
         .map_err(|_| Error::InvalidArgs("la ruta tiene un NUL".into()))?;
-    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_PATH | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     let fd = match parent {
         Some(parent) => unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) },
         None => unsafe { libc::open(name.as_ptr(), flags) },
