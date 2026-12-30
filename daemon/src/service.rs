@@ -28,8 +28,8 @@ use zbus::{interface, Connection};
 use vasak_assistant_protocol::{
     Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, Role,
     ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
-    DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB,
-    MAX_TOOL_ITERATIONS,
+    DOMAIN_HELP, DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS,
+    DOMAIN_WEB, MAX_TOOL_ITERATIONS,
 };
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn};
@@ -189,6 +189,13 @@ impl AssistantService {
             .find(|capability| capability.domain == DOMAIN_WEB)
         {
             *slot = web;
+        }
+        let help = self.help_capability(confined).await;
+        if let Some(slot) = all
+            .iter_mut()
+            .find(|capability| capability.domain == DOMAIN_HELP)
+        {
+            *slot = help;
         }
         let logs = self.logs_capability(confined).await;
         if let Some(slot) = all
@@ -1123,11 +1130,15 @@ impl AssistantService {
                 .and_then(serde_json::Value::as_str)
                 .unwrap_or("")
         };
-        if !self
-            .mail
-            .permission
-            .check(skill.permission(), detail)
-            .await?
+        // Una habilidad sin recurso de permiso (la ayuda: documentación pública,
+        // sin datos de la persona) no pasa por la comprobación: no hay nada que
+        // consentir. El gate de compartir ya se aplicó arriba.
+        if !skill.permission().is_empty()
+            && !self
+                .mail
+                .permission
+                .check(skill.permission(), detail)
+                .await?
         {
             return Ok(ToolStep::result(format!(
                 "la persona no concedió el permiso «{}»",
@@ -1847,6 +1858,51 @@ impl AssistantService {
         }
         Capability {
             domain: DOMAIN_WEB.to_owned(),
+            available: true,
+            reason: String::new(),
+        }
+    }
+
+    /// La capacidad de la ayuda, resuelta de verdad: la habilidad registrada (sólo
+    /// si hay corpus instalado), el modelo (local o remoto —la documentación es
+    /// pública y no hay datos de la persona en juego, así que se comparte siempre—,
+    /// con soporte de herramientas) y que el corpus tenga documentos (`probe`). No
+    /// disponible, nunca rota. A diferencia de los demás dominios, no hay recurso de
+    /// permiso ni gate de compartir que mirar.
+    pub async fn help_capability(&self, confined: bool) -> Capability {
+        let unavailable = |reason: &str| Capability {
+            domain: DOMAIN_HELP.to_owned(),
+            available: false,
+            reason: reason.to_owned(),
+        };
+        if confined {
+            return unavailable("No disponible para aplicaciones confinadas.");
+        }
+        let Some(skill) = self.mail.skills.for_domain(DOMAIN_HELP) else {
+            return unavailable("No hay documentación local instalada para que Lince consulte.");
+        };
+        match self.backend.active_model().await {
+            Ok(model) if model.local || self.mail.shares_with_remote(DOMAIN_HELP) => {}
+            Ok(_) => return unavailable("El modelo es remoto y no se pudo consultar la ayuda."),
+            Err(BackendError::NotAllowed(_)) => {
+                return unavailable(
+                    "El modelo no está permitido: corre en la nube y falta «allow_remote».",
+                )
+            }
+            Err(_) => return unavailable("El modelo no responde."),
+        }
+        if !self.backend.active_supports_tools().await.unwrap_or(false) {
+            return unavailable(
+                "El modelo actual no admite herramientas: no puede consultar la documentación.",
+            );
+        }
+        // Sin documentos en el corpus, `probe` es falso: no hay documentación que
+        // consultar.
+        if !skill.probe().await {
+            return unavailable("No hay documentación local instalada para que Lince consulte.");
+        }
+        Capability {
+            domain: DOMAIN_HELP.to_owned(),
             available: true,
             reason: String::new(),
         }

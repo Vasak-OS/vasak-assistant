@@ -68,6 +68,16 @@ fn name_flags() -> zbus::fdo::RequestNameFlags {
     RequestNameFlags::DoNotQueue
 }
 
+/// La carpeta del corpus de ayuda que lee la habilidad `help`. Por omisión la que
+/// instala el paquete (`/usr/share/vasak-assistant/help`); `VASAK_ASSISTANT_HELP_CORPUS`
+/// la reemplaza, para pruebas y desarrollo. Es una carpeta de sólo lectura; **no se
+/// recorre el home**.
+fn help_corpus_dir() -> std::path::PathBuf {
+    std::env::var_os("VASAK_ASSISTANT_HELP_CORPUS")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from("/usr/share/vasak-assistant/help"))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     logging::init();
@@ -203,6 +213,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             broker,
             settings.web_allowed_hosts.clone(),
         )));
+    }
+    // La ayuda «cómo hacer las cosas» lee un corpus local de documentación (de sólo
+    // lectura, el que instala el paquete) y arma su índice en memoria al arrancar
+    // —**no recorre el home**—. Sin corpus (carpeta vacía o inexistente) no se
+    // registra, y la capacidad se ve no disponible, nunca rota. La carpeta se puede
+    // apuntar con `VASAK_ASSISTANT_HELP_CORPUS` (para pruebas y desarrollo); por
+    // omisión, la que instala el paquete.
+    match skills::help::HelpCorpus::from_dir(&help_corpus_dir()) {
+        Ok(corpus) if !corpus.is_empty() => {
+            info!(docs = corpus.len(), "corpus de ayuda cargado");
+            skill_list.push(Arc::new(skills::help::HelpSkill::new(Arc::new(corpus))));
+        }
+        Ok(_) => info!("sin corpus de ayuda: la capacidad de ayuda queda no disponible"),
+        Err(error) => {
+            warn!(%error, "no se pudo leer el corpus de ayuda: la capacidad queda no disponible")
+        }
     }
     let mail = Arc::new(skills::MailChat {
         skills: skills::SkillRegistry::new(skill_list),

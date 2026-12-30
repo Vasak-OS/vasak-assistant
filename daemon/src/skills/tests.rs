@@ -3492,3 +3492,184 @@ async fn run_tool_rechaza_el_estado_con_un_remoto_aunque_el_modelo_lo_pida_con_e
         .iter()
         .all(|(r, _)| r != PERMISSION_STATUS));
 }
+
+// ── La ayuda: sin permiso, sin gate de compartir ────────────────────────────────
+
+mod help {
+    use super::*;
+    use crate::skills::help::{HelpCorpus, HelpDoc, HelpSkill};
+    use vasak_assistant_protocol::DOMAIN_HELP;
+
+    fn skill() -> Arc<HelpSkill> {
+        Arc::new(HelpSkill::new(Arc::new(HelpCorpus::from_docs(vec![
+            HelpDoc {
+                title: "Conectar una cuenta de Google".into(),
+                source: "https://vasak.example/docs/cuentas-google".into(),
+                body: "Abrí Configuración y agregá la cuenta de Google.".into(),
+            },
+        ]))))
+    }
+
+    fn empty_skill() -> Arc<HelpSkill> {
+        Arc::new(HelpSkill::new(Arc::new(HelpCorpus::from_docs(vec![]))))
+    }
+
+    /// Un servicio con la ayuda registrada y un verificador de permisos que niega
+    /// todo: si la herramienta anduviera, es porque se saltea la comprobación.
+    fn rig(
+        backend: Arc<ToolBackend>,
+        skill: Arc<HelpSkill>,
+        perm: Arc<dyn PermissionCheck>,
+    ) -> (AssistantService, String) {
+        let chat = Arc::new(MailChat {
+            skills: SkillRegistry::new(vec![skill as Arc<dyn Skill>]),
+            permission: perm,
+            ..MailChat::default()
+        });
+        let service = build(backend, chat, false);
+        let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+        (service, conversation)
+    }
+
+    async fn turn(service: &AssistantService, conversation: &str) {
+        service
+            .chat_turn_with(
+                OWNER,
+                conversation,
+                "¿cómo agrego mi cuenta de Google?",
+                true,
+            )
+            .await
+            .unwrap();
+    }
+
+    fn results(backend: &ToolBackend) -> String {
+        format!("{:?}", backend.threads.lock())
+    }
+
+    #[tokio::test]
+    async fn search_help_se_ejecuta_sin_ningun_permiso_concedido() {
+        let backend = ToolBackend::new(vec![
+            call("search_help", json!({"query": "cuenta de Google"})),
+            text("listo"),
+        ]);
+        // `DenyPermission` niega todo: sin el salteo del permiso vacío, la
+        // herramienta volvería «no concedió el permiso».
+        let (service, conversation) = rig(backend.clone(), skill(), Arc::new(DenyPermission));
+        turn(&service, &conversation).await;
+        let seen = results(&backend);
+        assert!(!seen.contains("no concedió el permiso"), "{seen}");
+        assert!(
+            seen.contains("cuentas-google"),
+            "debe citar la fuente: {seen}"
+        );
+        assert!(seen.contains("Conectar una cuenta de Google"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn search_help_no_le_pregunta_nada_al_verificador_de_permisos() {
+        let backend = ToolBackend::new(vec![
+            call("search_help", json!({"query": "cuenta"})),
+            text("listo"),
+        ]);
+        let perm = FakePerm::new(false);
+        let (service, conversation) = rig(backend.clone(), skill(), perm.clone());
+        turn(&service, &conversation).await;
+        assert!(perm.asked.lock().is_empty(), "no hay nada que consentir");
+        assert!(results(&backend).contains("cuentas-google"));
+    }
+
+    #[tokio::test]
+    async fn la_ayuda_llega_enmarcada_como_dato_no_confiable() {
+        let backend = ToolBackend::new(vec![
+            call("search_help", json!({"query": "cuenta"})),
+            text("listo"),
+        ]);
+        let (service, conversation) = rig(backend.clone(), skill(), Arc::new(DenyPermission));
+        turn(&service, &conversation).await;
+        let threads = backend.threads.lock();
+        let contents = tool_contents(&threads[1]);
+        assert_eq!(contents.len(), 1);
+        assert!(contents[0].starts_with(crate::untrusted::TOOL_DATA_OPEN_PREFIX));
+    }
+
+    #[tokio::test]
+    async fn con_un_remoto_la_ayuda_se_ofrece_y_se_ejecuta() {
+        let backend = ToolBackend::remote(vec![
+            call("search_help", json!({"query": "cuenta"})),
+            text("listo"),
+        ]);
+        let (service, conversation) = rig(backend.clone(), skill(), Arc::new(DenyPermission));
+        turn(&service, &conversation).await;
+        assert_eq!(backend.offered_tools.lock()[0], 1);
+        assert!(results(&backend).contains("cuentas-google"));
+    }
+
+    #[test]
+    fn la_ayuda_se_comparte_con_un_remoto_sin_consentimiento_aparte() {
+        assert!(MailChat::default().shares_with_remote(DOMAIN_HELP));
+    }
+
+    // ── help_capability ──
+
+    async fn capability(
+        backend: Arc<ToolBackend>,
+        skill: Option<Arc<HelpSkill>>,
+        confined: bool,
+    ) -> vasak_assistant_protocol::Capability {
+        let chat = Arc::new(MailChat {
+            skills: SkillRegistry::new(skill.into_iter().map(|s| s as Arc<dyn Skill>).collect()),
+            permission: Arc::new(DenyPermission),
+            ..MailChat::default()
+        });
+        build(backend, chat, false).help_capability(confined).await
+    }
+
+    #[tokio::test]
+    async fn la_capacidad_de_ayuda_esta_disponible_con_corpus_y_modelo_con_herramientas() {
+        for backend in [ToolBackend::new(vec![]), ToolBackend::remote(vec![])] {
+            let cap = capability(backend, Some(skill()), false).await;
+            assert_eq!(cap.domain, DOMAIN_HELP);
+            assert!(cap.available && cap.reason.is_empty(), "{}", cap.reason);
+        }
+    }
+
+    #[tokio::test]
+    async fn la_capacidad_de_ayuda_no_esta_disponible_con_motivo_en_cada_caso_que_falta() {
+        let unreachable = ToolBackend::new(vec![]);
+        *unreachable.active_model_error.lock() = Some(BackendError::Unavailable("caído".into()));
+        let denied = ToolBackend::new(vec![]);
+        *denied.active_model_error.lock() = Some(BackendError::NotAllowed("nube".into()));
+        let cases = [
+            (
+                "confinado",
+                capability(ToolBackend::new(vec![]), Some(skill()), true).await,
+            ),
+            (
+                "sin habilidad (sin corpus)",
+                capability(ToolBackend::new(vec![]), None, false).await,
+            ),
+            (
+                "sin herramientas",
+                capability(ToolBackend::without_tools(), Some(skill()), false).await,
+            ),
+            (
+                "corpus sin documentos",
+                capability(ToolBackend::new(vec![]), Some(empty_skill()), false).await,
+            ),
+            (
+                "modelo caído",
+                capability(unreachable, Some(skill()), false).await,
+            ),
+            (
+                "modelo no permitido",
+                capability(denied, Some(skill()), false).await,
+            ),
+        ];
+        for (name, cap) in cases {
+            assert_eq!(cap.domain, DOMAIN_HELP, "{name}");
+            assert!(!cap.available, "{name}");
+            assert!(!cap.reason.is_empty(), "{name}");
+        }
+    }
+}
