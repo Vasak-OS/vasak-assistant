@@ -17,6 +17,9 @@
 //! en `vasak.conf`); por omisión ninguna, así que sin configurar nada la
 //! capacidad se ve no disponible. Nunca todo el disco por defecto.
 
+use std::ffi::{CString, OsStr};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde_json::{json, Value};
@@ -319,7 +322,7 @@ impl FilesSkill {
                                 "el origen y el destino son el mismo archivo".into(),
                             ));
                         }
-                        rename_no_replace(&source, &target)
+                        rename_no_replace(&roots, &source, &target)
                     })
                     .await
                     .map_err(|e| Error::Backend(format!("no se pudo mover: {e}")))??;
@@ -422,14 +425,16 @@ impl Skill for FilesSkill {
 /// la denylist; `None` si escapa el alcance. Canoniza antes de decidir, así que un
 /// symlink que apunta afuera se resuelve y se rechaza.
 ///
-/// Queda una ventana TOCTOU entre canonizar y abrir/mover (otro proceso podría
-/// intercambiar un componente por un symlink). No es un vector acá: el modelo sólo
-/// busca, lee y mueve dentro del alcance, y un proceso del propio usuario que sí
-/// podría ya toca esos archivos igual (Lince corre como el usuario, sin confinar).
-/// Por eso `move_file` revalida con esta misma función **en el momento de mover**:
-/// la contención se resuelve justo antes de la operación, no al proponerla. Si
-/// esta ruta llegara a quedar expuesta a un confinado, el endurecimiento sería
-/// `openat2(RESOLVE_BENEATH)`.
+/// Entre canonizar acá y **abrir** la ruta queda una ventana TOCTOU (otro proceso
+/// podría intercambiar un componente intermedio por un symlink que apunta afuera).
+/// Para `read_file` no se cierra, y no es un vector: el modelo sólo lee dentro del
+/// alcance, y un proceso del propio usuario ya toca esos archivos igual (Lince corre
+/// como el usuario, sin confinar). Para `move_file`, que **escribe** (crea el
+/// destino), sí se cierra: además de revalidar con esta función en el momento de
+/// mover, el movimiento no re-resuelve la ruta absoluta sino que abre las carpetas
+/// padre validadas sin seguir symlinks ([`open_dir_beneath`]) y hace un `renameat2`
+/// **relativo** a esos descriptores (el equivalente de `openat2(RESOLVE_BENEATH)`).
+/// Si `read_file` llegara a quedar expuesta a un confinado, se endurecería igual.
 fn within_scope(roots: &[PathBuf], deny: &[PathBuf], requested: &str) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from);
     let expanded = expand_tilde(requested, home.as_deref());
@@ -476,23 +481,45 @@ fn resolve_destination(roots: &[PathBuf], deny: &[PathBuf], requested: &str) -> 
     Some(target)
 }
 
-/// Mueve `source` a `target` **sin pisar** nada: `renameat2` con
-/// `RENAME_NOREPLACE` falla con `EEXIST` si el destino apareció entre el chequeo y
-/// el movimiento, en vez de reemplazarlo (lo que `std::fs::rename` sí haría). Así
-/// un archivo que aparece en el destino en plena carrera no se borra. `rename`
+/// Mueve `source` a `target` **sin pisar** nada y **sin una segunda resolución de
+/// symlinks** entre el chequeo y el movimiento.
+///
+/// `source` y `target` llegan ya canonizados y contenidos en una raíz (los validó
+/// [`within_scope`] / [`resolve_destination`] recién). El riesgo (CWE-367 / CWE-59)
+/// es que `renameat2` con rutas **absolutas** vuelve a resolver cada componente en
+/// el momento de la llamada: un directorio intermedio reemplazado por un symlink en
+/// esa ventana desviaría el movimiento afuera de las raíces validadas. Para cerrarlo
+/// se abren las **carpetas padre** con [`open_dir_beneath`], que baja componente a
+/// componente sin seguir symlinks, y se hace un `renameat2` **relativo** a esos
+/// descriptores con el nombre final: la operación cae exactamente en la carpeta
+/// validada, sin re-resolver la ruta absoluta.
+///
+/// `RENAME_NOREPLACE` se mantiene: falla con `EEXIST` si algo apareció en el destino
+/// entre el chequeo y el movimiento, en vez de reemplazarlo (lo que `std::fs::rename`
+/// sí haría), así un archivo que aparece ahí en plena carrera no se borra. `rename`
 /// entre discos distintos falla con `EXDEV` y se informa; no se copia-y-borra.
-fn rename_no_replace(source: &Path, target: &Path) -> Result<(), Error> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    let src = CString::new(source.as_os_str().as_bytes())
+fn rename_no_replace(roots: &[PathBuf], source: &Path, target: &Path) -> Result<(), Error> {
+    let (src_dir, src_name) = split_parent(source)?;
+    let (dst_dir, dst_name) = split_parent(target)?;
+    let src_root = roots
+        .iter()
+        .find(|root| src_dir.starts_with(root))
+        .ok_or_else(|| Error::Backend("el origen se salió del alcance".into()))?;
+    let dst_root = roots
+        .iter()
+        .find(|root| dst_dir.starts_with(root))
+        .ok_or_else(|| Error::Backend("el destino se salió del alcance".into()))?;
+    let src_fd = open_dir_beneath(src_root, src_dir)?;
+    let dst_fd = open_dir_beneath(dst_root, dst_dir)?;
+    let src = CString::new(src_name.as_bytes())
         .map_err(|_| Error::InvalidArgs("la ruta de origen tiene un NUL".into()))?;
-    let dst = CString::new(target.as_os_str().as_bytes())
+    let dst = CString::new(dst_name.as_bytes())
         .map_err(|_| Error::InvalidArgs("la ruta de destino tiene un NUL".into()))?;
     let rc = unsafe {
         libc::renameat2(
-            libc::AT_FDCWD,
+            src_fd.as_raw_fd(),
             src.as_ptr(),
-            libc::AT_FDCWD,
+            dst_fd.as_raw_fd(),
             dst.as_ptr(),
             libc::RENAME_NOREPLACE,
         )
@@ -507,6 +534,66 @@ fn rename_no_replace(source: &Path, target: &Path) -> Result<(), Error> {
         ));
     }
     Err(Error::Backend(format!("no se pudo mover: {err}")))
+}
+
+/// Parte una ruta en (carpeta padre, nombre final). Las rutas ya vienen canónicas y
+/// con un nombre de archivo normal; si alguna no tiene padre o nombre es un estado
+/// imposible y se rechaza (fail-closed).
+fn split_parent(path: &Path) -> Result<(&Path, &OsStr), Error> {
+    match (path.parent(), path.file_name()) {
+        (Some(dir), Some(name)) => Ok((dir, name)),
+        _ => Err(Error::Backend(
+            "la ruta no nombra un archivo dentro de una carpeta".into(),
+        )),
+    }
+}
+
+/// Abre la carpeta `dir` (ya canónica y contenida en `root`) devolviendo un
+/// descriptor que la nombra, **sin seguir symlinks** en ningún componente por
+/// debajo de `root`. Ancla en `root` —la raíz canónica, el punto de confianza— y
+/// baja componente a componente con `openat(O_NOFOLLOW)`: si entre la validación y
+/// esta apertura un directorio intermedio pasó a ser un symlink, `openat` falla con
+/// `ELOOP` y el movimiento se rechaza en vez de desviarse afuera del alcance. Es el
+/// equivalente, hecho a mano con descriptores, de `openat2(RESOLVE_BENEATH)`.
+/// Cualquier error de apertura es un rechazo, nunca una segunda resolución abierta.
+fn open_dir_beneath(root: &Path, dir: &Path) -> Result<OwnedFd, Error> {
+    let rel = dir
+        .strip_prefix(root)
+        .map_err(|_| Error::Backend("la carpeta quedó fuera de la raíz validada".into()))?;
+    // El ancla: la raíz canónica. Su propia ruta no tiene symlinks (se canonizó al
+    // armar la habilidad), así que abrirla no sigue ninguno.
+    let mut dirfd = open_dir_nofollow(None, root.as_os_str())?;
+    for comp in rel.components() {
+        let Component::Normal(name) = comp else {
+            // `root` canónica y `rel` relativa sólo dejan componentes normales;
+            // cualquier otra cosa (`..`, prefijo, raíz) sería un estado imposible.
+            return Err(Error::Backend("componente de ruta inesperado".into()));
+        };
+        dirfd = open_dir_nofollow(Some(&dirfd), name)?;
+    }
+    Ok(dirfd)
+}
+
+/// `openat(parent, name, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC)`; sin `parent`,
+/// un `open` de la ruta `name` (el ancla). `O_NOFOLLOW` **sin** `O_PATH` hace que un
+/// componente final que es un symlink falle con `ELOOP`: es justo lo que corta el
+/// escape del alcance. `O_DIRECTORY` exige que sea una carpeta.
+fn open_dir_nofollow(parent: Option<&OwnedFd>, name: &OsStr) -> Result<OwnedFd, Error> {
+    let name = CString::new(name.as_bytes())
+        .map_err(|_| Error::InvalidArgs("la ruta tiene un NUL".into()))?;
+    let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = match parent {
+        Some(parent) => unsafe { libc::openat(parent.as_raw_fd(), name.as_ptr(), flags) },
+        None => unsafe { libc::open(name.as_ptr(), flags) },
+    };
+    if fd < 0 {
+        return Err(Error::Backend(format!(
+            "no se pudo abrir la carpeta de forma segura: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    // SAFETY: `fd` es un descriptor nuevo y válido que nadie más posee.
+    Ok(unsafe { OwnedFd::from_raw_fd(fd as RawFd) })
 }
 
 /// Si `canonical` (una ruta ya canonizada) cae bajo una entrada de la denylist.
