@@ -3635,6 +3635,13 @@ mod help {
     }
 
     #[tokio::test]
+    async fn la_capacidad_de_ayuda_esta_disponible_con_el_seed_embebido() {
+        let seed = Arc::new(HelpSkill::new(Arc::new(HelpCorpus::from_embedded_seed())));
+        let cap = capability(ToolBackend::new(vec![]), Some(seed), false).await;
+        assert!(cap.available && cap.reason.is_empty(), "{}", cap.reason);
+    }
+
+    #[tokio::test]
     async fn la_capacidad_de_ayuda_no_esta_disponible_con_motivo_en_cada_caso_que_falta() {
         let unreachable = ToolBackend::new(vec![]);
         *unreachable.active_model_error.lock() = Some(BackendError::Unavailable("caído".into()));

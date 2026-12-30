@@ -353,24 +353,30 @@ aplicaciones confinadas».
 
 La habilidad de **ayuda** (`search_help`) busca en un corpus local de
 documentación de VasakOS y responde citando la fuente. El corpus es **de sólo
-lectura y se empaqueta con el asistente**: la habilidad arma su índice en memoria al
-arrancar el demonio leyendo esa carpeta —**no recorre el home**—. Sin corpus (carpeta
-vacía o inexistente), la habilidad no se registra y la capacidad `help` se ve no
-disponible, nunca rota.
+lectura**: la habilidad arma su índice en memoria al arrancar el demonio —**no
+recorre el home**—.
 
-La carpeta es `/usr/share/vasak-assistant/help` por omisión; la variable de entorno
-`VASAK_ASSISTANT_HELP_CORPUS` la reemplaza (para pruebas y desarrollo).
+De dónde sale el corpus, en orden de prioridad:
+
+1. La carpeta instalada: `VASAK_ASSISTANT_HELP_CORPUS` si está, o
+   `/usr/share/vasak-assistant/help` por omisión. La puede llenar el paquete con un
+   corpus más completo (ver el generador, abajo).
+2. Si esa carpeta está vacía, no existe o es ilegible, el **seed embebido** en el
+   binario: un extracto how-to que versiona el repo (`daemon/help-seed/`, la sección
+   de usuario del sitio). Así la capacidad `help` está **disponible out-of-the-box**,
+   sin que el paquete tenga que instalar nada. Sólo si hasta el seed quedara vacío la
+   capacidad se ve no disponible, nunca rota.
 
 Cada documento es un `*.md` (se recorren las subcarpetas) con un front matter
 opcional entre `---`:
 
 ```markdown
 ---
-title: Conectar una cuenta de Google
-source: https://vasak-os.org/docs/cuentas/google
+title: El escritorio no arranca
+source: https://os.vasak.net.ar/docs/user/errors/
 ---
 
-Para conectar una cuenta de Google, abrí Configuración → Cuentas…
+Qué hacer cuando el escritorio de VasakOS no inicia…
 ```
 
 - `source` es la **cita**: una URL o una ruta. Sin `source`, se cita la ruta
@@ -378,16 +384,34 @@ Para conectar una cuenta de Google, abrí Configuración → Cuentas…
 - `title` es el título legible. Sin `title`, se toma el primer encabezado `#` del
   cuerpo o el nombre del archivo.
 
-La búsqueda es **léxica** (BM25); no usa embeddings, para quedar desacoplada de la
-búsqueda semántica (épica #73), que se puede sumar después sin tocar la habilidad.
+La búsqueda es **léxica** (BM25, con una lista corta de stopwords ES/EN); no usa
+embeddings, para quedar desacoplada de la búsqueda semántica (épica #73), que se
+puede sumar después sin tocar la habilidad.
 
-> **Pendiente de empaquetado (devops).** Este repositorio trae la habilidad y el
-> lector del corpus, con su formato; **no** genera ni instala todavía el contenido
-> del corpus. Falta decidir y cablear cómo se produce el extracto (de
-> `website/content`, las guías del taller y los README de las aplicaciones) y cómo se
-> instala en `/usr/share/vasak-assistant/help` desde el `PKGBUILD` —eso cruza a otros
-> repositorios y tiene implicancias de tamaño—. Hasta entonces, la capacidad `help`
-> se ve no disponible.
+### Generar el corpus
+
+El binario `generar-corpus-ayuda` (en este repo) produce el corpus desde el checkout
+del sitio, al formato de arriba. El mapeo de `source` sigue la config de Hugo del
+sitio (español en la raíz, inglés bajo `/en/`, `baseURL`
+`https://os.vasak.net.ar/`):
+
+```bash
+cargo run --bin generar-corpus-ayuda -- \
+  --website ../website --out daemon/help-seed --section docs/user
+```
+
+El **seed embebido** se regenera así (sección `docs/user`); el `build.rs` lo compila
+dentro del binario. Para un corpus más completo en `/usr/share/vasak-assistant/help`,
+se corre el generador con más secciones (p. ej. también `docs/devs`) apuntando a esa
+carpeta.
+
+> **Pendiente de empaquetado (devops).** La capacidad ya funciona out-of-the-box con
+> el seed embebido. Para servir un corpus **más completo** desde
+> `/usr/share/vasak-assistant/help`, falta un paso en el `PKGBUILD` de
+> `vasak-assistant-git` (repo `PKGBUILDS`, va directo a `main`): correr
+> `generar-corpus-ayuda` en `build()` contra el checkout del sitio e instalar el
+> resultado en `$pkgdir/usr/share/vasak-assistant/help`. Ese paso no se toca desde
+> este repositorio.
 
 ## Ver los errores
 

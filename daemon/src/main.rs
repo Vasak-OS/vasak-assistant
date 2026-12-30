@@ -215,20 +215,41 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )));
     }
     // La ayuda «cómo hacer las cosas» lee un corpus local de documentación (de sólo
-    // lectura, el que instala el paquete) y arma su índice en memoria al arrancar
-    // —**no recorre el home**—. Sin corpus (carpeta vacía o inexistente) no se
-    // registra, y la capacidad se ve no disponible, nunca rota. La carpeta se puede
-    // apuntar con `VASAK_ASSISTANT_HELP_CORPUS` (para pruebas y desarrollo); por
-    // omisión, la que instala el paquete.
-    match skills::help::HelpCorpus::from_dir(&help_corpus_dir()) {
+    // lectura) y arma su índice en memoria al arrancar —**no recorre el home**—. La
+    // carpeta instalada (`VASAK_ASSISTANT_HELP_CORPUS` o
+    // `/usr/share/vasak-assistant/help`) tiene prioridad; si está vacía, inexistente
+    // o ilegible, se usa el **seed embebido** en el binario (el extracto how-to que
+    // versiona el repo), así la capacidad está disponible out-of-the-box. Siempre hay
+    // corpus, pero si hasta el seed quedara vacío, no se registra y la capacidad se ve
+    // no disponible, nunca rota.
+    let help_corpus = match skills::help::HelpCorpus::from_dir(&help_corpus_dir()) {
         Ok(corpus) if !corpus.is_empty() => {
-            info!(docs = corpus.len(), "corpus de ayuda cargado");
-            skill_list.push(Arc::new(skills::help::HelpSkill::new(Arc::new(corpus))));
+            info!(
+                docs = corpus.len(),
+                "corpus de ayuda cargado de la carpeta instalada"
+            );
+            corpus
         }
-        Ok(_) => info!("sin corpus de ayuda: la capacidad de ayuda queda no disponible"),
+        Ok(_) => {
+            let seed = skills::help::HelpCorpus::from_embedded_seed();
+            info!(
+                docs = seed.len(),
+                "sin corpus instalado: se usa el seed embebido"
+            );
+            seed
+        }
         Err(error) => {
-            warn!(%error, "no se pudo leer el corpus de ayuda: la capacidad queda no disponible")
+            let seed = skills::help::HelpCorpus::from_embedded_seed();
+            warn!(%error, docs = seed.len(), "corpus de ayuda ilegible: se usa el seed embebido");
+            seed
         }
+    };
+    if help_corpus.is_empty() {
+        info!("sin corpus de ayuda ni seed: la capacidad de ayuda queda no disponible");
+    } else {
+        skill_list.push(Arc::new(skills::help::HelpSkill::new(Arc::new(
+            help_corpus,
+        ))));
     }
     let mail = Arc::new(skills::MailChat {
         skills: skills::SkillRegistry::new(skill_list),

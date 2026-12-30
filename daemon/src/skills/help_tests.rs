@@ -529,3 +529,64 @@ fn una_pregunta_natural_con_palabras_funcionales_no_matchea_un_doc_ajeno() {
 fn una_consulta_solo_de_palabras_funcionales_no_devuelve_nada() {
     assert!(sample_corpus().search("cómo de la una y el", 3).is_empty());
 }
+
+// ── El seed embebido (sin carpeta instalada ni variable de entorno) ─────────────
+
+#[test]
+fn el_seed_embebido_trae_documentos_con_url_publica() {
+    let corpus = HelpCorpus::from_embedded_seed();
+    assert!(!corpus.is_empty(), "el seed no puede estar vacío");
+    // Hay español (raíz) e inglés (`/en/`) del sitio publicado.
+    let hits = corpus.search("logs registros monitor del sistema", corpus.len());
+    assert!(hits
+        .iter()
+        .any(|h| h.source.starts_with("https://os.vasak.net.ar/docs/user/")));
+    assert!(hits.iter().any(|h| h
+        .source
+        .starts_with("https://os.vasak.net.ar/en/docs/user/")));
+    // Ninguna cita cae a una ruta de archivo: todas traen su `source` del front matter.
+    assert!(hits
+        .iter()
+        .all(|h| h.source.starts_with("https://os.vasak.net.ar/")));
+}
+
+#[test]
+fn una_pregunta_real_sobre_el_seed_cita_la_pagina_publica_de_la_guia() {
+    let corpus = HelpCorpus::from_embedded_seed();
+    let hits = corpus.search("el escritorio no arranca", 3);
+    assert!(!hits.is_empty());
+    assert!(
+        hits[0]
+            .source
+            .starts_with("https://os.vasak.net.ar/docs/user/"),
+        "{:?}",
+        hits[0]
+    );
+    assert!(hits[0].source.ends_with('/'));
+    assert!(!hits[0].snippet.is_empty());
+    let logs = corpus.search("ver los registros del sistema", 3);
+    assert!(logs
+        .iter()
+        .any(|h| h.source == "https://os.vasak.net.ar/docs/user/logs/"));
+}
+
+#[test]
+fn el_seed_no_inventa_una_respuesta_para_un_tema_ajeno() {
+    assert!(HelpCorpus::from_embedded_seed()
+        .search("receta de milanesas napolitanas", 3)
+        .is_empty());
+}
+
+#[tokio::test]
+async fn la_habilidad_con_el_seed_busca_y_cita_por_la_herramienta() {
+    let skill = skill_with(HelpCorpus::from_embedded_seed());
+    assert!(skill.probe().await);
+    let out = call_search(&skill, json!({"query": "el escritorio no arranca"}))
+        .await
+        .unwrap();
+    let fuente = out["resultados"][0]["fuente"].as_str().unwrap();
+    assert!(
+        fuente.starts_with("https://os.vasak.net.ar/docs/user/"),
+        "{fuente}"
+    );
+}

@@ -33,6 +33,13 @@ use crate::backend::{BoxFuture, ToolDef};
 use crate::memory::filter::normalize_terms;
 use vasak_assistant_protocol::{Error, DOMAIN_HELP};
 
+/// El seed del corpus embebido en el binario: `build.rs` lo arma desde los `*.md`
+/// de `help-seed/` (el extracto que genera `generar-corpus-ayuda`) y expone
+/// `SEED_FILES: &[(nombre, contenido)]`. Ver [`HelpCorpus::from_embedded_seed`].
+mod seed {
+    include!(concat!(env!("OUT_DIR"), "/help_seed_generated.rs"));
+}
+
 /// Cuántos pasajes devuelve `search_help` por omisión.
 const DEFAULT_LIMIT: usize = 3;
 
@@ -194,6 +201,19 @@ impl HelpCorpus {
             docs.push(parse_doc(&raw, relative));
         }
         Ok(Self::from_docs(docs))
+    }
+
+    /// Arma el corpus con el **seed embebido** en el binario (el extracto how-to que
+    /// genera `generar-corpus-ayuda` y versiona el repo; ver `build.rs`). Es la
+    /// reserva para que la capacidad `help` esté disponible aunque el paquete no haya
+    /// instalado todavía un corpus en `/usr/share/vasak-assistant/help`. Cada entrada
+    /// trae su `source` (la URL pública) en el front matter, así la cita es correcta.
+    pub fn from_embedded_seed() -> Self {
+        let docs = seed::SEED_FILES
+            .iter()
+            .map(|(name, raw)| parse_doc(raw, Path::new(name)))
+            .collect();
+        Self::from_docs(docs)
     }
 
     /// Si el corpus no tiene ningún documento indexado.
