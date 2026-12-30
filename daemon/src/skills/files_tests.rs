@@ -636,6 +636,115 @@ async fn al_confirmar_se_revalida_el_origen_y_si_desaparecio_no_se_crea_el_desti
     assert!(!to.exists());
 }
 
+// ── rename_no_replace: carreras de symlink entre validar y mover (CWE-367 / CWE-59) ──
+
+/// Reemplaza el directorio `dir` por un symlink a `to`: el estado del sistema de
+/// archivos después de que un atacante gana la carrera entre validar y mover.
+fn swap_dir_for_symlink(dir: &Path, to: &Path) {
+    std::fs::remove_dir_all(dir).unwrap();
+    std::os::unix::fs::symlink(to, dir).unwrap();
+}
+
+#[test]
+fn rename_no_replace_mueve_un_archivo_legitimo_dentro_de_la_raiz() {
+    let t = tree();
+    let source = t.write("root/sub/file.txt", "contenido");
+    let target = t.root.join("otra/destino.txt");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let roots = vec![t.root.clone()];
+    rename_no_replace(&roots, &source, &target).unwrap();
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "contenido");
+}
+
+#[test]
+fn rename_no_replace_rechaza_un_origen_cuyo_directorio_intermedio_pasó_a_ser_symlink() {
+    let t = tree();
+    // Validado: `source` y `target` son canónicos y están dentro de la raíz.
+    let source = t.write("root/sub/file.txt", "adentro");
+    let target = t.root.join("destino.txt");
+    let roots = vec![t.root.clone()];
+    // Carrera ganada: `sub` pasa a apuntar afuera, donde hay un homónimo.
+    let ajeno = t.write("outside/file.txt", "ajeno");
+    swap_dir_for_symlink(&t.root.join("sub"), &t.outside);
+
+    assert!(rename_no_replace(&roots, &source, &target).is_err());
+    // Nada se movió: el archivo de afuera sigue ahí y no entró nada a la raíz.
+    assert_eq!(std::fs::read_to_string(&ajeno).unwrap(), "ajeno");
+    assert!(!target.exists());
+}
+
+#[test]
+fn rename_no_replace_rechaza_un_destino_cuyo_directorio_intermedio_pasó_a_ser_symlink() {
+    let t = tree();
+    let source = t.write("root/a.txt", "adentro");
+    let target = t.root.join("sub/b.txt");
+    std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+    let roots = vec![t.root.clone()];
+    // Carrera ganada: el padre del destino pasa a apuntar afuera.
+    swap_dir_for_symlink(&t.root.join("sub"), &t.outside);
+
+    assert!(rename_no_replace(&roots, &source, &target).is_err());
+    // El origen sigue en su lugar y nada se creó afuera de la raíz.
+    assert_eq!(std::fs::read_to_string(&source).unwrap(), "adentro");
+    assert!(!t.outside.join("b.txt").exists());
+}
+
+#[test]
+fn rename_no_replace_rechaza_una_ruta_fuera_de_las_raices() {
+    let t = tree();
+    let source = t.write("outside/a.txt", "ajeno");
+    let target = t.root.join("b.txt");
+    let roots = vec![t.root.clone()];
+    assert!(rename_no_replace(&roots, &source, &target).is_err());
+    assert!(source.exists() && !target.exists());
+}
+
+#[test]
+fn open_dir_beneath_no_sigue_un_symlink_en_un_componente_intermedio() {
+    let t = tree();
+    // El descendiente EXISTE: `enlace/nested` resuelve a `real/nested`. Si el opener
+    // siguiera el symlink, abriría bien; el rechazo prueba que no lo sigue.
+    t.write("root/real/nested/x.txt", "x");
+    std::os::unix::fs::symlink(t.root.join("real"), t.root.join("enlace")).unwrap();
+    assert!(std::fs::metadata(t.root.join("enlace/nested"))
+        .unwrap()
+        .is_dir());
+    assert!(open_dir_beneath(&t.root, &t.root.join("real")).is_ok());
+    assert!(open_dir_beneath(&t.root, &t.root.join("real/nested")).is_ok());
+    assert!(open_dir_beneath(&t.root, &t.root.join("enlace")).is_err());
+    assert!(open_dir_beneath(&t.root, &t.root.join("enlace/nested")).is_err());
+}
+
+/// Devuelve los permisos de una carpeta a `0o700` al salir (incluso si el test
+/// entra en pánico), para que el `remove_dir_all` del `Tmp` pueda limpiar. Sólo
+/// el dueño: no se conceden permisos a grupo ni a otros.
+struct RestoreMode(PathBuf);
+
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+    }
+}
+
+#[test]
+fn rename_no_replace_mueve_a_traves_de_una_carpeta_solo_busqueda() {
+    use std::os::unix::fs::PermissionsExt;
+    let t = tree();
+    let source = t.write("root/traverse/data/a.txt", "hola");
+    let source = std::fs::canonicalize(source).unwrap();
+    let traverse = t.root.join("traverse");
+    let _restore = RestoreMode(traverse.clone());
+    // `--x------`: se puede atravesar pero no listar ni leer.
+    std::fs::set_permissions(&traverse, std::fs::Permissions::from_mode(0o100)).unwrap();
+    let target = source.with_file_name("b.txt");
+    let roots = vec![std::fs::canonicalize(&t.root).unwrap()];
+    rename_no_replace(&roots, &source, &target).unwrap();
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "hola");
+}
+
 // ── new y probe ─────────────────────────────────────────────────────────────────
 
 use crate::test_support::HOME_LOCK;
