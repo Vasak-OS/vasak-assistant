@@ -716,14 +716,15 @@ fn open_dir_beneath_no_sigue_un_symlink_en_un_componente_intermedio() {
     assert!(open_dir_beneath(&t.root, &t.root.join("enlace/nested")).is_err());
 }
 
-/// Devuelve los permisos de una carpeta a 0o755 al salir (incluso si el test
-/// entra en pánico), para que el `remove_dir_all` del `Tmp` pueda limpiar.
+/// Devuelve los permisos de una carpeta a `0o700` al salir (incluso si el test
+/// entra en pánico), para que el `remove_dir_all` del `Tmp` pueda limpiar. Sólo
+/// el dueño: no se conceden permisos a grupo ni a otros.
 struct RestoreMode(PathBuf);
 
 impl Drop for RestoreMode {
     fn drop(&mut self) {
         use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
+        let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
     }
 }
 
