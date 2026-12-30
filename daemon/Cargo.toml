@@ -12,10 +12,10 @@ path = "src/main.rs"
 
 # El generador del corpus de ayuda: una herramienta de build/empaquetado (std puro,
 # no arrastra las dependencias del demonio) que extrae la documentación how-to del
-# sitio al formato que lee la habilidad `help`. Ver `src/bin/generar-corpus-ayuda.rs`.
+# sitio al formato que lee la habilidad `help`. Ver `src/bin/generate-help-corpus.rs`.
 [[bin]]
-name = "generar-corpus-ayuda"
-path = "src/bin/generar-corpus-ayuda.rs"
+name = "generate-help-corpus"
+path = "src/bin/generate-help-corpus.rs"
 
 [dependencies]
 vasak-assistant-protocol.workspace = true

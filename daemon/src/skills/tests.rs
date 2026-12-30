@@ -3564,6 +3564,15 @@ mod help {
             "debe citar la fuente: {seen}"
         );
         assert!(seen.contains("Conectar una cuenta de Google"), "{seen}");
+        // Las claves viajan en inglés (§2).
+        assert!(
+            seen.contains("results") && seen.contains("snippet"),
+            "{seen}"
+        );
+        assert!(
+            !seen.contains("extracto") && !seen.contains("fuente\\\""),
+            "{seen}"
+        );
     }
 
     #[tokio::test]

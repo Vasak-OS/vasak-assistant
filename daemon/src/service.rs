@@ -1879,7 +1879,7 @@ impl AssistantService {
             return unavailable("No disponible para aplicaciones confinadas.");
         }
         let Some(skill) = self.mail.skills.for_domain(DOMAIN_HELP) else {
-            return unavailable("No hay documentación local instalada para que Lince consulte.");
+            return unavailable("No hay documentación disponible para que Lince consulte.");
         };
         match self.backend.active_model().await {
             Ok(model) if model.local || self.mail.shares_with_remote(DOMAIN_HELP) => {}
@@ -1896,10 +1896,10 @@ impl AssistantService {
                 "El modelo actual no admite herramientas: no puede consultar la documentación.",
             );
         }
-        // Sin documentos en el corpus, `probe` es falso: no hay documentación que
-        // consultar.
+        // Sin documentos en el corpus (ni el instalado ni el seed embebido), `probe`
+        // es falso: no hay documentación que consultar.
         if !skill.probe().await {
-            return unavailable("No hay documentación local instalada para que Lince consulte.");
+            return unavailable("No hay documentación disponible para que Lince consulte.");
         }
         Capability {
             domain: DOMAIN_HELP.to_owned(),

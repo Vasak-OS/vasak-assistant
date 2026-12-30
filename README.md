@@ -390,13 +390,13 @@ puede sumar después sin tocar la habilidad.
 
 ### Generar el corpus
 
-El binario `generar-corpus-ayuda` (en este repo) produce el corpus desde el checkout
+El binario `generate-help-corpus` (en este repo) produce el corpus desde el checkout
 del sitio, al formato de arriba. El mapeo de `source` sigue la config de Hugo del
 sitio (español en la raíz, inglés bajo `/en/`, `baseURL`
-`https://os.vasak.net.ar/`):
+`https://os.vasak.net.ar/`); se saltean los borradores (`draft: true`):
 
 ```bash
-cargo run --bin generar-corpus-ayuda -- \
+cargo run --bin generate-help-corpus -- \
   --website ../website --out daemon/help-seed --section docs/user
 ```
 
@@ -409,7 +409,7 @@ carpeta.
 > el seed embebido. Para servir un corpus **más completo** desde
 > `/usr/share/vasak-assistant/help`, falta un paso en el `PKGBUILD` de
 > `vasak-assistant-git` (repo `PKGBUILDS`, va directo a `main`): correr
-> `generar-corpus-ayuda` en `build()` contra el checkout del sitio e instalar el
+> `generate-help-corpus` en `build()` contra el checkout del sitio e instalar el
 > resultado en `$pkgdir/usr/share/vasak-assistant/help`. Ese paso no se toca desde
 > este repositorio.
 

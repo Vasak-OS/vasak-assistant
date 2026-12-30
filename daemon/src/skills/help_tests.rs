@@ -81,20 +81,22 @@ fn la_busqueda_devuelve_primero_el_documento_relevante_con_su_cita() {
 }
 
 #[tokio::test]
-async fn la_herramienta_devuelve_titulo_fuente_y_extracto_del_mejor_pasaje() {
+async fn la_herramienta_devuelve_title_source_y_snippet_del_mejor_pasaje() {
     let skill = skill_with(sample_corpus());
     let out = call_search(&skill, json!({"query": "cambiar fondo de pantalla"}))
         .await
         .unwrap();
-    let first = &out["resultados"][0];
-    assert_eq!(first["titulo"], "Cambiar el fondo de pantalla");
-    assert_eq!(first["fuente"], "https://vasak.example/docs/fondo");
-    assert!(first["extracto"]
+    let first = &out["results"][0];
+    assert_eq!(first["title"], "Cambiar el fondo de pantalla");
+    assert_eq!(first["source"], "https://vasak.example/docs/fondo");
+    assert!(first["snippet"]
         .as_str()
         .unwrap()
         .contains("fondo de pantalla"));
     // Sólo viajan los tres campos citables; el puntaje no.
     assert_eq!(first.as_object().unwrap().len(), 3);
+    // Las claves viejas en español ya no viajan.
+    assert!(out.get("resultados").is_none());
 }
 
 // ── Criterio de aceptación 2: ausencia sin invención ────────────────────────────
@@ -106,12 +108,12 @@ fn una_consulta_ajena_al_corpus_no_devuelve_nada() {
 }
 
 #[tokio::test]
-async fn la_herramienta_devuelve_resultados_vacios_si_la_documentacion_no_lo_cubre() {
+async fn la_herramienta_devuelve_results_vacio_si_la_documentacion_no_lo_cubre() {
     let skill = skill_with(sample_corpus());
     let out = call_search(&skill, json!({"query": "milanesas napolitanas receta"}))
         .await
         .unwrap();
-    assert_eq!(out, json!({"resultados": []}));
+    assert_eq!(out, json!({"results": []}));
 }
 
 // ── BM25 ────────────────────────────────────────────────────────────────────────
@@ -258,7 +260,12 @@ fn truncate_chars_corta_en_limite_de_caracter_con_multibyte() {
 fn un_extracto_largo_se_recorta_al_tope() {
     let long = "palabra ".repeat(200);
     let hits = HelpCorpus::from_docs(vec![doc("Largo", "l", &long)]).search("palabra", 1);
-    assert_eq!(hits[0].snippet.chars().count(), SNIPPET_CHARS);
+    // El tope es SNIPPET_CHARS más el «…» del corte (la ventana no pasa de eso).
+    let count = hits[0].snippet.chars().count();
+    assert!(
+        (SNIPPET_CHARS..=SNIPPET_CHARS + 2).contains(&count),
+        "{count}"
+    );
     assert!(hits[0].snippet.ends_with('…'));
 }
 
@@ -478,7 +485,7 @@ async fn el_limit_de_la_herramienta_se_recorta_entre_1_y_5_y_por_omision_es_3() 
     let count = |args: Value| {
         let skill = &skill;
         async move {
-            call_search(skill, args).await.unwrap()["resultados"]
+            call_search(skill, args).await.unwrap()["results"]
                 .as_array()
                 .unwrap()
                 .len()
@@ -541,7 +548,10 @@ fn el_seed_embebido_trae_documentos_con_url_publica() {
     assert!(hits
         .iter()
         .any(|h| h.source.starts_with("https://os.vasak.net.ar/docs/user/")));
-    assert!(hits.iter().any(|h| h
+    // La búsqueda colapsa las variantes de idioma de la misma página, así que el
+    // inglés se comprueba sobre los documentos indexados, no sobre los resultados.
+    assert!(corpus.docs.iter().any(|d| d
+        .doc
         .source
         .starts_with("https://os.vasak.net.ar/en/docs/user/")));
     // Ninguna cita cae a una ruta de archivo: todas traen su `source` del front matter.
@@ -584,9 +594,208 @@ async fn la_habilidad_con_el_seed_busca_y_cita_por_la_herramienta() {
     let out = call_search(&skill, json!({"query": "el escritorio no arranca"}))
         .await
         .unwrap();
-    let fuente = out["resultados"][0]["fuente"].as_str().unwrap();
+    let fuente = out["results"][0]["source"].as_str().unwrap();
     assert!(
         fuente.starts_with("https://os.vasak.net.ar/docs/user/"),
         "{fuente}"
     );
+}
+
+// ── Extracto: encabezado + prosa, ventana centrada ──────────────────────────────
+
+#[test]
+fn si_matchea_el_encabezado_el_extracto_trae_la_prosa_que_le_sigue() {
+    let corpus = HelpCorpus::from_docs(vec![doc(
+        "Cuentas",
+        "c",
+        "# Conectar cuenta de Google\n\nAbrí Configuración y elegí Cuentas. Agregá tu cuenta de Google.\n\n# Otra cosa\n\nNo va.",
+    )]);
+    let hits = corpus.search("conectar cuenta google", 1);
+    let snippet = &hits[0].snippet;
+    assert!(snippet.contains("Conectar cuenta de Google"), "{snippet}");
+    assert!(
+        snippet.contains("Configuración"),
+        "falta la prosa: {snippet}"
+    );
+    assert!(snippet.contains("Cuentas"), "falta la prosa: {snippet}");
+    assert!(
+        !snippet.contains("No va"),
+        "no debe cruzar al próximo encabezado: {snippet}"
+    );
+    assert!(!snippet.starts_with('#'), "{snippet}");
+}
+
+#[test]
+fn el_extracto_de_encabezado_se_acota_al_tope() {
+    let body = format!("# Titulo largo\n\n{}", "instrucción ".repeat(100));
+    let snippet = snippet_for(&body, &tokens("titulo"));
+    // El tope es SNIPPET_CHARS más el «…» del corte.
+    assert!(
+        snippet.chars().count() <= SNIPPET_CHARS + 1,
+        "{}",
+        snippet.chars().count()
+    );
+}
+
+#[test]
+fn un_encabezado_vacio_elegido_no_rompe_el_extracto() {
+    let snippet = snippet_for("#\n\nPasos de la impresora.", &tokens("impresora"));
+    assert!(snippet.contains("impresora"), "{snippet}");
+}
+
+#[test]
+fn si_el_unico_match_pasa_el_tope_el_extracto_lo_conserva() {
+    let line = format!(
+        "{}Abrí Configuración para vincular una impresora.",
+        "Introducción. ".repeat(40)
+    );
+    assert!(line.chars().count() > SNIPPET_CHARS);
+    let corpus = HelpCorpus::from_docs(vec![doc("Largo", "l", &line)]);
+    let hits = corpus.search("impresora", 1);
+    let snippet = &hits[0].snippet;
+    assert!(
+        snippet.contains("impresora"),
+        "se perdió el término: {snippet}"
+    );
+    assert!(
+        snippet.chars().count() <= SNIPPET_CHARS + 2,
+        "{}",
+        snippet.chars().count()
+    );
+    assert!(snippet.starts_with('…'), "{snippet}");
+}
+
+#[test]
+fn window_around_marca_los_bordes_recortados() {
+    let text: String = ('a'..='z').cycle().take(1000).collect();
+    // Al medio: recorta a los dos lados.
+    let mid = window_around(&text, 500, 100);
+    assert!(mid.starts_with('…') && mid.ends_with('…'), "{mid}");
+    assert_eq!(mid.chars().count(), 102);
+    // Al inicio: sin «…» adelante.
+    let head = window_around(&text, 3, 100);
+    assert!(!head.starts_with('…') && head.ends_with('…'), "{head}");
+    // Al final: se ajusta para llenar la ventana y sin «…» atrás.
+    let tail = window_around(&text, 998, 100);
+    assert!(tail.starts_with('…') && !tail.ends_with('…'), "{tail}");
+    assert_eq!(tail.chars().count(), 101);
+    // Entra completo: tal cual.
+    assert_eq!(window_around("corto", 2, 100), "corto");
+}
+
+#[test]
+fn match_char_offset_cuenta_caracteres_y_no_bytes() {
+    let terms = tokens("impresora");
+    assert_eq!(match_char_offset("ñandú y la impresora", &terms), Some(11));
+    assert_eq!(match_char_offset("nada que ver", &terms), None);
+    assert_eq!(match_char_offset("la impresora", &terms), Some(3));
+}
+
+// ── Dedup de variantes de idioma ────────────────────────────────────────────────
+
+#[test]
+fn canonical_source_colapsa_la_variante_inglesa_y_el_sufijo_de_idioma() {
+    assert_eq!(
+        canonical_source("https://os.vasak.net.ar/docs/user/errors/"),
+        canonical_source("https://os.vasak.net.ar/en/docs/user/errors/")
+    );
+    assert_eq!(canonical_source("docs/x.en"), canonical_source("docs/x.es"));
+    assert_ne!(
+        canonical_source("https://os.vasak.net.ar/docs/user/errors/"),
+        canonical_source("https://os.vasak.net.ar/docs/user/logs/")
+    );
+}
+
+#[test]
+fn las_variantes_es_y_en_de_la_misma_pagina_no_gastan_el_limite() {
+    let corpus = HelpCorpus::from_docs(vec![
+        doc(
+            "Errores del escritorio",
+            "https://os.vasak.net.ar/docs/user/errors/",
+            "journalctl muestra el diario del sistema cuando el escritorio falla.",
+        ),
+        doc(
+            "Desktop errors",
+            "https://os.vasak.net.ar/en/docs/user/errors/",
+            "journalctl shows the system journal when the desktop fails journalctl.",
+        ),
+        doc(
+            "Registros",
+            "https://os.vasak.net.ar/docs/user/logs/",
+            "Usá journalctl para leer los registros de un servicio; también podés \
+             filtrar por unidad, por prioridad y por rango de fechas desde la terminal.",
+        ),
+    ]);
+    let hits = corpus.search("journalctl", 2);
+    assert_eq!(hits.len(), 2, "{hits:?}");
+    let pages: HashSet<String> = hits.iter().map(|h| canonical_source(&h.source)).collect();
+    assert_eq!(
+        pages.len(),
+        2,
+        "devolvió dos variantes de la misma página: {hits:?}"
+    );
+}
+
+// ── Términos repetidos ──────────────────────────────────────────────────────────
+
+#[test]
+fn un_termino_repetido_en_la_consulta_no_multiplica_el_puntaje() {
+    let corpus = HelpCorpus::from_docs(vec![
+        doc("Registros", "r", "Los logs del sistema."),
+        doc("Otra", "o", "Nada relacionado con eso."),
+    ]);
+    let once = corpus.search("logs", 1)[0].score;
+    let thrice = corpus.search("logs logs logs", 1)[0].score;
+    assert!(once > 0.0);
+    assert!((once - thrice).abs() < f64::EPSILON, "{once} vs {thrice}");
+}
+
+// ── Subcarpetas ilegibles ───────────────────────────────────────────────────────
+
+#[cfg(unix)]
+#[test]
+fn from_dir_con_una_subcarpeta_ilegible_indexa_el_resto() {
+    use std::os::unix::fs::PermissionsExt;
+    let tmp = Tmp::new();
+    write(tmp.path(), "ok.md", "# Legible\n\nTexto de impresora.");
+    write(tmp.path(), "cerrada/oculta.md", "# Oculta\n\nTexto.");
+    let closed = tmp.path().join("cerrada");
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o000)).unwrap();
+    // Como root el modo 000 no bloquea la lectura: la prueba no probaría nada.
+    let blocks = fs::read_dir(&closed).is_err();
+    let result = HelpCorpus::from_dir(tmp.path());
+    fs::set_permissions(&closed, fs::Permissions::from_mode(0o755)).unwrap();
+    if !blocks {
+        eprintln!("se saltea: el entorno ignora los permisos (¿root?)");
+        return;
+    }
+    let corpus = result.expect("una subcarpeta ilegible no debe tumbar el corpus");
+    assert_eq!(corpus.search("impresora", 5).len(), 1);
+}
+
+// ── Invariante del permiso vacío ────────────────────────────────────────────────
+
+#[test]
+fn solo_la_ayuda_tiene_permiso_vacio_y_ninguna_constante_de_permiso_lo_es() {
+    use crate::skills::{
+        PERMISSION_CALENDAR, PERMISSION_CONTACTS, PERMISSION_DIAGNOSTICS, PERMISSION_EMAIL,
+        PERMISSION_FILES, PERMISSION_LOGS, PERMISSION_STATUS, PERMISSION_WEB,
+    };
+    let all = [
+        PERMISSION_EMAIL,
+        PERMISSION_CALENDAR,
+        PERMISSION_CONTACTS,
+        PERMISSION_FILES,
+        PERMISSION_WEB,
+        PERMISSION_LOGS,
+        PERMISSION_STATUS,
+        PERMISSION_DIAGNOSTICS,
+    ];
+    for permission in all {
+        assert!(
+            !permission.is_empty(),
+            "un permiso vacío saltea la comprobación"
+        );
+    }
+    assert_eq!(skill_with(sample_corpus()).permission(), "");
 }

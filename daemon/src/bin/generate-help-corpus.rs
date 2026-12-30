@@ -15,15 +15,23 @@
 //! Uso:
 //!
 //! ```text
-//! generar-corpus-ayuda --website <ruta/al/checkout/website> --out <carpeta> \
+//! generate-help-corpus --website <ruta/al/checkout/website> --out <carpeta> \
 //!     [--section docs/user --section docs/devs]
 //! ```
 //!
 //! Sin `--section`, toma `docs/user` y `docs/devs`. El mapeo de URL sigue la config
 //! de Hugo del sitio: el español en la raíz y el inglés bajo `/en/`
 //! (`defaultContentLanguageInSubdir: false`), con `baseURL`
-//! `https://os.vasak.net.ar/`.
+//! `https://os.vasak.net.ar/`. Se saltean los borradores (`draft: true`), que Hugo
+//! no publica y cuya cita daría 404.
+//!
+//! Límites conocidos (a propósito, para el conjunto de documentación actual): la URL
+//! se deriva de la ruta del archivo, así que **no** se respetan los `slug:`/`url:` del
+//! front matter; los shortcodes de Hugo y los enlaces relativos del cuerpo pasan tal
+//! cual (el modelo igual recibe el texto); y la carpeta de salida no se limpia antes
+//! de escribir (el paso de empaquetado parte de una carpeta limpia).
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -59,7 +67,7 @@ fn main() -> ExitCode {
     }
 }
 
-const USAGE: &str = "uso: generar-corpus-ayuda --website <ruta> --out <carpeta> \
+const USAGE: &str = "uso: generate-help-corpus --website <ruta> --out <carpeta> \
                      [--section docs/user]...";
 
 /// Los argumentos de la línea de comandos ya validados.
@@ -124,6 +132,10 @@ fn run(args: &Args) -> std::io::Result<Summary> {
     std::fs::create_dir_all(&args.out)?;
     let mut files = 0;
     let mut bytes = 0;
+    // Nombres de salida ya escritos: dos páginas de rutas distintas pueden aplanar al
+    // mismo nombre (`a/b.md` y `a-b.md`); se avisa y se saltea la segunda en vez de
+    // pisarla en silencio.
+    let mut written: HashSet<String> = HashSet::new();
     for section in &args.sections {
         let dir = content.join(section);
         if !dir.is_dir() {
@@ -139,7 +151,15 @@ fn run(args: &Args) -> std::io::Result<Summary> {
             let Some(doc) = convert_page(rel, &raw) else {
                 continue;
             };
-            let out_path = args.out.join(out_name(rel));
+            let name = out_name(rel);
+            if !written.insert(name.clone()) {
+                eprintln!(
+                    "aviso: «{}» choca con un documento ya escrito ({name}); se saltea",
+                    rel.display()
+                );
+                continue;
+            }
+            let out_path = args.out.join(&name);
             std::fs::write(&out_path, &doc.text)?;
             files += 1;
             bytes += doc.text.len();
@@ -181,6 +201,10 @@ struct CorpusDoc {
 /// documento del corpus. Devuelve `None` si la página no tiene cuerpo con texto.
 fn convert_page(content_rel: &Path, raw: &str) -> Option<CorpusDoc> {
     let (front, body) = split_front_matter(raw);
+    // Hugo no publica los borradores: su URL daría 404, así que no se citan.
+    if front_value(front, "draft").is_some_and(|v| v.eq_ignore_ascii_case("true")) {
+        return None;
+    }
     let title = front_value(front, "title");
     let description = front_value(front, "description");
     let (_, url) = page_url(content_rel);
@@ -233,8 +257,14 @@ fn split_front_matter(raw: &str) -> (&str, &str) {
 /// de una línea (`title`, `description`), que es lo que traen las páginas de la doc.
 fn front_value(front: &str, key: &str) -> Option<String> {
     front.lines().find_map(|line| {
-        let rest = line.strip_prefix(key)?.strip_prefix(':')?;
-        Some(unquote(rest.trim()))
+        let value = line.strip_prefix(key)?.strip_prefix(':')?.trim();
+        // Un valor vacío o un escalar de bloque YAML (`>`, `|`, con sus modificadores)
+        // no es un valor de una sola línea: se ignora para caer a la reserva, en vez
+        // de meter el indicador como si fuera el texto.
+        if value.is_empty() || matches!(value, ">" | "|" | ">-" | "|-" | ">+" | "|+") {
+            return None;
+        }
+        Some(unquote(value))
     })
 }
 
@@ -274,7 +304,10 @@ fn page_url(content_rel: &Path) -> (String, String) {
         ("es".to_owned(), rel.clone())
     };
     let prefix = if lang == "en" { "en/" } else { "" };
-    let url = format!("{BASE_URL}{prefix}{path_no_ext}/");
+    // Un leaf bundle (`errors/index.md`) se publica como `.../errors/`, no
+    // `.../errors/index/`: se saca el `/index` final para que la cita no dé 404.
+    let page_path = path_no_ext.strip_suffix("/index").unwrap_or(&path_no_ext);
+    let url = format!("{BASE_URL}{prefix}{page_path}/");
     (lang, url)
 }
 
@@ -569,5 +602,77 @@ mod tests {
         let raw = "---\ntitle: T\ndescription: Sólo resumen.\n---\n";
         let doc = convert_page(Path::new("docs/user/x.md"), raw).unwrap();
         assert!(doc.text.ends_with("\n\nSólo resumen.\n"));
+    }
+    // ── Borradores, leaf bundles, valores vacíos y colisiones ──
+
+    #[test]
+    fn un_borrador_no_genera_documento() {
+        let con = |draft: &str| format!("---\ntitle: T\n{draft}---\n\nTexto.\n");
+        let path = Path::new("docs/user/x.md");
+        assert!(convert_page(path, &con("draft: true\n")).is_none());
+        assert!(convert_page(path, &con("draft: TRUE\n")).is_none());
+        assert!(convert_page(path, &con("draft: \"True\"\n")).is_none());
+        assert!(convert_page(path, &con("draft: false\n")).is_some());
+        assert!(convert_page(path, &con("")).is_some());
+    }
+
+    #[test]
+    fn un_leaf_bundle_publica_la_url_sin_index() {
+        let (lang, url) = page_url(Path::new("docs/user/errors/index.md"));
+        assert_eq!(lang, "es");
+        assert_eq!(url, "https://os.vasak.net.ar/docs/user/errors/");
+        let (lang, url) = page_url(Path::new("docs/user/errors/index.en.md"));
+        assert_eq!(lang, "en");
+        assert_eq!(url, "https://os.vasak.net.ar/en/docs/user/errors/");
+        // Una página que se llama distinto sigue igual.
+        let (_, url) = page_url(Path::new("docs/user/reindex.md"));
+        assert_eq!(url, "https://os.vasak.net.ar/docs/user/reindex/");
+    }
+
+    #[test]
+    fn front_value_ignora_valores_vacios_y_escalares_de_bloque() {
+        for indicator in [">", "|", ">-", "|-", ">+", "|+"] {
+            assert_eq!(
+                front_value(&format!("description: {indicator}"), "description"),
+                None,
+                "{indicator}"
+            );
+        }
+        assert_eq!(front_value("title:  ", "title"), None);
+        assert_eq!(front_value("title:", "title"), None);
+        assert_eq!(front_value("title: Hola", "title").as_deref(), Some("Hola"));
+        // Con un escalar de bloque, el título cae a la reserva (el slug).
+        let doc = convert_page(
+            Path::new("docs/user/guia.md"),
+            "---\ntitle: >\n  Largo\n---\n\nTexto.\n",
+        )
+        .unwrap();
+        assert!(doc.text.starts_with("---\ntitle: guia\n"), "{}", doc.text);
+    }
+
+    #[test]
+    fn dos_paginas_que_aplanan_al_mismo_nombre_no_se_pisan() {
+        let site = Tmp::new();
+        // `a/b.md` y `a-b.md` aplanan los dos a `docs-user-a-b.es.md`.
+        site.write(
+            "content/docs/user/a/b.md",
+            "---\ntitle: Primera\n---\n\nUno.\n",
+        );
+        site.write(
+            "content/docs/user/a-b.md",
+            "---\ntitle: Segunda\n---\n\nDos.\n",
+        );
+        let out = site.0.join("out");
+        let summary = run(&Args {
+            website: site.0.clone(),
+            out: out.clone(),
+            sections: strings(&["docs/user"]),
+        })
+        .unwrap();
+        assert_eq!(summary.files, 1, "la segunda debe saltearse");
+        let names: Vec<_> = std::fs::read_dir(&out).unwrap().collect();
+        assert_eq!(names.len(), 1);
+        let text = std::fs::read_to_string(out.join("docs-user-a-b.es.md")).unwrap();
+        assert_eq!(summary.bytes, text.len());
     }
 }

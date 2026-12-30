@@ -47,7 +47,8 @@ const DEFAULT_LIMIT: usize = 3;
 /// a esto, para acotar el tamaño de la respuesta que le llega al modelo.
 const MAX_LIMIT: usize = 5;
 
-/// Cuántos caracteres a lo sumo tiene el extracto de un pasaje.
+/// Cuántos caracteres a lo sumo tiene el **texto** de un extracto; los `…` de borde
+/// pueden sumar un par de caracteres más.
 const SNIPPET_CHARS: usize = 320;
 
 /// Parámetros BM25. Los valores de referencia de la literatura: `k1` modera cuánto
@@ -232,7 +233,11 @@ impl HelpCorpus {
     /// vez de inventar. Ordena por puntaje descendente; a igualdad, por título, para
     /// que el orden sea estable.
     pub fn search(&self, query: &str, limit: usize) -> Vec<HelpHit> {
-        let terms = tokens(query);
+        // Términos distintos: un término repetido en la consulta («logs logs logs»)
+        // no debe sumar su aporte BM25 más de una vez.
+        let mut terms = tokens(query);
+        terms.sort();
+        terms.dedup();
         if terms.is_empty() || self.docs.is_empty() {
             return Vec::new();
         }
@@ -272,9 +277,31 @@ impl HelpCorpus {
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| a.title.cmp(&b.title))
         });
+        // Colapsa las variantes de idioma de la misma página (la española y la
+        // inglesa comparten los términos técnicos y matchearían las dos): como está
+        // ordenado por puntaje, se queda la de mejor puntaje y el `limit` no se gasta
+        // en dos copias del mismo documento.
+        let mut seen = HashSet::new();
+        hits.retain(|hit| seen.insert(canonical_source(&hit.source)));
         hits.truncate(limit);
         hits
     }
+}
+
+/// La «página canónica» de una fuente, para colapsar la versión en español y la
+/// inglesa del mismo documento. Sigue el esquema del sitio: el inglés va bajo `/en/`
+/// y el español en la raíz, así que se saca ese segmento de idioma de la URL; también
+/// un sufijo de idioma del nombre (`.en`, `.es`) para las citas por ruta de archivo.
+/// Es una heurística afinada a ese esquema: un corpus con otra convención de idioma
+/// no colapsa, pero tampoco pierde resultados.
+fn canonical_source(source: &str) -> String {
+    let lower = source.trim_end_matches('/').to_lowercase();
+    let without_lang = lower.replace("/en/", "/");
+    without_lang
+        .strip_suffix(".en")
+        .or_else(|| without_lang.strip_suffix(".es"))
+        .unwrap_or(&without_lang)
+        .to_owned()
 }
 
 /// Junta recursivamente las rutas de los `*.md` bajo `root`. Una carpeta que no
@@ -286,11 +313,27 @@ fn collect_markdown(dir: &Path, out: &mut Vec<PathBuf>) -> std::io::Result<()> {
         Err(error) => return Err(error),
     };
     for entry in entries {
-        let entry = entry?;
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) => {
+                tracing::warn!(dir = %dir.display(), %error, "corpus de ayuda: entrada ilegible, se saltea");
+                continue;
+            }
+        };
         let path = entry.path();
-        let file_type = entry.file_type()?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) => {
+                tracing::warn!(path = %path.display(), %error, "corpus de ayuda: tipo ilegible, se saltea");
+                continue;
+            }
+        };
         if file_type.is_dir() {
-            collect_markdown(&path, out)?;
+            // Una subcarpeta ilegible no tumba el corpus: se saltea con un aviso y el
+            // resto se indexa igual (la raíz ilegible sí propaga, para caer al seed).
+            if let Err(error) = collect_markdown(&path, out) {
+                tracing::warn!(dir = %path.display(), %error, "corpus de ayuda: subcarpeta ilegible, se saltea");
+            }
         } else if file_type.is_file() && path.extension().and_then(|e| e.to_str()) == Some("md") {
             out.push(path);
         }
@@ -364,31 +407,153 @@ fn first_heading(body: &str) -> Option<String> {
     })
 }
 
-/// Arma el extracto de un documento para una consulta: elige la línea no vacía con
-/// más términos de la consulta (a igualdad, la primera) y, si ninguna matchea, la
-/// primera línea con texto. Se recorta a [`SNIPPET_CHARS`] en un límite de carácter.
+/// Arma el extracto de un documento para una consulta, **conservando el texto que
+/// matchea**. Elige la línea no vacía con más términos de la consulta (a igualdad, la
+/// primera); si ninguna matchea, la primera con texto. Entonces:
+/// - si la línea elegida es un encabezado, suma la prosa que le sigue (las
+///   instrucciones): un título solo no ayuda y la herramienta no ofrece leer el
+///   documento entero;
+/// - si es prosa que excede el tope, centra la ventana en el primer término que
+///   matchea, para que el fragmento relevante no quede fuera del recorte.
+///
+/// El texto del resultado se acota a [`SNIPPET_CHARS`] caracteres (los `…` de borde
+/// pueden sumar un par más), en un límite de carácter.
 fn snippet_for(body: &str, terms: &[String]) -> String {
-    let mut best: Option<(usize, &str)> = None;
-    for line in body.lines() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
+    let lines: Vec<&str> = body.lines().collect();
+    let mut best: Option<(usize, usize)> = None; // (términos que matchean, índice)
+    let mut first_nonempty: Option<usize> = None;
+    for (idx, line) in lines.iter().enumerate() {
+        if line.trim().is_empty() {
             continue;
         }
-        let line_terms = tokens(trimmed);
+        if first_nonempty.is_none() {
+            first_nonempty = Some(idx);
+        }
+        let line_terms = tokens(line);
         let matches = terms.iter().filter(|t| line_terms.contains(t)).count();
+        if matches == 0 {
+            continue;
+        }
         let better = match best {
             Some((best_matches, _)) => matches > best_matches,
             None => true,
         };
         if better {
-            best = Some((matches, trimmed));
+            best = Some((matches, idx));
             if matches == terms.len() {
                 break;
             }
         }
     }
-    let chosen = best.map(|(_, line)| line).unwrap_or("");
-    truncate_chars(chosen, SNIPPET_CHARS)
+    let Some(chosen_idx) = best.map(|(_, idx)| idx).or(first_nonempty) else {
+        return String::new();
+    };
+    let chosen = lines[chosen_idx].trim();
+    if is_heading(chosen) {
+        heading_excerpt(&lines, chosen_idx)
+    } else {
+        prose_excerpt(chosen, terms)
+    }
+}
+
+/// Si la línea (ya recortada) es un encabezado Markdown (`#`).
+fn is_heading(line: &str) -> bool {
+    line.starts_with('#')
+}
+
+/// Un extracto que arranca en el encabezado `idx` y le suma la prosa que sigue (hasta
+/// el próximo encabezado o hasta llenar el tope), para que las instrucciones no se
+/// pierdan cuando lo que matchea es el título.
+fn heading_excerpt(lines: &[&str], idx: usize) -> String {
+    let heading = lines[idx].trim().trim_start_matches('#').trim();
+    let mut parts: Vec<&str> = Vec::new();
+    let mut taken = 0usize;
+    if !heading.is_empty() {
+        parts.push(heading);
+        taken += heading.chars().count();
+    }
+    for line in &lines[idx + 1..] {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if is_heading(trimmed) {
+            break;
+        }
+        parts.push(trimmed);
+        taken += trimmed.chars().count() + 1;
+        if taken >= SNIPPET_CHARS {
+            break;
+        }
+    }
+    truncate_chars(&parts.join(" "), SNIPPET_CHARS)
+}
+
+/// Un extracto de una línea de prosa: si entra en el tope, tal cual; si no, una
+/// ventana de [`SNIPPET_CHARS`] caracteres centrada en el primer término que matchea,
+/// así el texto relevante queda dentro del recorte aunque esté lejos del comienzo.
+fn prose_excerpt(line: &str, terms: &[String]) -> String {
+    if line.chars().count() <= SNIPPET_CHARS {
+        return line.to_owned();
+    }
+    let match_at = match_char_offset(line, terms).unwrap_or(0);
+    window_around(line, match_at, SNIPPET_CHARS)
+}
+
+/// La posición (en caracteres) de la primera palabra de `line` cuyo término
+/// normalizado está en `terms`. `None` si ninguna palabra matchea.
+fn match_char_offset(line: &str, terms: &[String]) -> Option<usize> {
+    let mut word = String::new();
+    let mut word_start = 0usize;
+    for (char_idx, ch) in line.chars().enumerate() {
+        if ch.is_alphanumeric() {
+            if word.is_empty() {
+                word_start = char_idx;
+            }
+            word.push(ch);
+        } else {
+            if !word.is_empty() && word_matches(&word, terms) {
+                return Some(word_start);
+            }
+            word.clear();
+        }
+    }
+    if !word.is_empty() && word_matches(&word, terms) {
+        return Some(word_start);
+    }
+    None
+}
+
+/// Si la palabra, normalizada como al indexar, coincide con algún término.
+fn word_matches(word: &str, terms: &[String]) -> bool {
+    tokens(word).iter().any(|t| terms.contains(t))
+}
+
+/// Una ventana de `max` caracteres de contenido alrededor de `match_at`, con `…` en
+/// los bordes recortados (que pueden sumar un par de caracteres al total). Deja un
+/// cuarto del ancho de contexto antes del match y el resto después. Corta en límites
+/// de carácter.
+fn window_around(line: &str, match_at: usize, max: usize) -> String {
+    let chars: Vec<char> = line.chars().collect();
+    let total = chars.len();
+    if total <= max {
+        return line.to_owned();
+    }
+    let lead = max / 4;
+    let mut start = match_at.saturating_sub(lead);
+    if start + max > total {
+        start = total - max;
+    }
+    let end = (start + max).min(total);
+    let mut out = String::new();
+    if start > 0 {
+        out.push('…');
+    }
+    out.extend(chars[start..end].iter());
+    if end < total {
+        out.push('…');
+    }
+    out
 }
 
 /// Recorta `text` a lo sumo a `max` caracteres, agregando `…` si se cortó. Corta en
@@ -419,18 +584,18 @@ impl HelpSkill {
             .map(|n| (n as usize).clamp(1, MAX_LIMIT))
             .unwrap_or(DEFAULT_LIMIT);
         let hits = self.corpus.search(&query, limit);
-        let resultados: Vec<_> = hits
+        let results: Vec<_> = hits
             .into_iter()
             .map(|hit| {
                 json!({
-                    "titulo": hit.title,
-                    "fuente": hit.source,
-                    "extracto": hit.snippet,
+                    "title": hit.title,
+                    "source": hit.source,
+                    "snippet": hit.snippet,
                 })
             })
             .collect();
         Ok(ToolOutcome::Result(
-            json!({ "resultados": resultados }).to_string(),
+            json!({ "results": results }).to_string(),
         ))
     }
 }
@@ -452,8 +617,8 @@ impl Skill for HelpSkill {
             "search_help",
             "Busca en la documentación local de VasakOS cómo hacer algo (configurar, usar una \
              aplicación, resolver un problema del escritorio). Sólo lectura, de un corpus que se \
-             instala con el sistema. Devuelve pasajes con su `fuente` (una URL o una ruta): \
-             respondé a partir de ellos y **citá la fuente**. Si `resultados` viene vacío, decile \
+             instala con el sistema. Devuelve pasajes con su `source` (una URL o una ruta): \
+             respondé a partir de ellos y **citá la fuente**. Si `results` viene vacío, decile \
              a la persona que la documentación local no cubre eso, sin inventar.",
             json!({
                 "query": {"type": "string", "description": "Qué quiere hacer o saber la persona, en sus palabras."},

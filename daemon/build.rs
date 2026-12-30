@@ -1,7 +1,7 @@
 //! Embebe el seed del corpus de ayuda en el binario del demonio.
 //!
 //! Lee los `*.md` de `help-seed/` (el extracto how-to que produce
-//! `generar-corpus-ayuda`, versionado en el repo) y genera un `SEED_FILES` con el
+//! `generate-help-corpus`, versionado en el repo) y genera un `SEED_FILES` con el
 //! contenido de cada uno por `include_str!`. Así la habilidad `help` queda
 //! **disponible out-of-the-box**, sin depender de que el paquete instale un corpus
 //! en `/usr/share/vasak-assistant/help` (que de todos modos, cuando exista, tiene
