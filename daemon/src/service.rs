@@ -1042,8 +1042,15 @@ impl AssistantService {
                         }
                         return Ok(reply);
                     }
-                    ToolStep::Result { content, data } => {
-                        user_data |= data;
+                    ToolStep::Result {
+                        content,
+                        data,
+                        private,
+                    } => {
+                        // `private` (no `data`) decide el historial: una
+                        // habilidad pública (la ayuda) se enmarca igual pero su
+                        // intercambio se conserva para los seguimientos.
+                        user_data |= private;
                         // El contenido externo (un correo, una página, un
                         // archivo) es dato no confiable: se enmarca como tal
                         // antes de dárselo al modelo. Los resultados sintéticos
@@ -1146,11 +1153,16 @@ impl AssistantService {
             )));
         }
         match skill.call(&call.name, &call.arguments, ctx).await {
-            // Un resultado con datos del usuario: lo marca para que el texto
-            // final del turno no entre al historial reutilizable.
+            // El contenido de una herramienta se enmarca siempre como dato no
+            // confiable (`data: true`): protege contra inyección aunque la
+            // fuente sea pública. Que además suprima el historial lo decide la
+            // habilidad: `private` es `true` para las de datos de la persona
+            // (correo, calendario…) y `false` para la ayuda (documentación
+            // pública), que así conserva su intercambio para los seguimientos.
             Ok(ToolOutcome::Result(content)) => Ok(ToolStep::Result {
                 content,
                 data: true,
+                private: skill.private(),
             }),
             Ok(ToolOutcome::Pending { action, execute }) => {
                 let text = action.summary.clone();
@@ -1598,20 +1610,28 @@ fn safe_reply(turn: &mut Turn, text: &str) -> ChatReply {
 
 /// Qué hacer con el resultado de una herramienta dentro del bucle.
 enum ToolStep {
-    /// Un texto para devolverle al modelo como resultado. `data` es `true` si
-    /// trae datos del usuario (correo): el texto final del turno no entra
-    /// entonces al historial reutilizable.
-    Result { content: String, data: bool },
+    /// Un texto para devolverle al modelo como resultado. `data` es `true` si el
+    /// contenido es externo y hay que enmarcarlo como dato no confiable. `private`
+    /// es `true` si trae datos de la persona (correo): entonces el texto final
+    /// del turno no entra al historial reutilizable. Son ortogonales: la ayuda es
+    /// `data: true, private: false` (se enmarca pero su intercambio se conserva).
+    Result {
+        content: String,
+        data: bool,
+        private: bool,
+    },
     /// Una acción pendiente: corta el bucle y vuelve a la persona.
     Pending(ChatReply),
 }
 
 impl ToolStep {
-    /// Un resultado sintético (error, permiso negado): no son datos del usuario.
+    /// Un resultado sintético (error, permiso negado): ni se enmarca ni es
+    /// privado —es un aviso del propio sistema, no datos de la persona—.
     fn result(content: String) -> Self {
         ToolStep::Result {
             content,
             data: false,
+            private: false,
         }
     }
 }
