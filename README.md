@@ -68,6 +68,56 @@ pide una clave que no está o la configuración no se puede usar, `Status` lo di
 con un motivo legible y `Chat` devuelve el error
 `ar.net.vasak.os.Assistant.Error.Unavailable`; el servicio sigue en pie.
 
+## Los atajos instantáneos
+
+Algunos pedidos son comandos deterministas —«abrí el menú», «abrí el lanzador»—
+que no hace falta pasarle al modelo. `ChatTurn` los resuelve por coincidencia de
+patrón **antes** de consultar al modelo y los ejecuta por D-Bus del escritorio:
+más rápido, gratis y **privado**, porque el texto de la persona no viaja al
+modelo ni al broker. Un pedido que no coincide con ningún atajo cae al flujo
+normal con el modelo. Sólo corren para un llamador **no confinado** (como las
+habilidades); un `Chat` sin acciones no los usa.
+
+El catálogo es **cerrado y fijo en el binario**: cada atajo invoca un método de
+`org.vasak.os.Desktop` (el servicio de sesión de `vasak-desktop`). Antes de
+invocarlo se verifica que el dueño del nombre sea el escritorio real —su proceso
+corre en el cgroup de `vasak-desktop.service`—, con la misma defensa en capas que
+la verificación del dueño del nombre del propio asistente (issues #5/#46); falla
+cerrado. Los atajos reversibles y sin datos de la persona se ejecutan directo;
+uno irreversible o sobre datos de la persona **no**: pasa por la confirmación en
+código (`Pending`/`ConfirmAction`), la misma que una acción de las habilidades.
+
+| Se dice (ejemplos) | Hace | Método | |
+|---|---|---|---|
+| «abrí el menú» | abre el menú de aplicaciones | `OpenMenu` | directo |
+| «abrí el centro de control» | abre el centro de control | `OpenControlCenter` | directo |
+| «abrí el portapapeles» | abre el historial del portapapeles | `OpenClipboard` | directo |
+| «abrí el lanzador» | abre el lanzador/búsqueda | `OpenSearch` | directo |
+| «cambiar el fondo» | abre el selector de fondos | `OpenWallpaperPicker` | directo |
+| «menú de sesión» | abre el menú de sesión | `OpenSessionPopup` | directo |
+| «pausá el fondo» | pausa el fondo animado | `PauseWallpaper` | directo |
+| «reanudá el fondo» | reanuda el fondo animado | `ResumeWallpaper` | directo |
+| «borrá mi tiempo de pantalla» | borra el historial de tiempo de pantalla | `ClearScreenTime` | **confirma** |
+
+**Qué queda afuera, a propósito.** Lanzar una aplicación, el volumen, el brillo y
+«nueva nota» —los ejemplos del issue— **no** tienen hoy un método D-Bus de sesión
+propio de VasakOS: el volumen va por `pactl`, el brillo por `logind` en el bus de
+sistema, y lanzar o abrir una nota son comandos internos de cada aplicación. No se
+inventa un endpoint; esos atajos quedan fuera hasta que exista el servicio. Por lo
+mismo, no se usa `PresentApp` (sólo trae al frente una ventana ya abierta: mentiría
+cuando la app está cerrada).
+
+**El idioma y cómo se extiende.** Las frases de fábrica están en español (voseo
+rioplatense y formas neutras). Se pueden **sumar** frases —otros idiomas incluidos—
+en `~/.local/state/vasak-assistant/shortcuts.json`, un objeto `{"clave de acción":
+["frase", …]}` con las claves `open_menu`, `open_control_center`, `open_clipboard`,
+`open_launcher`, `open_wallpaper_picker`, `open_session_menu`, `pause_wallpaper`,
+`resume_wallpaper` y `clear_screen_time`. El archivo sólo **agrega frases** a las
+acciones del catálogo; no puede inventar acciones nuevas. Una clave desconocida se
+ignora; si el archivo falta o no parsea, se usan sólo las frases de fábrica. La
+carpeta de estado es la misma que la del proveedor y la memoria, no `vasak.conf`
+(#67).
+
 ## Configuración
 
 La configuración se lee de **dos** archivos al arrancar. Los dos los leen **los

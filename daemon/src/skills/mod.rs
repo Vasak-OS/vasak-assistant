@@ -35,6 +35,10 @@ pub mod files;
 pub mod help;
 pub mod logs;
 pub mod mail;
+pub mod shortcuts;
+/// El envoltorio de D-Bus de los atajos (`ZbusDesktop`), aparte para excluirlo de
+/// cobertura; se reexporta por `shortcuts`.
+pub(crate) mod shortcuts_dbus;
 pub mod system;
 pub mod web;
 
