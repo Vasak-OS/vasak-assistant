@@ -231,7 +231,7 @@ async fn resolve_de_un_atajo_directo_invoca_el_metodo_y_devuelve_el_mensaje() {
     let s = shortcuts(desktop.clone());
     let outcome = s.resolve("¿Abrí el MENÚ?", "c1").await.unwrap();
     match outcome {
-        ShortcutOutcome::Done(text) => assert_eq!(text, "Abrí el menú de aplicaciones."),
+        ShortcutOutcome::Done(text) => assert_eq!(text, "Abrí o cerré el menú de aplicaciones."),
         ShortcutOutcome::Pending { .. } => panic!("un atajo directo no pide confirmación"),
     }
     assert_eq!(desktop.invoked(), vec!["OpenMenu".to_owned()]);
@@ -376,6 +376,35 @@ fn una_frase_extra_no_le_roba_la_frase_a_otra_accion() {
         extra(&[("open_menu", &["Centro de Control"])]),
     );
     assert_eq!(key_of(&s, "centro de control"), Some("open_control_center"));
+}
+
+#[test]
+fn dos_acciones_que_reclaman_la_misma_frase_extra_resuelven_siempre_a_la_primera_del_catalogo() {
+    // `pause_wallpaper` está antes que `resume_wallpaper` en el catálogo. Con un
+    // `HashMap` el orden de iteración cambia entre instancias: se arman muchas
+    // para que un recorrido no determinista asome.
+    let position = |key: &str| CATALOG.iter().position(|(a, _)| a.key == key).unwrap();
+    assert!(position("pause_wallpaper") < position("resume_wallpaper"));
+    for _ in 0..64 {
+        let s = Shortcuts::new(
+            FakeDesktop::ok(),
+            extra(&[
+                ("resume_wallpaper", &["fondo"]),
+                ("pause_wallpaper", &["fondo"]),
+            ]),
+        );
+        assert_eq!(key_of(&s, "fondo"), Some("pause_wallpaper"));
+    }
+}
+
+#[test]
+fn una_frase_extra_repetida_no_repisa_la_de_fabrica_aunque_la_reclame_otra_accion() {
+    // «pausar el fondo» es de fábrica de pause_wallpaper.
+    let s = Shortcuts::new(
+        FakeDesktop::ok(),
+        extra(&[("resume_wallpaper", &["Pausar el fondo"])]),
+    );
+    assert_eq!(key_of(&s, "pausar el fondo"), Some("pause_wallpaper"));
 }
 
 #[tokio::test]

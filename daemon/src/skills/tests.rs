@@ -3914,15 +3914,47 @@ async fn un_atajo_directo_se_ejecuta_sin_llamar_al_modelo() {
     let r = shortcut_rig(vec![text("respuesta del modelo")], &desktop);
     let reply = r.turn("¿Abrí el MENÚ?").await.unwrap();
     assert_eq!(desktop.invoked(), vec!["OpenMenu".to_owned()]);
-    assert_eq!(reply.text, "Abrí el menú de aplicaciones.");
+    assert_eq!(reply.text, "Abrí o cerré el menú de aplicaciones.");
     assert!(reply.pending.is_empty());
     assert_eq!(model_calls(&r.backend), 0, "el modelo no debe verlo");
     // Ni el texto de la persona ni la respuesta pasaron por una herramienta.
     assert_eq!(r.skill.calls.lock().len(), 0);
-    // El intercambio queda en el historial visible.
-    let history = r.history();
-    assert_eq!(history.len(), 2);
-    assert_eq!(history[1].content, "Abrí el menú de aplicaciones.");
+    // Un atajo no deja su intercambio en el historial reutilizable (#84): la
+    // frase de la persona no debe volver al modelo en un turno posterior.
+    assert_eq!(r.history().len(), 0);
+}
+
+#[tokio::test]
+async fn el_turno_ordinario_posterior_a_un_atajo_no_lleva_la_frase_del_atajo_al_modelo() {
+    // Sin el cambio, el atajo guardaba «¿Abrí el MENÚ?» y la respuesta en el
+    // historial y el turno siguiente se las mandaba al modelo.
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![text("tenés 3 correos")], &desktop);
+    r.turn("¿Abrí el MENÚ?").await.unwrap();
+    let reply = r.turn("¿cuántos correos tengo?").await.unwrap();
+    assert_eq!(reply.text, "tenés 3 correos");
+    let threads = r.backend.threads.lock();
+    assert_eq!(threads.len(), 1, "sólo el turno ordinario llegó al modelo");
+    let sent = format!("{:?}", threads[0]);
+    assert!(sent.contains("cuántos correos tengo"));
+    assert!(!sent.contains("MENÚ"), "la frase del atajo llegó al modelo");
+    assert!(
+        !sent.contains("Abrí o cerré"),
+        "la respuesta del atajo llegó al modelo"
+    );
+}
+
+#[tokio::test]
+async fn un_atajo_con_confirmacion_no_deja_el_turno_en_el_historial_reutilizable() {
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![text("tenés 3 correos")], &desktop);
+    let reply = r.turn("borrá mi tiempo de pantalla").await.unwrap();
+    assert_eq!(reply.pending.len(), 1);
+    assert_eq!(r.history().len(), 0);
+    r.turn("¿cuántos correos tengo?").await.unwrap();
+    let threads = r.backend.threads.lock();
+    let sent = format!("{:?}", threads[0]);
+    assert!(!sent.contains("tiempo de pantalla"));
 }
 
 #[tokio::test]
@@ -3960,7 +3992,7 @@ async fn confirmar_el_atajo_borra_recien_ahi_y_cierra_con_el_mensaje() {
         .clone();
     assert!(desktop.invoked().is_empty());
     let result = r.service.confirm_pending(OWNER, &id).await.unwrap();
-    assert_eq!(result, "Borré el historial de tiempo de pantalla.");
+    assert_eq!(result, "Pedí borrar el historial de tiempo de pantalla.");
     assert_eq!(desktop.invoked(), vec!["ClearScreenTime".to_owned()]);
     // No se puede confirmar dos veces: no se borra de nuevo.
     assert!(r.service.confirm_pending(OWNER, &id).await.is_err());
