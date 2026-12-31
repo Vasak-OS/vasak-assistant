@@ -596,18 +596,85 @@ async fn un_turno_de_ayuda_sigue_enmarcando_el_resultado_como_dato_no_confiable(
     );
 }
 
+/// Un servicio con la ayuda real Y la habilidad de correo falsa registradas a la
+/// vez, para turnos que usan las dos en la misma vuelta.
+fn mixto_rig(
+    turns: Vec<Result<ModelTurn, BackendError>>,
+) -> (AssistantService, Arc<ToolBackend>, Arc<FakeSkill>, String) {
+    let corpus = crate::skills::help::HelpCorpus::from_docs(vec![crate::skills::help::HelpDoc {
+        title: "Cambiar la resolución".into(),
+        source: "https://vasak.example/docs/pantalla".into(),
+        body: "Abrí Ajustes y elegí Pantalla.\nAhí cambiás la resolución del monitor.".into(),
+    }]);
+    let backend = ToolBackend::new(turns);
+    let mail_skill = FakeSkill::new();
+    let mail = Arc::new(MailChat {
+        skills: SkillRegistry::new(vec![
+            Arc::new(crate::skills::help::HelpSkill::new(Arc::new(corpus))) as Arc<dyn Skill>,
+            mail_skill.clone() as Arc<dyn Skill>,
+        ]),
+        permission: FakePerm::new(true),
+        pending: Mutex::new(PendingActions::default()),
+        share_mail_with_remote: false,
+        share_calendar_with_remote: false,
+        share_contacts_with_remote: false,
+        share_files_with_remote: false,
+        share_logs_with_remote: false,
+        share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
+    });
+    let service = build(backend.clone(), mail, false);
+    let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+    (service, backend, mail_skill, conversation)
+}
+
+/// Corre un turno mixto con las dos herramientas en el orden dado y comprueba que
+/// ambas se ejecutaron y que, por el correo (privado), el historial queda vacío.
+async fn turno_mixto_no_deja_historial(ayuda_primero: bool) {
+    let ayuda = call("search_help", json!({"query": "resolución pantalla"}));
+    let correo = call("search_mail", json!({"account_id": "a1"}));
+    let (primero, segundo) = if ayuda_primero {
+        (ayuda, correo)
+    } else {
+        (correo, ayuda)
+    };
+    let (service, backend, mail_skill, conv) =
+        mixto_rig(vec![primero, segundo, text("Listo, ya lo revisé")]);
+    let reply = service
+        .chat_turn_with(OWNER, &conv, "mirá mi correo y la ayuda", true)
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "Listo, ya lo revisé");
+
+    // Ambas herramientas corrieron: el modelo vio el resultado de la ayuda
+    // (enmarcado) y el de correo se ejecutó una vez.
+    assert_eq!(mail_skill.calls_named("search_mail"), 1);
+    {
+        let threads = backend.threads.lock();
+        let contents = tool_contents(threads.last().unwrap());
+        assert_eq!(contents.len(), 2, "{contents:?}");
+        assert!(
+            contents
+                .iter()
+                .any(|c| c.contains("resolución") && c.starts_with(TOOL_DATA_OPEN_PREFIX)),
+            "{contents:?}"
+        );
+    }
+
+    // El correo, privado, prende `user_data` aunque la ayuda no: ni la pregunta ni
+    // la respuesta quedan, sin importar el orden de las herramientas.
+    let history = service.conversations.lock().history(OWNER, &conv).unwrap();
+    assert!(history.is_empty(), "{history:?}");
+}
+
 #[tokio::test]
-async fn un_turno_con_datos_personales_sigue_sin_dejar_nada_en_el_historial_junto_a_la_ayuda() {
-    // Guarda de privacidad: la ayuda no relaja la supresión de correo.
-    let r = rig(
-        vec![
-            call("search_mail", json!({"account_id": "a1"})),
-            text("Tenés un correo: Hola"),
-        ],
-        true,
-    );
-    assert_eq!(r.turn("buscá").await.unwrap().text, "Tenés un correo: Hola");
-    assert!(r.history().is_empty(), "{:?}", r.history());
+async fn un_turno_mixto_con_ayuda_y_luego_correo_no_deja_nada_en_el_historial() {
+    turno_mixto_no_deja_historial(true).await;
+}
+
+#[tokio::test]
+async fn un_turno_mixto_con_correo_y_luego_ayuda_no_deja_nada_en_el_historial() {
+    turno_mixto_no_deja_historial(false).await;
 }
 
 #[tokio::test]
