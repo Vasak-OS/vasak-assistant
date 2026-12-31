@@ -3690,3 +3690,172 @@ mod help {
         }
     }
 }
+
+// ── Atajos instantáneos (#84) ───────────────────────────────────────────────────
+//
+// Contra la base `45feb66` (sin capa de atajos) estas pruebas no compilan por
+// falta de `Shortcuts::new`; en comportamiento, «abrí el menú» iría al modelo
+// (`tools_chats == 1`, el escritorio nunca se invoca), que es justo lo que cada
+// prueba afirma que NO debe pasar.
+
+/// Un escritorio de mentira: anota los `member` invocados.
+struct FakeDesktop {
+    invoked: Mutex<Vec<String>>,
+    fails: bool,
+}
+
+impl FakeDesktop {
+    fn new(fails: bool) -> Arc<Self> {
+        Arc::new(Self {
+            invoked: Mutex::default(),
+            fails,
+        })
+    }
+
+    fn invoked(&self) -> Vec<String> {
+        self.invoked.lock().clone()
+    }
+}
+
+impl shortcuts::DesktopBus for FakeDesktop {
+    fn invoke<'a>(&'a self, member: &'a str) -> BoxFuture<'a, Result<(), Error>> {
+        self.invoked.lock().push(member.to_owned());
+        let fails = self.fails;
+        Box::pin(async move {
+            if fails {
+                Err(Error::Backend("el escritorio no contesta".into()))
+            } else {
+                Ok(())
+            }
+        })
+    }
+}
+
+/// Cuántas veces se usó el modelo, en texto plano o con herramientas (el chat
+/// «sólo local» ya cuenta como chat con herramientas).
+fn model_calls(backend: &ToolBackend) -> usize {
+    backend.tools_chats.load(Ordering::SeqCst) + backend.plain_chats.load(Ordering::SeqCst)
+}
+
+/// Un rig con el escritorio de mentira conectado a la capa de atajos.
+fn shortcut_rig(turns: Vec<Result<ModelTurn, BackendError>>, desktop: &Arc<FakeDesktop>) -> Rig {
+    let mut r = rig(turns, true);
+    r.service.shortcuts = shortcuts::Shortcuts::new(desktop.clone(), Default::default());
+    r
+}
+
+#[tokio::test]
+async fn un_atajo_directo_se_ejecuta_sin_llamar_al_modelo() {
+    // Sin el cambio: «abrí el menú» llega al modelo (`model_calls == 1`) y el
+    // escritorio nunca se invoca.
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![text("respuesta del modelo")], &desktop);
+    let reply = r.turn("¿Abrí el MENÚ?").await.unwrap();
+    assert_eq!(desktop.invoked(), vec!["OpenMenu".to_owned()]);
+    assert_eq!(reply.text, "Abrí el menú de aplicaciones.");
+    assert!(reply.pending.is_empty());
+    assert_eq!(model_calls(&r.backend), 0, "el modelo no debe verlo");
+    // Ni el texto de la persona ni la respuesta pasaron por una herramienta.
+    assert_eq!(r.skill.calls.lock().len(), 0);
+    // El intercambio queda en el historial visible.
+    let history = r.history();
+    assert_eq!(history.len(), 2);
+    assert_eq!(history[1].content, "Abrí el menú de aplicaciones.");
+}
+
+#[tokio::test]
+async fn un_pedido_sin_atajo_si_llega_al_modelo() {
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![text("tenés 3 correos")], &desktop);
+    let reply = r.turn("¿cuántos correos tengo?").await.unwrap();
+    assert_eq!(reply.text, "tenés 3 correos");
+    assert_eq!(model_calls(&r.backend), 1, "el modelo debe atenderlo");
+    assert!(desktop.invoked().is_empty());
+}
+
+#[tokio::test]
+async fn un_atajo_con_confirmacion_queda_pendiente_y_no_toca_el_escritorio_ni_el_modelo() {
+    // Sin el cambio: el modelo recibiría el pedido y el atajo no existiría.
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![text("no debería usarse")], &desktop);
+    let reply = r.turn("borrá mi tiempo de pantalla").await.unwrap();
+    assert_eq!(reply.pending.len(), 1);
+    let action = &reply.pending[0];
+    assert_eq!(action.kind, "clear_screen_time");
+    assert_eq!(action.conversation_id, r.conversation);
+    assert_eq!(reply.text, action.summary);
+    assert!(desktop.invoked().is_empty(), "todavía no se confirmó");
+    assert_eq!(model_calls(&r.backend), 0);
+    assert_eq!(r.service.mail.pending.lock().by_id.len(), 1);
+}
+
+#[tokio::test]
+async fn confirmar_el_atajo_borra_recien_ahi_y_cierra_con_el_mensaje() {
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![], &desktop);
+    let id = r.turn("borrá mi tiempo de pantalla").await.unwrap().pending[0]
+        .id
+        .clone();
+    assert!(desktop.invoked().is_empty());
+    let result = r.service.confirm_pending(OWNER, &id).await.unwrap();
+    assert_eq!(result, "Borré el historial de tiempo de pantalla.");
+    assert_eq!(desktop.invoked(), vec!["ClearScreenTime".to_owned()]);
+    // No se puede confirmar dos veces: no se borra de nuevo.
+    assert!(r.service.confirm_pending(OWNER, &id).await.is_err());
+    assert_eq!(desktop.invoked().len(), 1);
+}
+
+#[tokio::test]
+async fn cancelar_el_atajo_no_toca_el_escritorio() {
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![], &desktop);
+    let id = r.turn("borrá mi tiempo de pantalla").await.unwrap().pending[0]
+        .id
+        .clone();
+    r.service.cancel_pending(OWNER, &id).unwrap();
+    assert!(desktop.invoked().is_empty());
+    assert!(r.service.confirm_pending(OWNER, &id).await.is_err());
+}
+
+#[tokio::test]
+async fn un_llamador_confinado_no_usa_atajos_y_cae_al_modelo() {
+    // Sin el cambio da igual (no había atajos); con él, el guardia `use_skills`
+    // es lo que evita que un confinado maneje el escritorio por esta vía.
+    let desktop = FakeDesktop::new(false);
+    let r = shortcut_rig(vec![], &desktop);
+    let reply = r
+        .service
+        .chat_turn_with(OWNER, &r.conversation, "abrí el menú", false)
+        .await
+        .unwrap();
+    assert!(
+        desktop.invoked().is_empty(),
+        "un confinado no toca el escritorio"
+    );
+    // Un confinado chatea en texto plano: lo contesta el modelo, no un atajo.
+    assert_eq!(reply.text, "texto plano");
+    assert_eq!(model_calls(&r.backend), 1);
+}
+
+#[tokio::test]
+async fn un_atajo_directo_que_falla_no_cae_al_modelo() {
+    // Privacidad: el texto de un pedido que coincidió con un atajo no viaja al
+    // modelo ni siquiera si el escritorio falla. Sin el cambio, iría al modelo.
+    let desktop = FakeDesktop::new(true);
+    let r = shortcut_rig(vec![text("no debería usarse")], &desktop);
+    let reply = r.turn("abrí el menú").await.unwrap();
+    assert_eq!(reply.text, "No pude ejecutar ese atajo ahora.");
+    assert!(reply.pending.is_empty());
+    assert_eq!(desktop.invoked(), vec!["OpenMenu".to_owned()]);
+    assert_eq!(model_calls(&r.backend), 0);
+}
+
+#[tokio::test]
+async fn la_capa_por_omision_del_servicio_avisa_y_no_llama_al_modelo() {
+    // `build` arma el servicio con `Shortcuts::default()` (escritorio no
+    // disponible): el pedido coincide, no se ejecuta y tampoco cae al modelo.
+    let r = rig(vec![text("no debería usarse")], true);
+    let reply = r.turn("abrí el menú").await.unwrap();
+    assert_eq!(reply.text, "No pude ejecutar ese atajo ahora.");
+    assert_eq!(model_calls(&r.backend), 0);
+}
