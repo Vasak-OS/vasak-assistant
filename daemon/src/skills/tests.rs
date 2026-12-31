@@ -4509,3 +4509,124 @@ async fn un_llamador_confinado_en_dry_run_chatea_sin_habilidades() {
     assert!(reply.plan.is_empty() && reply.pending.is_empty());
     assert_eq!(r.skill.calls_named("send_mail"), 0);
 }
+
+#[tokio::test]
+async fn agotar_las_iteraciones_con_un_paso_tras_leer_correo_no_deja_su_resumen_en_el_historial() {
+    use vasak_assistant_protocol::MAX_TOOL_ITERATIONS;
+    // Lee correo (datos de la persona), deja exactamente un paso con efecto y
+    // después sigue pidiendo lecturas hasta agotar las iteraciones.
+    let mut turns = vec![
+        call("search_mail", json!({"account_id": "a1"})),
+        call("send_mail", send_args()),
+    ];
+    while turns.len() < MAX_TOOL_ITERATIONS {
+        turns.push(call("search_mail", json!({"account_id": "a1"})));
+    }
+    let r = rig(turns, true);
+    let reply = r.planned("respondele a Ana").await.unwrap();
+    // El único paso con efecto vuelve como acción pendiente normal, sin plan.
+    assert_eq!(reply.pending.len(), 1, "{reply:?}");
+    assert!(reply.plan.is_empty());
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    // El resumen puede citar datos del correo leído: no queda en el historial
+    // reutilizable (ni el pedido ni la respuesta).
+    let history = r.history();
+    assert!(
+        history
+            .iter()
+            .all(|m| !m.content.contains(&reply.pending[0].summary)),
+        "{history:?}"
+    );
+    assert!(history.is_empty(), "{history:?}");
+}
+
+/// Una habilidad de efecto que, como las reales, **nombra a propósito** el
+/// destinatario y el asunto en el resumen («qué, con qué argumentos»).
+struct EchoSummarySkill;
+
+impl Skill for EchoSummarySkill {
+    fn domain(&self) -> &'static str {
+        DOMAIN_MAIL
+    }
+
+    fn permission(&self) -> &'static str {
+        PERMISSION_EMAIL
+    }
+
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![tool("send_mail")]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        args: &'a Value,
+        ctx: &'a SkillCtx,
+    ) -> BoxFuture<'a, Result<ToolOutcome, Error>> {
+        let to = args["to"].as_str().unwrap_or_default();
+        let subject = args["subject"].as_str().unwrap_or_default();
+        let action = PendingAction {
+            id: uuid::Uuid::new_v4().to_string(),
+            conversation_id: ctx.conversation_id.clone(),
+            kind: "send_mail".into(),
+            summary: format!("Enviar un correo a {to} con asunto «{subject}»"),
+            to: to.into(),
+            subject: subject.into(),
+            body_preview: args["body"].as_str().unwrap_or_default().into(),
+        };
+        let execute: SendAction = Box::new(|| Box::pin(async { Ok(None) }));
+        Box::pin(async move { Ok(ToolOutcome::Pending { action, execute }) })
+    }
+
+    fn probe(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+}
+
+#[tokio::test]
+async fn el_resumen_nombra_destinatario_y_asunto_a_proposito_pero_nunca_el_cuerpo() {
+    const CANARY: &str = "sk-clavecanariaqzx";
+    let mail = Arc::new(MailChat {
+        skills: SkillRegistry::new(vec![Arc::new(EchoSummarySkill) as Arc<dyn Skill>]),
+        permission: FakePerm::new(true),
+        ..MailChat::default()
+    });
+    let args = |to: &str| {
+        json!({
+            "to": to,
+            "subject": "Presupuesto",
+            "body": format!("cuerpo secreto {CANARY}"),
+        })
+    };
+    let service = build(
+        ToolBackend::new(vec![
+            calls_batch(vec![
+                ("send_mail", args("ana@x.org")),
+                ("send_mail", args("beto@x.org")),
+            ]),
+            text("listo"),
+        ]),
+        mail,
+        false,
+    );
+    let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+    let reply = service
+        .planned_turn_with(OWNER, &conversation, "mandá", true)
+        .await
+        .unwrap();
+    assert_eq!(reply.plan.len(), 1, "{reply:?}");
+    let steps = &reply.plan[0].steps;
+    // El resumen sí nombra destinatario y asunto: es «qué, con qué argumentos».
+    assert!(steps[0].summary.contains("ana@x.org"), "{steps:?}");
+    assert!(steps[0].summary.contains("Presupuesto"), "{steps:?}");
+    assert!(steps[1].summary.contains("beto@x.org"), "{steps:?}");
+    // Pero el cuerpo y el secreto no aparecen en ningún lado de la respuesta.
+    let visible = format!("{reply:?}");
+    assert!(!visible.contains(CANARY), "{visible}");
+    assert!(!visible.contains("cuerpo secreto"), "{visible}");
+    // `PlanStep` no tiene campos de borrador: sólo `kind` y `summary`.
+    let value = serde_json::to_value(&steps[0]).unwrap();
+    let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
+    keys.sort();
+    assert_eq!(keys, ["kind", "summary"]);
+}
