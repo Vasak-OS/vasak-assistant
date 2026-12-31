@@ -255,6 +255,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         skills: skills::SkillRegistry::new(skill_list),
         permission: Arc::new(skills::mail::DbusPermission::new(permissions_bus)),
         pending: parking_lot::Mutex::new(skills::PendingActions::default()),
+        plans: parking_lot::Mutex::new(skills::PendingPlans::default()),
         share_mail_with_remote: settings.share_mail_with_remote,
         share_calendar_with_remote: settings.share_calendar_with_remote,
         share_contacts_with_remote: settings.share_contacts_with_remote,

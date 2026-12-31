@@ -244,6 +244,98 @@ pub struct ChatReply {
     pub pending: Vec<PendingAction>,
 }
 
+// ── La vista previa del plan (dry-run) ──────────────────────────────────────────
+//
+// Cuando el asistente planea **varios** pasos con efecto en un turno, en vez de
+// ejecutar el primero y pedir confirmación paso a paso sin contexto, devuelve el
+// plan completo como vista previa: qué va a hacer y en qué orden. La persona lo
+// revisa entero antes de que ocurra nada con efecto.
+//
+// La vista previa **no autoriza nada**: confirmarla arranca la ejecución real, y
+// cada paso con efecto vuelve igual como su propia [`PendingAction`] con los datos
+// reales (destinatarios, asunto, cuerpo) para que la persona lo confirme. El plan
+// es una vista previa, no un permiso por adelantado.
+
+/// Cuántos pasos muestra como máximo una vista previa de plan. Está en el contrato
+/// para que un cliente sepa que la lista viene acotada; el servicio recorta a esto.
+/// Coincide con el tope de llamadas a herramienta que un turno puede ejecutar.
+pub const MAX_PLAN_STEPS: usize = 12;
+
+/// El tamaño máximo, en bytes UTF-8, del resumen de un paso del plan. El resumen
+/// es una frase corta para mostrarle a la persona; se recorta a esto en un borde
+/// de carácter. Acota lo que viaja en la vista previa y no deja que un resumen
+/// largo infle el mensaje.
+pub const MAX_PLAN_STEP_SUMMARY_BYTES: usize = 200;
+
+/// Un paso de un plan previsualizado: qué clase de acción es y una frase para
+/// mostrarle a la persona. **No lleva los datos crudos del borrador** (ni
+/// destinatarios, ni asunto, ni cuerpo): sólo la clase y el resumen, para que la
+/// vista previa no filtre secretos ni contenido sensible. El borrador real viaja
+/// recién en la [`PendingAction`] de cada paso, al ejecutar. Firma `(ss)`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PlanStep {
+    /// La clase de acción (`send_mail`, `move_file`, …), la misma que
+    /// [`PendingAction::kind`].
+    pub kind: String,
+    /// Una frase corta y sin secretos, recortada a [`MAX_PLAN_STEP_SUMMARY_BYTES`].
+    pub summary: String,
+}
+
+impl PlanStep {
+    /// Arma un paso recortando el resumen a [`MAX_PLAN_STEP_SUMMARY_BYTES`] en un
+    /// borde de carácter: el contrato garantiza el tope, no quien lo llama.
+    pub fn new(kind: impl Into<String>, summary: impl Into<String>) -> Self {
+        let mut summary = summary.into();
+        if summary.len() > MAX_PLAN_STEP_SUMMARY_BYTES {
+            // `floor_char_boundary` no está estable; se busca el último borde de
+            // carácter que entra en el tope a mano.
+            let mut end = MAX_PLAN_STEP_SUMMARY_BYTES;
+            while end > 0 && !summary.is_char_boundary(end) {
+                end -= 1;
+            }
+            summary.truncate(end);
+        }
+        Self {
+            kind: kind.into(),
+            summary,
+        }
+    }
+}
+
+/// El plan completo que el asistente previsualiza antes de ejecutar cualquier paso
+/// con efecto, atado a un `id` con el que la persona lo confirma
+/// ([`Assistant::confirm_plan`]) o lo descarta ([`Assistant::cancel_plan`]).
+/// Firma `(ssa(ss))`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PendingPlan {
+    /// El identificador del plan (un UUID), el que toman
+    /// [`Assistant::confirm_plan`] y [`Assistant::cancel_plan`].
+    pub id: String,
+    /// La conversación en la que se propuso.
+    pub conversation_id: String,
+    /// Los pasos con efecto, en el orden en que el asistente los daría. Viene
+    /// acotado a [`MAX_PLAN_STEPS`].
+    pub steps: Vec<PlanStep>,
+}
+
+/// La respuesta de [`Assistant::chat_turn_planned`]: como [`ChatReply`] pero
+/// capaz de traer, además, la vista previa de un plan multi-paso. A lo sumo una
+/// de las dos listas con efecto trae algo: `pending` para un único paso (igual
+/// que [`ChatReply`]), `plan` para un plan de **dos o más** pasos a previsualizar.
+/// Firma `(sa(sssssss)a(ssa(ss)))`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct PlannedReply {
+    /// El texto del asistente.
+    pub text: String,
+    /// Cero o una acción pendiente de un solo paso, igual que
+    /// [`ChatReply::pending`]. Vacía cuando hay un plan en `plan`.
+    pub pending: Vec<PendingAction>,
+    /// Cero o un plan multi-paso a previsualizar. Vacío cuando la respuesta es
+    /// texto o un único paso. Es un `Vec` y no un `Option` para que la firma D-Bus
+    /// quede limpia.
+    pub plan: Vec<PendingPlan>,
+}
+
 // ── El estado ─────────────────────────────────────────────────────────────────
 
 /// El modelo con el que responde el asistente.
@@ -571,6 +663,45 @@ pub trait Assistant {
     /// respuesta nunca trae acciones pendientes.
     fn chat_turn(&self, conversation_id: &str, content: &str) -> Result<ChatReply, Error>;
 
+    /// Como [`Self::chat_turn`], pero cuando el asistente planea **dos o más**
+    /// pasos con efecto devuelve el plan completo como vista previa
+    /// ([`PlannedReply::plan`]) en vez de ejecutar el primero y confirmar paso a
+    /// paso sin contexto. Un turno de texto, de sólo lectura o de un **único**
+    /// paso con efecto vuelve igual que [`Self::chat_turn`]: el texto y, si
+    /// corresponde, esa única acción en [`PlannedReply::pending`], sin plan.
+    ///
+    /// Para armar el plan, las lecturas inocuas (buscar y leer correo, calendario,
+    /// contactos, archivos) **sí** se ejecutan; ningún paso con efecto se ejecuta.
+    /// La vista previa del plan **no autoriza nada**: se confirma con
+    /// [`Self::confirm_plan`], que arranca la ejecución real, y ahí cada paso con
+    /// efecto vuelve como su propia [`PendingAction`] con los datos reales para que
+    /// la persona lo confirme ([`Self::confirm_action`]). El plan se muestra sin
+    /// secretos y acotado ([`MAX_PLAN_STEPS`], [`MAX_PLAN_STEP_SUMMARY_BYTES`]).
+    ///
+    /// Un llamador confinado (AppArmor) chatea **sin habilidades**: nunca trae ni
+    /// acciones pendientes ni un plan.
+    fn chat_turn_planned(
+        &self,
+        conversation_id: &str,
+        content: &str,
+    ) -> Result<PlannedReply, Error>;
+
+    /// Confirma un plan previsualizado por su `id` y **arranca su ejecución**: no
+    /// ejecuta ningún paso con efecto por sí sola. Vuelve a correr el turno con las
+    /// habilidades y devuelve la respuesta real, que —como [`Self::chat_turn`]—
+    /// propone el primer paso con efecto como una [`PendingAction`] a confirmar con
+    /// [`Self::confirm_action`]. Confirmar el plan es una vista previa aceptada, no
+    /// un permiso por adelantado: cada paso con efecto sigue exigiendo su
+    /// confirmación con los datos reales.
+    ///
+    /// `NotFound` si el `id` no existe, es de otra conexión, venció o ya se
+    /// consumió, con las mismas condiciones que [`Self::confirm_action`].
+    fn confirm_plan(&self, plan_id: &str) -> Result<ChatReply, Error>;
+
+    /// Descarta un plan previsualizado por su `id` sin ejecutar nada. `NotFound`
+    /// con las mismas condiciones que [`Self::confirm_plan`].
+    fn cancel_plan(&self, plan_id: &str) -> Result<(), Error>;
+
     /// Confirma una acción propuesta por su `id` y la ejecuta (encola el
     /// correo). Devuelve un texto para la persona. `NotFound` si el `id` no
     /// existe, es de otra conexión, venció o ya se consumió: la acción se saca
@@ -705,6 +836,42 @@ mod tests {
         assert_eq!(signature::<MemoryStatus>(), "(bbst)");
         assert_eq!(signature::<PendingAction>(), "(sssssss)");
         assert_eq!(signature::<ChatReply>(), "(sa(sssssss))");
+        // Superficie nueva (#88). Las firmas viejas de arriba no cambian: el
+        // escritorio (zbus 4) las replica a mano y la vista previa del plan viaja
+        // por tipos y métodos nuevos, no tocando a `ChatReply` ni `PendingAction`.
+        assert_eq!(signature::<PlanStep>(), "(ss)");
+        assert_eq!(signature::<PendingPlan>(), "(ssa(ss))");
+        assert_eq!(signature::<PlannedReply>(), "(sa(sssssss)a(ssa(ss)))");
+    }
+
+    #[test]
+    fn el_plan_hace_ida_y_vuelta_por_dbus() {
+        let reply = PlannedReply {
+            text: "Preparé un plan de varios pasos.".into(),
+            pending: Vec::new(),
+            plan: vec![PendingPlan {
+                id: "00000000-0000-4000-8000-000000000000".into(),
+                conversation_id: "conv-1".into(),
+                steps: vec![
+                    PlanStep::new("send_mail", "Preparar un correo para bob@example.com"),
+                    PlanStep::new("create_event", "Preparar un evento el martes a las 10"),
+                ],
+            }],
+        };
+        assert_eq!(round_trip(&reply), reply);
+    }
+
+    #[test]
+    fn el_resumen_del_paso_se_recorta_en_un_borde_de_caracter() {
+        // Un resumen largo con caracteres multibyte: el recorte nunca parte un
+        // carácter y respeta el tope de bytes.
+        let largo = "á".repeat(MAX_PLAN_STEP_SUMMARY_BYTES);
+        let step = PlanStep::new("send_mail", largo);
+        assert!(step.summary.len() <= MAX_PLAN_STEP_SUMMARY_BYTES);
+        assert!(std::str::from_utf8(step.summary.as_bytes()).is_ok());
+        // Un resumen corto no se toca.
+        let corto = PlanStep::new("move_file", "Mover el informe");
+        assert_eq!(corto.summary, "Mover el informe");
     }
 
     #[test]
