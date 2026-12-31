@@ -257,6 +257,13 @@ pub struct PendingEntry {
     /// qué pasó: un movimiento no se anuncia como un correo encolado.
     pub kind: String,
     pub execute: SendAction,
+    /// Los pasos del plan que vienen **después** de esta acción, en orden, cada uno
+    /// con su acción a confirmar y su ejecución. Vacío para una acción suelta (la que
+    /// no viene de un plan de varios pasos). Al confirmar esta acción se ejecuta su
+    /// efecto y, si quedan pasos, el primero de `rest` se registra como la próxima
+    /// acción pendiente para que la persona lo apruebe aparte: confirmar nunca
+    /// ejecuta más de un efecto, y la vista previa no autorizó ninguno.
+    pub rest: Vec<(PendingAction, SendAction)>,
     created: Instant,
 }
 
@@ -285,6 +292,7 @@ impl PendingActions {
         conversation_id: &str,
         action: PendingAction,
         execute: SendAction,
+        rest: Vec<(PendingAction, SendAction)>,
     ) {
         self.purge_expired();
         self.by_id
@@ -297,6 +305,7 @@ impl PendingActions {
                 conversation_id: conversation_id.to_owned(),
                 kind,
                 execute,
+                rest,
                 created: Instant::now(),
             },
         );
@@ -325,6 +334,86 @@ impl PendingActions {
     }
 }
 
+/// Un plan previsualizado guardado en el servicio: quién lo propuso, en qué
+/// conversación y **sus pasos con efecto ya preparados** —cada uno con su acción a
+/// confirmar y su ejecución—, en orden. Confirmar el plan registra el primer paso
+/// como acción pendiente (no ejecuta nada) y adjunta el resto a esa pendiente, así
+/// la ejecución avanza paso a paso por el flujo de aprobación de siempre: un efecto
+/// por confirmación, nunca una autorización en bloque. El plan vence igual que una
+/// acción, a los [`PENDING_TTL`].
+pub struct PlanEntry {
+    pub owner: String,
+    pub conversation_id: String,
+    /// Los pasos con efecto, en orden, cada uno con su acción y su ejecución. Se
+    /// quedan en el servicio; el efecto de cada uno ocurre recién al confirmar su
+    /// propia acción pendiente, nunca al confirmar el plan.
+    pub steps: Vec<(PendingAction, SendAction)>,
+    created: Instant,
+}
+
+/// El registro de planes previsualizados a la espera de confirmación. A lo sumo
+/// uno por conversación —un turno nuevo reemplaza el plan anterior—; cada uno
+/// vence a los [`PENDING_TTL`]. Es gemelo de [`PendingActions`]: la misma
+/// disciplina de dueño, vencimiento y limpieza al cerrar la conversación.
+#[derive(Default)]
+pub struct PendingPlans {
+    by_id: HashMap<String, PlanEntry>,
+}
+
+impl PendingPlans {
+    /// Descarta los planes de una conversación (de su dueño). Se llama al
+    /// cerrarla, bajo el candado de las conversaciones, para que un plan no
+    /// sobreviva a la conversación que lo propuso.
+    pub fn remove_conversation(&mut self, owner: &str, conversation_id: &str) {
+        self.by_id
+            .retain(|_, entry| !(entry.owner == owner && entry.conversation_id == conversation_id));
+    }
+
+    /// Guarda un plan, reemplazando el que hubiera en la misma conversación del
+    /// mismo dueño (un turno nuevo deja uno solo). De paso descarta los vencidos.
+    pub fn insert(
+        &mut self,
+        id: &str,
+        owner: &str,
+        conversation_id: &str,
+        steps: Vec<(PendingAction, SendAction)>,
+    ) {
+        self.purge_expired();
+        self.by_id
+            .retain(|_, entry| !(entry.owner == owner && entry.conversation_id == conversation_id));
+        self.by_id.insert(
+            id.to_owned(),
+            PlanEntry {
+                owner: owner.to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                steps,
+                created: Instant::now(),
+            },
+        );
+    }
+
+    /// Saca un plan del registro: lo devuelve si existe, es de `owner` y no
+    /// venció. Sacarlo antes de re-correr el turno es lo que evita que un mismo
+    /// plan arranque dos ejecuciones. `NotFound` en cualquier otro caso, sin
+    /// distinguirlos.
+    pub fn take(&mut self, id: &str, owner: &str) -> Result<PlanEntry, Error> {
+        let not_found = || Error::NotFound("no hay un plan pendiente con ese identificador".into());
+        let is_owner = self
+            .by_id
+            .get(id)
+            .is_some_and(|entry| entry.owner == owner && entry.created.elapsed() <= PENDING_TTL);
+        if !is_owner {
+            return Err(not_found());
+        }
+        self.by_id.remove(id).ok_or_else(not_found)
+    }
+
+    fn purge_expired(&mut self) {
+        self.by_id
+            .retain(|_, entry| entry.created.elapsed() <= PENDING_TTL);
+    }
+}
+
 /// Lo que el servicio necesita para los turnos con herramientas: las
 /// habilidades registradas, el verificador de permisos y las acciones
 /// pendientes. Va como un solo campo de `AssistantService` para no multiplicar
@@ -333,6 +422,10 @@ pub struct MailChat {
     pub skills: SkillRegistry,
     pub permission: Arc<dyn PermissionCheck>,
     pub pending: parking_lot::Mutex<PendingActions>,
+    /// Los planes previsualizados a la espera de confirmación (#88). Gemelo de
+    /// [`Self::pending`]: misma disciplina de dueño y vencimiento, se limpia junto
+    /// con las acciones al cerrar una conversación.
+    pub plans: parking_lot::Mutex<PendingPlans>,
     /// `share_mail_with_remote` de `vasak.conf`: si el correo se comparte con un
     /// modelo que no es local. Decisión propia, aparte de la memoria.
     pub share_mail_with_remote: bool,
@@ -393,6 +486,7 @@ impl Default for MailChat {
             skills: SkillRegistry::default(),
             permission: Arc::new(DenyPermission),
             pending: parking_lot::Mutex::new(PendingActions::default()),
+            plans: parking_lot::Mutex::new(PendingPlans::default()),
             share_mail_with_remote: false,
             share_calendar_with_remote: false,
             share_contacts_with_remote: false,

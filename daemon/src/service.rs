@@ -26,10 +26,11 @@ use zbus::names::BusName;
 use zbus::{interface, Connection};
 
 use vasak_assistant_protocol::{
-    Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, Role,
-    ServiceStatus, DOMAINS, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
-    DOMAIN_HELP, DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS,
-    DOMAIN_WEB, MAX_TOOL_ITERATIONS,
+    Capability, ChatReply, Error, Memory as MemoryRecord, MemoryStatus, Message, PendingAction,
+    PendingPlan, PlanStep, PlannedReply, Role, ServiceStatus, DOMAINS, DOMAIN_CALENDAR,
+    DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES, DOMAIN_HELP, DOMAIN_LOGS, DOMAIN_MAIL,
+    DOMAIN_MEMORY, DOMAIN_REMOTE_BACKENDS, DOMAIN_STATUS, DOMAIN_WEB, MAX_PLAN_STEPS,
+    MAX_TOOL_ITERATIONS,
 };
 
 use crate::backend::{BackendError, BoxFuture, ChatMessage, ModelBackend, ModelTurn};
@@ -39,7 +40,7 @@ use crate::keyring::{ApiKey, SecretSource};
 use crate::logging::Call;
 use crate::memory::Memory;
 use crate::skills::shortcuts::{ShortcutOutcome, Shortcuts};
-use crate::skills::{MailChat, SkillCtx, ToolOutcome};
+use crate::skills::{MailChat, SendAction, SkillCtx, ToolOutcome};
 
 pub struct AssistantService {
     pub backend: Arc<dyn ModelBackend>,
@@ -329,6 +330,60 @@ impl AssistantService {
         call.finish(result)
     }
 
+    /// Como [`Self::chat_turn`], pero previsualiza un plan multi-paso (#88): cuando
+    /// el asistente planea dos o más pasos con efecto, los devuelve como vista
+    /// previa en vez de ejecutar el primero. Un llamador confinado chatea sin
+    /// habilidades: nunca trae acciones ni plan.
+    async fn chat_turn_planned(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &Connection,
+        conversation_id: &str,
+        content: &str,
+    ) -> Result<PlannedReply, Error> {
+        let call = Call::new("ChatTurnPlanned", &header).conversation(conversation_id);
+        let result = async {
+            let owner = owner(&header)?;
+            let use_skills = !self.confined(connection, &header).await;
+            if !use_skills {
+                tracing::info!(
+                    method = "ChatTurnPlanned",
+                    sender = owner,
+                    conversation = %crate::logging::short_id(conversation_id),
+                    "llamador confinado: el turno va sin habilidades"
+                );
+            }
+            self.planned_turn_with(owner, conversation_id, content, use_skills)
+                .await
+        }
+        .await;
+        call.finish(result)
+    }
+
+    /// Confirma un plan previsualizado de quien llama y arranca su ejecución (el
+    /// primer paso con efecto vuelve como una acción a confirmar). No ejecuta
+    /// ningún paso por sí sola.
+    async fn confirm_plan(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        plan_id: &str,
+    ) -> Result<ChatReply, Error> {
+        let call = Call::new("ConfirmPlan", &header);
+        let result = async { self.confirm_plan_as(owner(&header)?, plan_id).await }.await;
+        call.finish(result)
+    }
+
+    /// Descarta un plan previsualizado de quien llama sin ejecutar nada.
+    async fn cancel_plan(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        plan_id: &str,
+    ) -> Result<(), Error> {
+        let call = Call::new("CancelPlan", &header);
+        let result = async { self.cancel_plan_as(owner(&header)?, plan_id) }.await;
+        call.finish(result)
+    }
+
     /// Confirma una acción pendiente de quien llama y la ejecuta.
     async fn confirm_action(
         &self,
@@ -337,6 +392,26 @@ impl AssistantService {
     ) -> Result<String, Error> {
         let call = Call::new("ConfirmAction", &header);
         let result = async { self.confirm_pending(owner(&header)?, action_id).await }.await;
+        call.finish(result)
+    }
+
+    /// Como [`Self::confirm_action`], pero pensada para los pasos de un plan: ejecuta
+    /// la acción y, si venía de un plan de varios pasos, devuelve el paso siguiente
+    /// como una nueva acción pendiente a confirmar (sin acción cuando el plan
+    /// terminó). Ejecuta **un solo** efecto por llamada; el siguiente paso se registra
+    /// pero no se ejecuta, para que la persona lo apruebe aparte. Sirve igual para una
+    /// acción suelta (vuelve sin acción).
+    async fn confirm_action_planned(
+        &self,
+        #[zbus(header)] header: Header<'_>,
+        action_id: &str,
+    ) -> Result<ChatReply, Error> {
+        let call = Call::new("ConfirmActionPlanned", &header);
+        let result = async {
+            self.confirm_pending_planned(owner(&header)?, action_id)
+                .await
+        }
+        .await;
         call.finish(result)
     }
 
@@ -911,6 +986,76 @@ impl AssistantService {
         content: &str,
         use_skills: bool,
     ) -> Result<ChatReply, Error> {
+        match self
+            .run_turn(
+                owner,
+                conversation_id,
+                content,
+                use_skills,
+                TurnMode::Execute,
+            )
+            .await?
+        {
+            TurnOutcome::Reply(reply) => Ok(reply),
+            // El modo Execute nunca arma un plan (sólo el dry-run lo hace). Esta
+            // rama es defensiva: ante un bug, no rompe el turno, lo deja sin acción.
+            TurnOutcome::Plan { .. } => {
+                tracing::error!("el modo Execute no debería producir un plan");
+                Ok(ChatReply {
+                    text: String::new(),
+                    pending: Vec::new(),
+                })
+            }
+        }
+    }
+
+    /// Como [`Self::chat_turn_with`], pero en **modo dry-run**: cuando el modelo
+    /// planea dos o más pasos con efecto, devuelve el plan completo como vista
+    /// previa en vez de ejecutar el primero y confirmar paso a paso. Las lecturas
+    /// inocuas se ejecutan para armar el plan; ningún paso con efecto se ejecuta.
+    /// Un turno de texto, de sólo lectura o de un único paso con efecto vuelve
+    /// igual que [`Self::chat_turn_with`] (sin plan).
+    pub async fn planned_turn_with(
+        &self,
+        owner: &str,
+        conversation_id: &str,
+        content: &str,
+        use_skills: bool,
+    ) -> Result<PlannedReply, Error> {
+        match self
+            .run_turn(owner, conversation_id, content, use_skills, TurnMode::Plan)
+            .await?
+        {
+            TurnOutcome::Reply(ChatReply { text, pending }) => Ok(PlannedReply {
+                text,
+                pending,
+                plan: Vec::new(),
+            }),
+            TurnOutcome::Plan { id, steps } => Ok(PlannedReply {
+                text: PLAN_READY.to_owned(),
+                pending: Vec::new(),
+                plan: vec![PendingPlan {
+                    id,
+                    conversation_id: conversation_id.to_owned(),
+                    steps,
+                }],
+            }),
+        }
+    }
+
+    /// El núcleo del turno con herramientas, compartido por [`Self::chat_turn_with`]
+    /// (modo Execute, el comportamiento de siempre) y [`Self::planned_turn_with`]
+    /// (modo Plan, el dry-run de #88). Las dos ramas sólo difieren en qué hacen con
+    /// un paso con efecto y cómo cierran el turno; todo lo demás —el modelo, las
+    /// lecturas, el presupuesto, la seguridad— es idéntico.
+    async fn run_turn(
+        &self,
+        owner: &str,
+        conversation_id: &str,
+        content: &str,
+        use_skills: bool,
+        mode: TurnMode,
+    ) -> Result<TurnOutcome, Error> {
         let context = self
             .conversations
             .lock()
@@ -926,12 +1071,17 @@ impl AssistantService {
         // confinado (como las habilidades): por esta vía un confinado no maneja el
         // escritorio. Un atajo que coincide se resuelve y se ejecuta local, sin que
         // el texto toque el modelo ni el broker; uno que no coincide sigue de largo
-        // al flujo normal de abajo.
+        // al flujo normal de abajo. Un atajo es un solo paso directo, así que vale
+        // igual en dry-run: devuelve su resultado como respuesta, nunca un plan.
         if use_skills {
             if let Some(outcome) = self.shortcuts.resolve(content, conversation_id).await {
                 // `turn` se dropea al retornar con `reply` en `None`, así que el
                 // intercambio del atajo no queda en el historial reutilizable.
-                return Ok(self.finish_shortcut(outcome, owner, conversation_id));
+                return Ok(TurnOutcome::Reply(self.finish_shortcut(
+                    outcome,
+                    owner,
+                    conversation_id,
+                )));
             }
         }
 
@@ -964,13 +1114,18 @@ impl AssistantService {
         if tools.is_empty() {
             let reply = self.backend.chat(&context).await.map_err(to_dbus)?;
             turn.reply = Some(reply.clone());
-            return Ok(ChatReply {
+            return Ok(TurnOutcome::Reply(ChatReply {
                 text: reply,
                 pending: Vec::new(),
-            });
+            }));
         }
 
-        let mut messages = to_chat_messages(&context);
+        // Quién y en qué conversación, juntos, para no arrastrar dos argumentos
+        // sueltos por cada ruta de cierre de un turno.
+        let turn_ref = TurnRef {
+            owner,
+            conversation_id,
+        };
         // Con el modelo local se usa el camino que exige localidad en el envío
         // (atrapa un cambio a remoto a mitad de turno); con un remoto consentido,
         // el camino normal. run_tool re-chequea el dominio por si el modelo llama
@@ -980,137 +1135,347 @@ impl AssistantService {
             conversation_id: conversation_id.to_owned(),
         };
 
-        // Presupuesto del turno: cuántas llamadas en total y cuántos bytes de
-        // resultado se retienen para el próximo pedido. `MAX_TOOL_ITERATIONS`
-        // sólo acota cuántas veces responde el modelo; una sola respuesta puede
-        // traer decenas de llamadas.
+        // Presupuesto del turno: cuántas llamadas en total (el resto de los
+        // acumuladores va en `scratch`). `MAX_TOOL_ITERATIONS` sólo acota cuántas
+        // veces responde el modelo; una sola respuesta puede traer decenas de
+        // llamadas.
         let mut calls_used = 0usize;
-        let mut result_bytes = 0usize;
-        // Si el turno trajo datos del usuario (correo, calendario): su texto
-        // final no entra al historial reutilizable (no se persiste ni se
-        // reenvía en un chat posterior). Un turno sin esos datos conserva su
-        // historial normal.
-        let mut user_data = false;
+        // Los acumuladores que el bucle y `absorb_step` se van pasando: el historial
+        // que se le arma al modelo; los pasos juntados en dry-run (modo Plan: los
+        // pasos con efecto no se ejecutan, se juntan —su paso para la vista previa,
+        // más la acción y su ejecución, por si resulta ser uno solo—); si el turno
+        // trajo datos de la persona (correo, calendario), que entonces no entran al
+        // historial reutilizable; y los bytes de resultado retenidos.
+        let mut scratch = TurnScratch {
+            messages: to_chat_messages(&context),
+            planned: Vec::new(),
+            user_data: false,
+            result_bytes: 0,
+        };
 
         for _ in 0..MAX_TOOL_ITERATIONS {
             let turn_result = if local_only {
-                self.backend.chat_tools_local_only(&messages, &tools).await
+                self.backend
+                    .chat_tools_local_only(&scratch.messages, &tools)
+                    .await
             } else {
-                self.backend.chat_tools(&messages, &tools).await
+                self.backend.chat_tools(&scratch.messages, &tools).await
             };
             let model_turn = match turn_result {
                 Ok(model_turn) => model_turn,
                 // No salió nada: el modelo que respondería no es local.
                 Err(BackendError::NotLocal) => {
-                    return Ok(safe_reply(&mut turn, UNSAFE_REMOTE));
+                    return Ok(TurnOutcome::Reply(safe_reply(&mut turn, UNSAFE_REMOTE)));
                 }
                 // Ya salió: el pedido —que en un paso encadenado podía llevar
                 // contenido del correo— se mandó y la respuesta se descartó. El
                 // mensaje no afirma que nada salió de la máquina.
                 Err(BackendError::RemoteAfterSend) => {
-                    return Ok(safe_reply(&mut turn, UNSAFE_REMOTE_AFTER_SEND));
+                    return Ok(TurnOutcome::Reply(safe_reply(
+                        &mut turn,
+                        UNSAFE_REMOTE_AFTER_SEND,
+                    )));
                 }
                 Err(error) => return Err(to_dbus(error)),
             };
             let calls = match model_turn {
                 ModelTurn::Text(text) => {
+                    // En modo Plan, el texto final cierra la exploración: se
+                    // finaliza con lo que se haya planeado (texto, un paso, o el
+                    // plan multi-paso).
+                    if let TurnMode::Plan = mode {
+                        return Ok(self.finish_plan(
+                            &mut turn,
+                            &turn_ref,
+                            scratch.user_data,
+                            scratch.planned,
+                            Some(text),
+                        ));
+                    }
                     // El texto que puede citar correo se devuelve a quien llama
                     // pero no se guarda en el historial reutilizable.
-                    if !user_data {
+                    if !scratch.user_data {
                         turn.reply = Some(text.clone());
                     }
-                    return Ok(ChatReply {
+                    return Ok(TurnOutcome::Reply(ChatReply {
                         text,
                         pending: Vec::new(),
-                    });
+                    }));
                 }
                 ModelTurn::Calls(calls) => calls,
             };
             // El presupuesto total de llamadas se chequea antes de ejecutar la
             // tanda: una respuesta con demasiadas corta con una respuesta segura.
             if calls_used + calls.len() > MAX_TOOL_CALLS_PER_TURN {
-                return Ok(safe_reply(&mut turn, TOO_MANY_STEPS));
+                return Ok(self.exhausted(&mut turn));
             }
             calls_used += calls.len();
             // El turno del asistente con las llamadas que pidió, para el próximo paso.
-            messages.push(ChatMessage::Assistant {
+            scratch.messages.push(ChatMessage::Assistant {
                 text: String::new(),
                 calls: calls.clone(),
             });
             for call in calls {
-                let id = call.id.clone();
-                match self
-                    .run_tool(&call, &ctx, owner, conversation_id, model_local)
-                    .await?
+                let step = self.run_tool(&call, &ctx, model_local).await?;
+                if let CallStep::Finish(outcome) =
+                    self.absorb_step(step, mode, &mut turn, &turn_ref, &call, &mut scratch)
                 {
-                    // Una acción pendiente corta el bucle: ahora decide la persona.
-                    ToolStep::Pending(reply) => {
-                        // El resumen puede venir de datos del usuario (el asunto
-                        // de un borrador sacado de un correo o de un evento):
-                        // como el texto final, no entra al historial reutilizable
-                        // si el turno los tocó. Hoy la única herramienta que
-                        // devuelve `Pending` (`send_mail`) arma el resumen sólo
-                        // con los argumentos del modelo, y cualquier dato de
-                        // usuario llegó antes por un `Result { data: true }` que
-                        // prendió `user_data`. Una herramienta futura que **lea**
-                        // datos del usuario y devuelva `Pending` en la misma
-                        // llamada tendría que llevar su propio `data` a la
-                        // variante `Pending` para no esquivar esta guarda.
-                        if !user_data {
-                            turn.reply = Some(reply.text.clone());
-                        }
-                        return Ok(reply);
-                    }
-                    ToolStep::Result {
-                        content,
-                        data,
-                        private,
-                    } => {
-                        // `private` (no `data`) decide el historial: una
-                        // habilidad pública (la ayuda) se enmarca igual pero su
-                        // intercambio se conserva para los seguimientos.
-                        user_data |= private;
-                        // El contenido externo (un correo, una página, un
-                        // archivo) es dato no confiable: se enmarca como tal
-                        // antes de dárselo al modelo. Los resultados sintéticos
-                        // nuestros (`data: false`: errores, permiso negado,
-                        // herramienta inexistente) son avisos del propio
-                        // sistema y van sin enmarcar.
-                        // Tope de bytes retenidos para el próximo pedido al
-                        // modelo, contado sobre el contenido CRUDO (el dato de la
-                        // herramienta) y antes de enmarcar: los delimitadores del
-                        // marco de dato no confiable son sobrecarga nuestra,
-                        // acotada, y no deben comerse el presupuesto de datos (si
-                        // no, una lectura que entraba se cae por el marco).
-                        result_bytes += content.len();
-                        if result_bytes > MAX_TOOL_RESULT_BYTES {
-                            return Ok(safe_reply(&mut turn, TOO_MANY_STEPS));
-                        }
-                        let content = if data {
-                            // Señal, no filtro: si el contenido trae marcas de
-                            // inyección, se registra de forma genérica (sin el
-                            // contenido ni la consulta, que nunca van al
-                            // registro) y se enmarca igual; no se corta el turno
-                            // ni se pide confirmación.
-                            if crate::memory::filter::has_injection_markers(&content) {
-                                tracing::warn!(
-                                    tool = %call.name,
-                                    "resultado de herramienta con señal de inyección; \
-                                     enmarcado como dato no confiable"
-                                );
-                            }
-                            crate::untrusted::frame_tool_output(&content)
-                        } else {
-                            content
-                        };
-                        messages.push(ChatMessage::Tool { id, content });
-                    }
+                    return Ok(outcome);
                 }
             }
         }
 
-        // Se agotaron los pasos: respuesta segura, sin acción.
-        Ok(safe_reply(&mut turn, TOO_MANY_STEPS))
+        // Se agotaron las iteraciones sin que el modelo cerrara: respuesta segura
+        // sin acción, en los dos modos. Un turno agotado no dejó un plan completo.
+        Ok(self.exhausted(&mut turn))
+    }
+
+    /// Procesa una llamada ya resuelta dentro del bucle del turno y dice si seguir
+    /// con la próxima o cerrar el turno. Un `Pending`: en modo Plan lo junta como
+    /// paso del plan (y cierra al llegar al tope); en Execute registra la acción y
+    /// corta el turno para que la persona la confirme. Un `Result`: acumula el
+    /// presupuesto de bytes (y cierra seguro si se pasa), marca `user_data` si la
+    /// habilidad trae datos de la persona, enmarca el contenido externo como dato no
+    /// confiable y lo agrega al historial para el próximo pedido al modelo.
+    fn absorb_step(
+        &self,
+        step: ToolStep,
+        mode: TurnMode,
+        turn: &mut Turn,
+        turn_ref: &TurnRef,
+        call: &crate::backend::ToolCall,
+        scratch: &mut TurnScratch,
+    ) -> CallStep {
+        let id = call.id.clone();
+        match step {
+            // Una acción pendiente. En modo Execute corta el turno: ahora decide la
+            // persona. En modo Plan se registra como paso del plan y el turno sigue,
+            // sin ejecutar nada con efecto.
+            ToolStep::Pending { action, execute } => {
+                if let TurnMode::Plan = mode {
+                    // El resumen del paso sale de la frase del skill (hecha con los
+                    // argumentos del modelo, nunca del llavero), y el tipo `PlanStep`
+                    // deja afuera destinatarios, asunto y cuerpo: la vista previa no
+                    // filtra secretos ni borradores. El contrato recorta el resumen al
+                    // tope.
+                    let plan_step = PlanStep::new(action.kind.clone(), action.summary.clone());
+                    // Se le avisa al modelo que el paso quedó planificado y que su
+                    // resultado todavía no está, para que siga planeando sin apoyarse
+                    // en un efecto que no ocurrió. Es un aviso nuestro, no un dato
+                    // externo: no se enmarca.
+                    let stub = dry_run_stub(&action.kind);
+                    scratch.planned.push((plan_step, action, execute));
+                    scratch
+                        .messages
+                        .push(ChatMessage::Tool { id, content: stub });
+                    // No se corta el plan al llegar al tope: cerrar acá mostraría como
+                    // completo un plan que el modelo todavía no cerró. El presupuesto de
+                    // llamadas (MAX_TOOL_CALLS_PER_TURN == MAX_PLAN_STEPS, garantizado más
+                    // abajo) ya acota `planned`. El plan se cierra sólo con el texto final
+                    // del modelo; si en cambio pide otra llamada, el chequeo de
+                    // presupuesto devuelve la respuesta segura de agotamiento, sin plan.
+                    return CallStep::Continue;
+                }
+                // Modo Execute: se registra la acción y se corta el turno. El resumen
+                // puede venir de datos del usuario (el asunto de un borrador sacado de
+                // un correo o de un evento): como el texto final, no entra al historial
+                // reutilizable si el turno los tocó. Hoy la única herramienta que
+                // devuelve `Pending` (`send_mail`) arma el resumen sólo con los
+                // argumentos del modelo, y cualquier dato de usuario llegó antes por un
+                // `Result { data: true }` que prendió `user_data`. Una herramienta
+                // futura que **lea** datos del usuario y devuelva `Pending` en la misma
+                // llamada tendría que llevar su propio `data` a la variante `Pending`
+                // para no esquivar esta guarda.
+                let reply = self.register_pending(
+                    turn_ref.owner,
+                    turn_ref.conversation_id,
+                    action,
+                    execute,
+                    Vec::new(),
+                );
+                if !scratch.user_data {
+                    turn.reply = Some(reply.text.clone());
+                }
+                CallStep::Finish(TurnOutcome::Reply(reply))
+            }
+            ToolStep::Result {
+                content,
+                data,
+                private,
+            } => {
+                // `private` (no `data`) decide el historial: una habilidad pública (la
+                // ayuda) se enmarca igual pero su intercambio se conserva para los
+                // seguimientos.
+                scratch.user_data |= private;
+                // Tope de bytes retenidos para el próximo pedido al modelo, contado
+                // sobre el contenido CRUDO (el dato de la herramienta) y antes de
+                // enmarcar: los delimitadores del marco de dato no confiable son
+                // sobrecarga nuestra, acotada, y no deben comerse el presupuesto de
+                // datos (si no, una lectura que entraba se cae por el marco).
+                scratch.result_bytes += content.len();
+                if scratch.result_bytes > MAX_TOOL_RESULT_BYTES {
+                    return CallStep::Finish(self.exhausted(turn));
+                }
+                // El contenido externo (un correo, una página, un archivo) es dato no
+                // confiable: se enmarca como tal antes de dárselo al modelo. Los
+                // resultados sintéticos nuestros (`data: false`: errores, permiso
+                // negado, herramienta inexistente) son avisos del propio sistema y van
+                // sin enmarcar.
+                let content = if data {
+                    // Señal, no filtro: si el contenido trae marcas de inyección, se
+                    // registra de forma genérica (sin el contenido ni la consulta, que
+                    // nunca van al registro) y se enmarca igual; no se corta el turno ni
+                    // se pide confirmación.
+                    if crate::memory::filter::has_injection_markers(&content) {
+                        tracing::warn!(
+                            tool = %call.name,
+                            "resultado de herramienta con señal de inyección; \
+                             enmarcado como dato no confiable"
+                        );
+                    }
+                    crate::untrusted::frame_tool_output(&content)
+                } else {
+                    content
+                };
+                scratch.messages.push(ChatMessage::Tool { id, content });
+                CallStep::Continue
+            }
+        }
+    }
+
+    /// Cierra un turno que se quedó sin presupuesto —de llamadas, de bytes o de
+    /// iteraciones—: responde seguro y **no registra ni ejecuta nada**. Un turno
+    /// agotado no produjo un plan completo, así que ni en Execute ni en Plan se
+    /// muestra una vista previa truncada como si estuviera entera, ni se colapsa a
+    /// una única acción: si no, un plan de varios pasos cortado por presupuesto se
+    /// vería como un solo paso, o con la última tanda omitida en silencio. La
+    /// persona reintenta con un pedido más acotado. El plan completo lo cierra sólo
+    /// el texto final del modelo, por [`Self::finish_plan`].
+    fn exhausted(&self, turn: &mut Turn) -> TurnOutcome {
+        TurnOutcome::Reply(safe_reply(turn, TOO_MANY_STEPS))
+    }
+
+    /// Cierra un turno en **modo Plan** según cuántos pasos con efecto se juntaron:
+    ///
+    /// - **0**: no hubo ningún paso con efecto; es un turno de texto o de sólo
+    ///   lectura. Vuelve como el texto del modelo (o el texto seguro si se cerró
+    ///   por presupuesto), con la misma persistencia que un turno normal.
+    /// - **1**: un único paso con efecto. No se previsualiza: se registra como una
+    ///   acción pendiente normal y vuelve igual que [`Self::chat_turn_with`], para
+    ///   no romper el flujo de un solo paso.
+    /// - **2 o más**: se guarda el plan (atado a un id, para re-correr el turno al
+    ///   confirmarlo) y vuelve como vista previa. **No se ejecuta ni se registra
+    ///   ninguna de las acciones del dry-run**: confirmar el plan vuelve a planear
+    ///   con los datos reales, así cada paso se confirma aparte.
+    fn finish_plan(
+        &self,
+        turn: &mut Turn,
+        turn_ref: &TurnRef,
+        user_data: bool,
+        planned: Vec<(PlanStep, PendingAction, SendAction)>,
+        text: Option<String>,
+    ) -> TurnOutcome {
+        let mut planned = planned;
+        match planned.len() {
+            0 => {
+                let text = text.unwrap_or_else(|| TOO_MANY_STEPS.to_owned());
+                if !user_data {
+                    turn.reply = Some(text.clone());
+                }
+                TurnOutcome::Reply(ChatReply {
+                    text,
+                    pending: Vec::new(),
+                })
+            }
+            1 => {
+                let (_step, action, execute) = planned.pop().expect("hay exactamente un paso");
+                let reply = self.register_pending(
+                    turn_ref.owner,
+                    turn_ref.conversation_id,
+                    action,
+                    execute,
+                    Vec::new(),
+                );
+                if !user_data {
+                    turn.reply = Some(reply.text.clone());
+                }
+                TurnOutcome::Reply(reply)
+            }
+            _ => {
+                // El plan es una vista previa: el turno no fija `turn.reply`, así que
+                // el intercambio del dry-run no queda en el historial reutilizable. Los
+                // pasos se guardan con su acción y su ejecución para ejecutarlos uno
+                // por uno al confirmarlos, cada uno con su propia confirmación.
+                self.register_plan(turn_ref, planned)
+            }
+        }
+    }
+
+    /// Registra una acción pendiente y arma su respuesta, bajo el candado de las
+    /// conversaciones (el mismo orden que el borrado): si la conversación se cerró
+    /// durante el turno, no se registra y la respuesta va sin acción. `rest` son los
+    /// pasos del plan que vienen después (vacío fuera de un plan de varios pasos): se
+    /// adjuntan a la pendiente para encadenarlos uno por uno al confirmarla. Lo
+    /// comparten el modo Execute, el cierre de un plan de un solo paso, el arranque de
+    /// un plan y el avance al paso siguiente.
+    fn register_pending(
+        &self,
+        owner: &str,
+        conversation_id: &str,
+        action: PendingAction,
+        execute: SendAction,
+        rest: Vec<(PendingAction, SendAction)>,
+    ) -> ChatReply {
+        let text = action.summary.clone();
+        let conversations = self.conversations.lock();
+        if !conversations.contains(owner, conversation_id) {
+            drop(conversations);
+            return ChatReply {
+                text,
+                pending: Vec::new(),
+            };
+        }
+        let pending = vec![action.clone()];
+        self.mail
+            .pending
+            .lock()
+            .insert(owner, conversation_id, action, execute, rest);
+        drop(conversations);
+        ChatReply { text, pending }
+    }
+
+    /// Guarda un plan previsualizado y arma su vista previa, bajo el candado de las
+    /// conversaciones (el mismo orden que el borrado): si la conversación se cerró
+    /// durante el dry-run, no se guarda y la respuesta va sin plan. Los pasos se
+    /// guardan con su acción y su ejecución —para ejecutarlos uno por uno al
+    /// confirmarlos—, y la vista previa lleva sólo los [`PlanStep`] (sin secretos ni
+    /// cierres de envío).
+    fn register_plan(
+        &self,
+        turn_ref: &TurnRef,
+        planned: Vec<(PlanStep, PendingAction, SendAction)>,
+    ) -> TurnOutcome {
+        let conversations = self.conversations.lock();
+        if !conversations.contains(turn_ref.owner, turn_ref.conversation_id) {
+            drop(conversations);
+            return TurnOutcome::Reply(ChatReply {
+                text: String::new(),
+                pending: Vec::new(),
+            });
+        }
+        let mut steps = Vec::with_capacity(planned.len());
+        let mut execution = Vec::with_capacity(planned.len());
+        for (step, action, execute) in planned {
+            steps.push(step);
+            execution.push((action, execute));
+        }
+        let id = uuid::Uuid::new_v4().to_string();
+        self.mail
+            .plans
+            .lock()
+            .insert(&id, turn_ref.owner, turn_ref.conversation_id, execution);
+        drop(conversations);
+        TurnOutcome::Plan { id, steps }
     }
 
     /// Convierte el resultado de un atajo en la respuesta del turno. Un atajo
@@ -1146,25 +1511,28 @@ impl AssistantService {
                     };
                 }
                 let pending = vec![action.clone()];
-                self.mail
-                    .pending
-                    .lock()
-                    .insert(owner, conversation_id, action, execute);
+                self.mail.pending.lock().insert(
+                    owner,
+                    conversation_id,
+                    action,
+                    execute,
+                    Vec::new(),
+                );
                 drop(conversations);
                 ChatReply { text, pending }
             }
         }
     }
 
-    /// Ejecuta una llamada a herramienta: busca la habilidad, comprueba el
-    /// permiso y la corre. Un fallo de la herramienta vuelve como resultado para
-    /// el modelo, no rompe el turno.
+    /// Ejecuta una llamada a herramienta: busca la habilidad, comprueba el permiso
+    /// y la corre. No registra nada: una acción con efecto vuelve cruda como
+    /// [`ToolStep::Pending`] para que [`Self::run_turn`] decida —ejecutarla paso a
+    /// paso (Execute) o juntarla en el plan (Plan)—. Un fallo de la herramienta
+    /// vuelve como resultado para el modelo, no rompe el turno.
     async fn run_tool(
         &self,
         call: &crate::backend::ToolCall,
         ctx: &SkillCtx,
-        owner: &str,
-        conversation_id: &str,
         model_local: bool,
     ) -> Result<ToolStep, Error> {
         let Some(skill) = self.mail.skills.find(&call.name) else {
@@ -1227,26 +1595,7 @@ impl AssistantService {
                 private: skill.private(),
             }),
             Ok(ToolOutcome::Pending { action, execute }) => {
-                let text = action.summary.clone();
-                // Bajo el candado de las conversaciones (el mismo orden que el
-                // borrado): si la conversación se cerró durante el turno, no se
-                // registra el draft, y confirmarlo dará `NotFound`. Cierra la
-                // carrera entre insertar un draft y borrar la conversación.
-                let conversations = self.conversations.lock();
-                if !conversations.contains(owner, conversation_id) {
-                    drop(conversations);
-                    return Ok(ToolStep::Pending(ChatReply {
-                        text,
-                        pending: Vec::new(),
-                    }));
-                }
-                let pending = vec![action.clone()];
-                self.mail
-                    .pending
-                    .lock()
-                    .insert(owner, conversation_id, action, execute);
-                drop(conversations);
-                Ok(ToolStep::Pending(ChatReply { text, pending }))
+                Ok(ToolStep::Pending { action, execute })
             }
             Err(error) => Ok(ToolStep::result(format!(
                 "la herramienta no se pudo ejecutar: {error}"
@@ -1254,20 +1603,23 @@ impl AssistantService {
         }
     }
 
-    /// Confirma una acción pendiente y la ejecuta. La saca del registro **antes**
-    /// de ejecutarla: si el envío falla, no se reintenta por la misma acción —el
-    /// correo pudo haber salido—.
-    pub async fn confirm_pending(&self, owner: &str, action_id: &str) -> Result<String, Error> {
-        let entry = self.mail.pending.lock().take(action_id, owner)?;
+    /// Ejecuta una acción pendiente **ya sacada del registro** y arma su mensaje de
+    /// cierre; devuelve también los pasos del plan que quedaban después de ella (su
+    /// `rest`, vacío fuera de un plan). La saca el llamador antes de llamar acá: si el
+    /// efecto falla, no se reintenta por la misma acción —el correo pudo haber
+    /// salido—. El mensaje depende de la acción: `AccountsSync.SendMessage` vuelve al
+    /// aceptar el draft en la cola, no al entregarlo (se informa eso, no «Enviado»);
+    /// un movimiento ya ocurrió cuando el `rename` volvió bien; un reporte lleva la
+    /// ruta donde quedó guardado.
+    async fn run_pending(
+        entry: crate::skills::PendingEntry,
+    ) -> Result<(String, Vec<(PendingAction, SendAction)>), Error> {
         let kind = entry.kind.clone();
+        let rest = entry.rest;
         // El `execute` devuelve un detalle opcional de cómo quedó la acción: hoy, la
         // ruta del reporte guardado (`report_problem`).
         let detail = (entry.execute)().await?;
-        // El mensaje de cierre depende de la acción: `AccountsSync.SendMessage`
-        // vuelve al aceptar el draft en la cola, no al entregarlo (se informa eso,
-        // no «Enviado»); un movimiento ya ocurrió cuando el `rename` volvió bien; un
-        // reporte lleva la ruta donde quedó guardado.
-        Ok(match kind.as_str() {
+        let text = match kind.as_str() {
             "move_file" => MOVED_FILE.to_owned(),
             "create_event" => CREATED_EVENT.to_owned(),
             "create_task" => CREATED_TASK.to_owned(),
@@ -1278,6 +1630,51 @@ impl AssistantService {
                 None => REPORT_SAVED.to_owned(),
             },
             _ => QUEUED_FOR_SEND.to_owned(),
+        };
+        Ok((text, rest))
+    }
+
+    /// Confirma una acción pendiente y la ejecuta. La saca del registro **antes** de
+    /// ejecutarla: si el envío falla, no se reintenta por la misma acción —el correo
+    /// pudo haber salido—. Si la acción era un paso de un plan de varios pasos, su
+    /// continuación se descarta: para encadenar el paso siguiente, el cliente usa
+    /// [`Self::confirm_pending_planned`].
+    pub async fn confirm_pending(&self, owner: &str, action_id: &str) -> Result<String, Error> {
+        let entry = self.mail.pending.lock().take(action_id, owner)?;
+        let (text, _rest) = Self::run_pending(entry).await?;
+        Ok(text)
+    }
+
+    /// Como [`Self::confirm_pending`], pero pensada para los pasos de un plan: si la
+    /// acción venía de un plan, devuelve el paso siguiente como una **nueva acción
+    /// pendiente** a confirmar (sin acción cuando el plan terminó). Confirmar un paso
+    /// ejecuta **sólo ese** efecto; el siguiente no se ejecuta, se registra y vuelve
+    /// para que la persona lo apruebe aparte. Así la ejecución completa de un plan es
+    /// una aprobación por efecto, nunca una autorización en bloque: la vista previa no
+    /// autorizó nada. Sirve igual para una acción suelta (vuelve sin acción).
+    pub async fn confirm_pending_planned(
+        &self,
+        owner: &str,
+        action_id: &str,
+    ) -> Result<ChatReply, Error> {
+        let entry = self.mail.pending.lock().take(action_id, owner)?;
+        let conversation_id = entry.conversation_id.clone();
+        let (text, mut rest) = Self::run_pending(entry).await?;
+        if rest.is_empty() {
+            return Ok(ChatReply {
+                text,
+                pending: Vec::new(),
+            });
+        }
+        // Queda al menos un paso: se registra el próximo como la nueva acción
+        // pendiente, con el resto adjunto, **sin ejecutarlo**. Si la conversación se
+        // cerró en el ínterin, no se registra (y la continuación se descarta). El
+        // texto es el cierre del paso recién ejecutado; la acción, la del próximo.
+        let (action, execute) = rest.remove(0);
+        let next = self.register_pending(owner, &conversation_id, action, execute, rest);
+        Ok(ChatReply {
+            text,
+            pending: next.pending,
         })
     }
 
@@ -1288,6 +1685,36 @@ impl AssistantService {
             .lock()
             .take(action_id, owner)
             .map(|_entry| ())
+    }
+
+    /// Confirma un plan previsualizado y **arranca su ejecución**: no ejecuta ningún
+    /// paso con efecto por sí sola. Saca el plan del registro (así un mismo plan no
+    /// arranca dos ejecuciones) y registra su **primer** paso como una acción
+    /// pendiente —con el resto de los pasos adjunto—, que vuelve para que la persona
+    /// la confirme. Confirmar esa acción ejecuta ese paso y trae el siguiente, y así
+    /// hasta el final: un efecto por confirmación ([`Self::confirm_pending_planned`]).
+    /// La vista previa no autorizó nada; cada paso sigue exigiendo su confirmación.
+    ///
+    /// Un plan sin pasos (no debería pasar: el preview sólo guarda planes de dos o
+    /// más) vuelve como una respuesta vacía sin acción. Si la conversación se cerró
+    /// entre la vista previa y la confirmación, el primer paso no se registra y la
+    /// respuesta va sin acción (lo resuelve [`Self::register_pending`]).
+    pub async fn confirm_plan_as(&self, owner: &str, plan_id: &str) -> Result<ChatReply, Error> {
+        let entry = self.mail.plans.lock().take(plan_id, owner)?;
+        let mut steps = entry.steps;
+        if steps.is_empty() {
+            return Ok(ChatReply {
+                text: String::new(),
+                pending: Vec::new(),
+            });
+        }
+        let (action, execute) = steps.remove(0);
+        Ok(self.register_pending(owner, &entry.conversation_id, action, execute, steps))
+    }
+
+    /// Descarta un plan previsualizado sin ejecutar nada.
+    pub fn cancel_plan_as(&self, owner: &str, plan_id: &str) -> Result<(), Error> {
+        self.mail.plans.lock().take(plan_id, owner).map(|_entry| ())
     }
 
     /// Cierra una conversación sin tocar la memoria ni los drafts. El camino
@@ -1315,6 +1742,12 @@ impl AssistantService {
             conversations.delete(owner, conversation_id)?;
             self.mail
                 .pending
+                .lock()
+                .remove_conversation(owner, conversation_id);
+            // Los planes previsualizados se limpian junto con los drafts: un plan
+            // no sobrevive a la conversación que lo propuso.
+            self.mail
+                .plans
                 .lock()
                 .remove_conversation(owner, conversation_id);
         }
@@ -1642,6 +2075,74 @@ const UNSAFE_REMOTE_AFTER_SEND: &str =
 const TOO_MANY_STEPS: &str = "No pude completar la tarea en los pasos disponibles. \
     Probá de nuevo siendo más específico.";
 
+/// El texto que acompaña a una vista previa de plan (#88). Deja claro que el plan
+/// no autoriza nada: cada paso se confirma aparte con los datos reales.
+const PLAN_READY: &str = "Preparé un plan de varios pasos. Revisalo: antes de ejecutar \
+    cada paso con efecto te lo voy a pedir aparte, con los datos reales.";
+
+/// El aviso que se le devuelve al modelo por un paso con efecto en modo dry-run:
+/// quedó planificado, no se ejecutó y su resultado real todavía no está, para que
+/// siga planeando sin apoyarse en un efecto que no ocurrió. Es un aviso nuestro,
+/// no un dato externo: no se enmarca como dato no confiable.
+fn dry_run_stub(kind: &str) -> String {
+    format!(
+        "[dry-run] Paso planificado: «{kind}». No se ejecutó: se está previsualizando el plan \
+         y cada paso con efecto se confirmará aparte con los datos reales antes de ejecutarse. \
+         El resultado real todavía no está disponible."
+    )
+}
+
+/// En qué modo corre un turno con herramientas.
+#[derive(Clone, Copy)]
+enum TurnMode {
+    /// El de siempre: el primer paso con efecto se ejecuta —tras la confirmación
+    /// de la persona— y corta el turno.
+    Execute,
+    /// Dry-run (#88): los pasos con efecto no se ejecutan, se juntan para
+    /// previsualizar el plan.
+    Plan,
+}
+
+/// El resultado del núcleo de un turno: una respuesta normal, o —sólo en modo
+/// Plan y con dos o más pasos con efecto— un plan a previsualizar.
+enum TurnOutcome {
+    Reply(ChatReply),
+    Plan { id: String, steps: Vec<PlanStep> },
+}
+
+/// La identidad de un turno —quién, en qué conversación y con qué pedido— que
+/// comparten las rutas de cierre de un plan. Va junta para no arrastrar tres
+/// argumentos sueltos por cada una.
+struct TurnRef<'a> {
+    owner: &'a str,
+    conversation_id: &'a str,
+}
+
+/// Los acumuladores mutables de un turno con herramientas, que el bucle y
+/// [`AssistantService::absorb_step`] se van pasando. Van juntos para no arrastrar
+/// cuatro `&mut` sueltos por cada llamada que se procesa.
+struct TurnScratch {
+    /// El historial que se le arma al modelo pedido tras pedido.
+    messages: Vec<ChatMessage>,
+    /// Los pasos con efecto juntados en modo Plan (dry-run): su paso para la vista
+    /// previa, más la acción y su ejecución, por si resulta ser uno solo. En modo
+    /// Execute queda vacío (el primer paso con efecto corta el turno).
+    planned: Vec<(PlanStep, PendingAction, SendAction)>,
+    /// Si el turno tocó datos de la persona (correo, calendario): su texto final no
+    /// entra al historial reutilizable.
+    user_data: bool,
+    /// Bytes de resultado retenidos para el próximo pedido al modelo (presupuesto).
+    result_bytes: usize,
+}
+
+/// Qué hacer tras procesar una llamada del modelo dentro del bucle del turno.
+enum CallStep {
+    /// Seguir con la próxima llamada o iteración.
+    Continue,
+    /// Cerrar el turno ya con este resultado.
+    Finish(TurnOutcome),
+}
+
 /// Lo que informa una confirmación: `AccountsSync` acepta el draft en la cola,
 /// no confirma la entrega real.
 const QUEUED_FOR_SEND: &str = "Puesto en cola para enviar";
@@ -1662,6 +2163,15 @@ const REPORT_SAVED: &str = "Reporte guardado en";
 /// sobre todas las respuestas del modelo. [`MAX_TOOL_ITERATIONS`] sólo acota
 /// cuántas veces responde el modelo; una respuesta puede traer muchas llamadas.
 const MAX_TOOL_CALLS_PER_TURN: usize = 12;
+// La vista previa de un plan nunca junta más pasos que llamadas admite un turno, así
+// que el presupuesto de llamadas mantiene `planned` dentro del tope del contrato
+// ([`MAX_PLAN_STEPS`]) sin recortar en silencio. Si alguien sube una de las dos
+// constantes, esta aserción corta la compilación en vez de dejar pasar un plan que
+// exceda la vista previa.
+const _: () = assert!(
+    MAX_TOOL_CALLS_PER_TURN <= MAX_PLAN_STEPS,
+    "el presupuesto de llamadas por turno acota los pasos del plan a MAX_PLAN_STEPS"
+);
 
 /// Cuántos bytes de resultados de herramienta se retienen para el próximo
 /// pedido al modelo. El almacén ya acota cada respuesta; esto acota el total.
@@ -1688,8 +2198,13 @@ enum ToolStep {
         data: bool,
         private: bool,
     },
-    /// Una acción pendiente: corta el bucle y vuelve a la persona.
-    Pending(ChatReply),
+    /// Una acción con efecto, cruda y **sin registrar**: la clase y el resumen
+    /// viajan en `action` y la ejecución diferida en `execute`. Quien llama decide
+    /// qué hacer con ella —ejecutarla paso a paso o juntarla en un plan—.
+    Pending {
+        action: PendingAction,
+        execute: SendAction,
+    },
 }
 
 impl ToolStep {
@@ -7277,11 +7792,13 @@ mod diagnostics_tests {
         )
         .await
         .unwrap();
-        service
-            .mail
-            .pending
-            .lock()
-            .insert(OWNER, &action.conversation_id, action.clone(), execute);
+        service.mail.pending.lock().insert(
+            OWNER,
+            &action.conversation_id,
+            action.clone(),
+            execute,
+            Vec::new(),
+        );
 
         let message = service.confirm_pending(OWNER, &action.id).await.unwrap();
         assert!(message.starts_with("Reporte guardado en "), "{message}");
