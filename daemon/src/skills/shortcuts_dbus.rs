@@ -82,11 +82,13 @@ async fn verify_desktop_owner(connection: &zbus::Connection) -> Result<(), Error
         .get_connection_unix_process_id(BusName::Unique(owner.into()))
         .await
         .map_err(|error| deny(format!("no se pudo leer el pid del escritorio: {error}")))?;
-    // Lectura síncrona a propósito: `/proc/<pid>/cgroup` es un pseudo-archivo del
-    // kernel, no toca disco ni bloquea (mismo racional documentado en
-    // `vasak_assistant_protocol::read_proc_cgroup`). El S7493 es un falso positivo
-    // acá; unificar las dos lecturas de procfs queda rastreado como follow-up.
-    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) // NOSONAR(rust:S7493): procfs no bloquea
+    // El daemon corre sobre Tokio, así que la lectura del cgroup va por su API
+    // async. `/proc/<pid>/cgroup` es un pseudo-archivo del kernel y la lectura no
+    // bloquea en la práctica, pero `tokio::fs` la deja igual fuera del executor.
+    // (El protocolo la lee síncrona a propósito, por portabilidad del crate; acá
+    // no hay esa restricción. Unificar las dos sigue como follow-up, #115.)
+    let cgroup = tokio::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+        .await
         .map_err(|error| deny(format!("no se pudo leer el cgroup del escritorio: {error}")))?;
     if cgroup_is_service(&cgroup, DESKTOP_UNIT) {
         Ok(())

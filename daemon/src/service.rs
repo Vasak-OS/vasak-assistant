@@ -929,7 +929,9 @@ impl AssistantService {
         // al flujo normal de abajo.
         if use_skills {
             if let Some(outcome) = self.shortcuts.resolve(content, conversation_id).await {
-                return Ok(self.finish_shortcut(outcome, &mut turn, owner, conversation_id));
+                // `turn` se dropea al retornar con `reply` en `None`, así que el
+                // intercambio del atajo no queda en el historial reutilizable.
+                return Ok(self.finish_shortcut(outcome, owner, conversation_id));
             }
         }
 
@@ -1111,31 +1113,30 @@ impl AssistantService {
         Ok(safe_reply(&mut turn, TOO_MANY_STEPS))
     }
 
-    /// Convierte el resultado de un atajo en la respuesta del turno. Una acción
-    /// directa ya se ejecutó: su texto va al historial. Una que pide confirmación
-    /// se registra como pendiente —bajo el candado de las conversaciones, el mismo
-    /// orden que el borrado, igual que una herramienta— para que la persona la
-    /// confirme; si la conversación se cerró en el ínterin, no se registra y la
-    /// respuesta va sin acción. El texto de un atajo es nuestro (nunca datos de la
-    /// persona), así que entra al historial reutilizable como cualquier respuesta.
+    /// Convierte el resultado de un atajo en la respuesta del turno. Un atajo
+    /// **no deja rastro en el historial reutilizable**: el turno no fija
+    /// `turn.reply`, así que `Turn::drop` cierra la conversación sin guardar el
+    /// intercambio, y el texto de la persona que disparó el atajo nunca llega al
+    /// modelo ni al broker en un turno posterior (es el criterio de #84; el
+    /// texto de un pedido, aunque el atajo no lo use, sigue siendo de la persona).
+    /// Una acción directa ya se ejecutó. Una que pide confirmación se registra
+    /// como pendiente —bajo el candado de las conversaciones, el mismo orden que
+    /// el borrado, igual que una herramienta— para que la persona la confirme; si
+    /// la conversación se cerró en el ínterin, no se registra y la respuesta va
+    /// sin acción.
     fn finish_shortcut(
         &self,
         outcome: ShortcutOutcome,
-        turn: &mut Turn,
         owner: &str,
         conversation_id: &str,
     ) -> ChatReply {
         match outcome {
-            ShortcutOutcome::Done(text) => {
-                turn.reply = Some(text.clone());
-                ChatReply {
-                    text,
-                    pending: Vec::new(),
-                }
-            }
+            ShortcutOutcome::Done(text) => ChatReply {
+                text,
+                pending: Vec::new(),
+            },
             ShortcutOutcome::Pending { action, execute } => {
                 let text = action.summary.clone();
-                turn.reply = Some(text.clone());
                 let conversations = self.conversations.lock();
                 if !conversations.contains(owner, conversation_id) {
                     drop(conversations);
@@ -1648,9 +1649,11 @@ const MOVED_FILE: &str = "Archivo movido";
 const CREATED_EVENT: &str = "Evento creado";
 const CREATED_TASK: &str = "Tarea creada";
 const CREATED_CONTACT: &str = "Contacto creado";
-/// El cierre del atajo `clear_screen_time` al confirmarlo: el borrado del
-/// historial de tiempo de pantalla ya ocurrió cuando el escritorio contestó.
-const CLEARED_SCREEN_TIME: &str = "Borré el historial de tiempo de pantalla.";
+/// El cierre del atajo `clear_screen_time` al confirmarlo. El escritorio
+/// despacha el borrado y contesta enseguida, sin esperar a que termine (un
+/// fallo posterior lo registra él, no vuelve en la respuesta), así que el
+/// mensaje dice que se pidió el borrado, no que ya ocurrió ni que salió bien.
+const CLEARED_SCREEN_TIME: &str = "Pedí borrar el historial de tiempo de pantalla.";
 /// El prefijo del mensaje de cierre del reporte: se completa con la ruta donde
 /// quedó guardado (p. ej. «Reporte guardado en /…/reports/…md»).
 const REPORT_SAVED: &str = "Reporte guardado en";

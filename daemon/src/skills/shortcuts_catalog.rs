@@ -28,7 +28,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_menu",
             member: "OpenMenu",
             effect: Effect::Direct,
-            message: "Abrí el menú de aplicaciones.",
+            message: "Abrí o cerré el menú de aplicaciones.",
         },
         &[
             "abrí el menú",
@@ -44,7 +44,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_control_center",
             member: "OpenControlCenter",
             effect: Effect::Direct,
-            message: "Abrí el centro de control.",
+            message: "Abrí o cerré el centro de control.",
         },
         &[
             "abrí el centro de control",
@@ -59,7 +59,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_clipboard",
             member: "OpenClipboard",
             effect: Effect::Direct,
-            message: "Abrí el historial del portapapeles.",
+            message: "Abrí o cerré el historial del portapapeles.",
         },
         &[
             "abrí el portapapeles",
@@ -74,7 +74,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_launcher",
             member: "OpenSearch",
             effect: Effect::Direct,
-            message: "Abrí el lanzador.",
+            message: "Abrí o cerré el lanzador.",
         },
         &[
             "abrí el lanzador",
@@ -90,7 +90,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_wallpaper_picker",
             member: "OpenWallpaperPicker",
             effect: Effect::Direct,
-            message: "Abrí el selector de fondos.",
+            message: "Abrí o cerré el selector de fondos.",
         },
         &[
             "cambiar el fondo",
@@ -105,7 +105,7 @@ pub(super) static CATALOG: &[(Action, &[&str])] = &[
             key: "open_session_menu",
             member: "OpenSessionPopup",
             effect: Effect::Direct,
-            message: "Abrí el menú de sesión.",
+            message: "Abrí o cerré el menú de sesión.",
         },
         &[
             "abrí el menú de sesión",

@@ -160,6 +160,11 @@ impl Shortcuts {
     /// no es del catálogo se ignora (el catálogo es cerrado); una frase que ya
     /// apunta a una acción no se repisa (gana la de fábrica), así el archivo no
     /// puede robarle una frase a otra acción.
+    ///
+    /// Las frases extra se recorren en el **orden del catálogo**, no en el del
+    /// `HashMap` (que no es determinista): si dos acciones del archivo reclaman la
+    /// misma frase, gana la que aparece antes en el catálogo, y el resultado no
+    /// depende de un orden de iteración que cambia entre arranques.
     pub fn new(desktop: Arc<dyn DesktopBus>, extra: HashMap<String, Vec<String>>) -> Self {
         let mut by_phrase = HashMap::new();
         for (index, (_action, phrases)) in CATALOG.iter().enumerate() {
@@ -167,12 +172,12 @@ impl Shortcuts {
                 by_phrase.entry(normalize_phrase(phrase)).or_insert(index);
             }
         }
-        for (key, phrases) in extra {
-            let Some(index) = CATALOG.iter().position(|(action, _)| action.key == key) else {
+        for (index, (action, _)) in CATALOG.iter().enumerate() {
+            let Some(phrases) = extra.get(action.key) else {
                 continue;
             };
             for phrase in phrases {
-                let normalized = normalize_phrase(&phrase);
+                let normalized = normalize_phrase(phrase);
                 if normalized.is_empty() {
                     continue;
                 }
