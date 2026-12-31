@@ -148,6 +148,18 @@ pub trait Skill: Send + Sync {
     /// herramientas (`store.email`).
     fn permission(&self) -> &'static str;
 
+    /// Si los resultados de la habilidad son privados (datos de la persona o de
+    /// terceros): el texto final de un turno que la usó no entra al historial
+    /// reutilizable. Es ortogonal al enmarcado como dato no confiable, que
+    /// protege contra inyección y se aplica igual (lo decide `service`). Por
+    /// omisión `true` —conservador: toda habilidad suprime el historial salvo
+    /// que declare lo contrario—. La ayuda la sobreescribe: es documentación
+    /// pública, se enmarca pero no es privada, así que su intercambio se
+    /// conserva para los seguimientos.
+    fn private(&self) -> bool {
+        true
+    }
+
     /// Las herramientas que ofrece al modelo.
     fn tools(&self) -> Vec<ToolDef>;
 

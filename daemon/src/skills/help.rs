@@ -612,6 +612,14 @@ impl Skill for HelpSkill {
         ""
     }
 
+    /// La ayuda es documentación pública: su contenido se enmarca como dato no
+    /// confiable (el corpus podría traer marcas de inyección), pero no es
+    /// privado, así que el intercambio del turno —la pregunta y la respuesta—
+    /// se conserva en el historial para los seguimientos.
+    fn private(&self) -> bool {
+        false
+    }
+
     fn tools(&self) -> Vec<ToolDef> {
         vec![tool(
             "search_help",
