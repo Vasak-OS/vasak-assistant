@@ -268,10 +268,16 @@ pub const MAX_PLAN_STEPS: usize = 12;
 pub const MAX_PLAN_STEP_SUMMARY_BYTES: usize = 200;
 
 /// Un paso de un plan previsualizado: qué clase de acción es y una frase para
-/// mostrarle a la persona. **No lleva los datos crudos del borrador** (ni
-/// destinatarios, ni asunto, ni cuerpo): sólo la clase y el resumen, para que la
-/// vista previa no filtre secretos ni contenido sensible. El borrador real viaja
-/// recién en la [`PendingAction`] de cada paso, al ejecutar. Firma `(ss)`.
+/// mostrarle a la persona. **No lleva los campos crudos del borrador**: no tiene
+/// `to`, `subject` ni `body_preview` como [`PendingAction`]; sólo la clase y un
+/// resumen. El resumen es la **misma frase** que la persona ve al confirmar el
+/// paso, hecha con los argumentos del modelo y la redacción del skill, nunca con
+/// datos del llavero: puede **nombrar** los argumentos del paso (a quién va un
+/// correo, con qué asunto) —ese es el punto de la vista previa, mostrar «qué, con
+/// qué argumentos»— pero nunca el cuerpo del borrador ni un secreto. La vista
+/// previa la ve sólo el dueño de la conversación y no se persiste; el borrador
+/// completo viaja recién en la [`PendingAction`] de cada paso, al ejecutar.
+/// Firma `(ss)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
 pub struct PlanStep {
     /// La clase de acción (`send_mail`, `move_file`, …), la misma que

@@ -1194,7 +1194,7 @@ impl AssistantService {
             // El presupuesto total de llamadas se chequea antes de ejecutar la
             // tanda: una respuesta con demasiadas corta con una respuesta segura.
             if calls_used + calls.len() > MAX_TOOL_CALLS_PER_TURN {
-                return Ok(self.exhausted(&mut turn, &turn_ref, planned, mode));
+                return Ok(self.exhausted(&mut turn, &turn_ref, user_data, planned, mode));
             }
             calls_used += calls.len();
             // El turno del asistente con las llamadas que pidió, para el próximo paso.
@@ -1272,7 +1272,9 @@ impl AssistantService {
                         // no, una lectura que entraba se cae por el marco).
                         result_bytes += content.len();
                         if result_bytes > MAX_TOOL_RESULT_BYTES {
-                            return Ok(self.exhausted(&mut turn, &turn_ref, planned, mode));
+                            return Ok(
+                                self.exhausted(&mut turn, &turn_ref, user_data, planned, mode)
+                            );
                         }
                         let content = if data {
                             // Señal, no filtro: si el contenido trae marcas de
@@ -1299,7 +1301,7 @@ impl AssistantService {
 
         // Se agotaron los pasos: en Execute, respuesta segura sin acción; en Plan,
         // se cierra con lo que se haya planeado.
-        Ok(self.exhausted(&mut turn, &turn_ref, planned, mode))
+        Ok(self.exhausted(&mut turn, &turn_ref, user_data, planned, mode))
     }
 
     /// Cierra un turno que se quedó sin pasos, sin presupuesto de llamadas o sin
@@ -1310,12 +1312,17 @@ impl AssistantService {
         &self,
         turn: &mut Turn,
         turn_ref: &TurnRef,
+        user_data: bool,
         planned: Vec<(PlanStep, PendingAction, SendAction)>,
         mode: TurnMode,
     ) -> TurnOutcome {
         match mode {
             TurnMode::Execute => TurnOutcome::Reply(safe_reply(turn, TOO_MANY_STEPS)),
-            TurnMode::Plan => self.finish_plan(turn, turn_ref, false, planned, None),
+            // Se pasa el `user_data` real: si el turno tocó datos de la persona y
+            // juntó un solo paso, el cierre por presupuesto no debe persistir su
+            // resumen en el historial reutilizable (misma guarda que el camino
+            // normal), para que no llegue después a un modelo remoto.
+            TurnMode::Plan => self.finish_plan(turn, turn_ref, user_data, planned, None),
         }
     }
 
