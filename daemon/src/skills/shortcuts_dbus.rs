@@ -82,7 +82,11 @@ async fn verify_desktop_owner(connection: &zbus::Connection) -> Result<(), Error
         .get_connection_unix_process_id(BusName::Unique(owner.into()))
         .await
         .map_err(|error| deny(format!("no se pudo leer el pid del escritorio: {error}")))?;
-    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
+    // Lectura síncrona a propósito: `/proc/<pid>/cgroup` es un pseudo-archivo del
+    // kernel, no toca disco ni bloquea (mismo racional documentado en
+    // `vasak_assistant_protocol::read_proc_cgroup`). El S7493 es un falso positivo
+    // acá; unificar las dos lecturas de procfs queda rastreado como follow-up.
+    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) // NOSONAR(rust:S7493): procfs no bloquea
         .map_err(|error| deny(format!("no se pudo leer el cgroup del escritorio: {error}")))?;
     if cgroup_is_service(&cgroup, DESKTOP_UNIT) {
         Ok(())
