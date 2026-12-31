@@ -1194,7 +1194,7 @@ impl AssistantService {
             // El presupuesto total de llamadas se chequea antes de ejecutar la
             // tanda: una respuesta con demasiadas corta con una respuesta segura.
             if calls_used + calls.len() > MAX_TOOL_CALLS_PER_TURN {
-                return Ok(self.exhausted(&mut turn, &turn_ref, user_data, planned, mode));
+                return Ok(self.exhausted(&mut turn));
             }
             calls_used += calls.len();
             // El turno del asistente con las llamadas que pidió, para el próximo paso.
@@ -1272,9 +1272,7 @@ impl AssistantService {
                         // no, una lectura que entraba se cae por el marco).
                         result_bytes += content.len();
                         if result_bytes > MAX_TOOL_RESULT_BYTES {
-                            return Ok(
-                                self.exhausted(&mut turn, &turn_ref, user_data, planned, mode)
-                            );
+                            return Ok(self.exhausted(&mut turn));
                         }
                         let content = if data {
                             // Señal, no filtro: si el contenido trae marcas de
@@ -1299,31 +1297,21 @@ impl AssistantService {
             }
         }
 
-        // Se agotaron los pasos: en Execute, respuesta segura sin acción; en Plan,
-        // se cierra con lo que se haya planeado.
-        Ok(self.exhausted(&mut turn, &turn_ref, user_data, planned, mode))
+        // Se agotaron las iteraciones sin que el modelo cerrara: respuesta segura
+        // sin acción, en los dos modos. Un turno agotado no dejó un plan completo.
+        Ok(self.exhausted(&mut turn))
     }
 
-    /// Cierra un turno que se quedó sin pasos, sin presupuesto de llamadas o sin
-    /// presupuesto de bytes. En modo Execute es la respuesta segura de siempre; en
-    /// modo Plan se finaliza con el plan juntado hasta acá (el modelo no lo cerró,
-    /// pero lo que se vio alcanza para la vista previa).
-    fn exhausted(
-        &self,
-        turn: &mut Turn,
-        turn_ref: &TurnRef,
-        user_data: bool,
-        planned: Vec<(PlanStep, PendingAction, SendAction)>,
-        mode: TurnMode,
-    ) -> TurnOutcome {
-        match mode {
-            TurnMode::Execute => TurnOutcome::Reply(safe_reply(turn, TOO_MANY_STEPS)),
-            // Se pasa el `user_data` real: si el turno tocó datos de la persona y
-            // juntó un solo paso, el cierre por presupuesto no debe persistir su
-            // resumen en el historial reutilizable (misma guarda que el camino
-            // normal), para que no llegue después a un modelo remoto.
-            TurnMode::Plan => self.finish_plan(turn, turn_ref, user_data, planned, None),
-        }
+    /// Cierra un turno que se quedó sin presupuesto —de llamadas, de bytes o de
+    /// iteraciones—: responde seguro y **no registra ni ejecuta nada**. Un turno
+    /// agotado no produjo un plan completo, así que ni en Execute ni en Plan se
+    /// muestra una vista previa truncada como si estuviera entera, ni se colapsa a
+    /// una única acción: si no, un plan de varios pasos cortado por presupuesto se
+    /// vería como un solo paso, o con la última tanda omitida en silencio. La
+    /// persona reintenta con un pedido más acotado. El plan completo lo cierra sólo
+    /// el texto final del modelo, por [`Self::finish_plan`].
+    fn exhausted(&self, turn: &mut Turn) -> TurnOutcome {
+        TurnOutcome::Reply(safe_reply(turn, TOO_MANY_STEPS))
     }
 
     /// Cierra un turno en **modo Plan** según cuántos pasos con efecto se juntaron:
@@ -1601,6 +1589,13 @@ impl AssistantService {
     /// datos reales del momento y el primer paso con efecto vuelve como una
     /// [`PendingAction`] a confirmar. La vista previa no autorizó nada; cada paso
     /// sigue exigiendo su confirmación.
+    ///
+    /// Si la admisión del turno rechaza **antes** de ejecutar nada —la conversación
+    /// está ocupada o se llegó al tope de pedidos en vuelo (`Busy`)— el plan se
+    /// restaura con su mismo id para poder reintentar cuando haya cupo: sacarlo no
+    /// debe perderlo si todavía no empezó a ejecutarse. Dos confirmaciones
+    /// concurrentes siguen siendo exclusivas: sólo una saca el plan; la otra ve
+    /// `NotFound`. Una vez que el turno fue admitido, la consumición se mantiene.
     pub async fn confirm_plan_as(
         &self,
         owner: &str,
@@ -1608,8 +1603,21 @@ impl AssistantService {
         use_skills: bool,
     ) -> Result<ChatReply, Error> {
         let entry = self.mail.plans.lock().take(plan_id, owner)?;
-        self.chat_turn_with(owner, &entry.conversation_id, &entry.content, use_skills)
+        match self
+            .chat_turn_with(owner, &entry.conversation_id, &entry.content, use_skills)
             .await
+        {
+            Err(Error::Busy(message)) => {
+                self.mail.plans.lock().insert(
+                    plan_id,
+                    owner,
+                    &entry.conversation_id,
+                    &entry.content,
+                );
+                Err(Error::Busy(message))
+            }
+            other => other,
+        }
     }
 
     /// Descarta un plan previsualizado sin ejecutar nada.

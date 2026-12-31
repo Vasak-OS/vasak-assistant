@@ -4524,20 +4524,27 @@ async fn agotar_las_iteraciones_con_un_paso_tras_leer_correo_no_deja_su_resumen_
     }
     let r = rig(turns, true);
     let reply = r.planned("respondele a Ana").await.unwrap();
-    // El único paso con efecto vuelve como acción pendiente normal, sin plan.
-    assert_eq!(reply.pending.len(), 1, "{reply:?}");
-    assert!(reply.plan.is_empty());
+    // El turno agotado no deja acción ni plan: respuesta segura sin nada registrado.
+    assert!(
+        reply.text.starts_with("No pude completar la tarea"),
+        "{reply:?}"
+    );
+    assert!(
+        reply.pending.is_empty() && reply.plan.is_empty(),
+        "{reply:?}"
+    );
     assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
-    // El resumen puede citar datos del correo leído: no queda en el historial
-    // reutilizable (ni el pedido ni la respuesta).
+    // Lo leído del correo no queda en el historial reutilizable: sólo el pedido
+    // y la respuesta segura constante, sin el resumen de ningún paso.
     let history = r.history();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[1].content, reply.text, "{history:?}");
     assert!(
         history
             .iter()
-            .all(|m| !m.content.contains(&reply.pending[0].summary)),
+            .all(|m| !m.content.contains("Enviar un correo")),
         "{history:?}"
     );
-    assert!(history.is_empty(), "{history:?}");
 }
 
 /// Una habilidad de efecto que, como las reales, **nombra a propósito** el
@@ -4629,4 +4636,84 @@ async fn el_resumen_nombra_destinatario_y_asunto_a_proposito_pero_nunca_el_cuerp
     let mut keys: Vec<_> = value.as_object().unwrap().keys().cloned().collect();
     keys.sort();
     assert_eq!(keys, ["kind", "summary"]);
+}
+
+// ── Dry-run: un turno agotado no es un plan completo, y Busy no pierde el plan ──
+
+/// Más llamadas en una sola respuesta que `MAX_TOOL_CALLS_PER_TURN` (12): la
+/// tanda entera se rechaza por presupuesto antes de ejecutar ninguna.
+fn oversized_batch() -> Result<ModelTurn, BackendError> {
+    calls_batch(
+        (0..13)
+            .map(|_| ("search_mail", json!({"account_id": "a1"})))
+            .collect(),
+    )
+}
+
+/// El turno agotado vuelve como texto seguro: sin plan, sin acción pendiente,
+/// nada registrado y ningún efecto ejecutado.
+fn assert_exhausted_safely(r: &Rig, reply: &vasak_assistant_protocol::PlannedReply) {
+    assert!(
+        reply.text.starts_with("No pude completar la tarea"),
+        "{reply:?}"
+    );
+    assert!(reply.plan.is_empty(), "{reply:?}");
+    assert!(reply.pending.is_empty(), "{reply:?}");
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn un_turno_agotado_con_un_paso_juntado_no_se_muestra_como_accion_de_un_solo_paso() {
+    // Junta un paso con efecto y después pide una tanda que excede el presupuesto.
+    let r = rig(
+        vec![call("send_mail", send_args()), oversized_batch()],
+        true,
+    );
+    let reply = r.planned("mandá y después leé todo").await.unwrap();
+    assert_exhausted_safely(&r, &reply);
+}
+
+#[tokio::test]
+async fn un_turno_agotado_con_dos_pasos_juntados_no_devuelve_un_plan_truncado() {
+    let r = rig(
+        vec![
+            calls_batch(vec![
+                ("send_mail", send_args_to("ana@x.org")),
+                ("send_mail", send_args_to("beto@x.org")),
+            ]),
+            oversized_batch(),
+        ],
+        true,
+    );
+    let reply = r.planned("mandales y después leé todo").await.unwrap();
+    assert_exhausted_safely(&r, &reply);
+}
+
+#[tokio::test]
+async fn un_plan_sigue_reintentable_si_la_admision_del_turno_da_busy() {
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    // Otro pedido deja la conversación ocupada: la admisión rechaza con Busy.
+    r.service
+        .conversations
+        .lock()
+        .begin_turn(OWNER, &r.conversation, "otro pedido")
+        .unwrap();
+    let busy = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
+    // El plan no se perdió: sigue registrado con su mismo id.
+    assert!(r.service.mail.plans.lock().by_id.contains_key(&plan_id));
+    // Con la conversación libre, el reintento arranca el turno (no da NotFound).
+    r.service
+        .conversations
+        .lock()
+        .finish_turn(&r.conversation, "otro pedido", None);
+    let ok = r
+        .service
+        .confirm_plan_as(OWNER, &plan_id, true)
+        .await
+        .unwrap();
+    assert_eq!(ok.pending.len(), 1, "{ok:?}");
 }
