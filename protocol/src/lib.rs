@@ -124,6 +124,13 @@ pub const DOMAIN_CALENDAR: &str = "calendar";
 pub const DOMAIN_CONTACTS: &str = "contacts";
 pub const DOMAIN_FILES: &str = "files";
 pub const DOMAIN_WEB: &str = "web";
+/// La ayuda «cómo hacer las cosas»: la habilidad `help` busca en un corpus local
+/// de documentación de VasakOS (de sólo lectura, empaquetado con el asistente) y
+/// responde citando la fuente. No toca datos de la persona ni sale a la red, así
+/// que —a diferencia de los demás— **no exige permiso ni se guarda tras un gate de
+/// compartir**: como el contenido es documentación pública, se ofrece siempre,
+/// también con un modelo remoto.
+pub const DOMAIN_HELP: &str = "help";
 pub const DOMAIN_MEMORY: &str = "memory";
 /// El estado del sistema (CPU, memoria, batería, red, procesos): lo lee la
 /// habilidad `system` directo de `/proc` y `/sys`, sin servicio ni red.
@@ -138,12 +145,13 @@ pub const DOMAIN_LOGS: &str = "logs";
 pub const DOMAIN_REMOTE_BACKENDS: &str = "remote_backends";
 
 /// Todos los dominios, en el orden en que se informan.
-pub const DOMAINS: [&str; 10] = [
+pub const DOMAINS: [&str; 11] = [
     DOMAIN_MAIL,
     DOMAIN_CALENDAR,
     DOMAIN_CONTACTS,
     DOMAIN_FILES,
     DOMAIN_WEB,
+    DOMAIN_HELP,
     DOMAIN_MEMORY,
     DOMAIN_STATUS,
     DOMAIN_DIAGNOSTICS,
@@ -800,14 +808,23 @@ mod tests {
     }
 
     #[test]
-    fn los_dominios_son_diez_sin_repetirse_y_terminan_en_remote_backends() {
-        assert_eq!(DOMAINS.len(), 10);
+    fn los_dominios_son_once_sin_repetirse_y_terminan_en_remote_backends() {
+        assert_eq!(DOMAINS.len(), 11);
         let mut sorted = DOMAINS.to_vec();
         sorted.sort_unstable();
         sorted.dedup();
         assert_eq!(sorted.len(), DOMAINS.len());
         assert_eq!(DOMAINS.last(), Some(&DOMAIN_REMOTE_BACKENDS));
         assert!(DOMAINS.contains(&DOMAIN_MAIL));
+    }
+
+    #[test]
+    fn la_ayuda_va_despues_de_la_web_y_con_su_nombre_propio() {
+        assert_eq!(DOMAIN_HELP, "help");
+        let web = DOMAINS.iter().position(|&d| d == DOMAIN_WEB).unwrap();
+        let help = DOMAINS.iter().position(|&d| d == DOMAIN_HELP).unwrap();
+        assert_eq!(help, web + 1);
+        assert_eq!(DOMAINS.iter().filter(|&&d| d == DOMAIN_HELP).count(), 1);
     }
 
     #[test]

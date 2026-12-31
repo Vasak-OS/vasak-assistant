@@ -43,8 +43,8 @@ El servicio y el contrato:
   Las conversaciones viven en memoria y se pierden al cerrar el servicio.
 
 Los dominios sobre los que puede tener una capacidad son `mail`, `calendar`,
-`contacts`, `files`, `web`, `memory`, `status` y `logs`; `Capabilities` informa
-cada uno como disponible o no, con el motivo. Entre ellos, la habilidad de **logs**
+`contacts`, `files`, `web`, `help`, `memory`, `status`, `diagnostics` y `logs`;
+`Capabilities` informa cada uno como disponible o no, con el motivo. Entre ellos, la habilidad de **logs**
 (dominio `logs`, permiso `logs`) ofrece la herramienta `read_logs`, que lee el
 registro del sistema (journald) corriendo `journalctl` como proceso hijo —hora,
 prioridad, unidad y mensaje— sólo de lectura: por omisión el journal de la sesión
@@ -55,7 +55,14 @@ permiso `status`) ofrece la herramienta `read_system_status`, que lee directo de
 batería, las interfaces de red y los procesos que más consumen; el `%cpu` sale de
 dos muestras separadas por una ventana corta (300 ms) y de cada proceso se expone
 sólo la línea de comandos redactada y recortada, nunca `exe`, `environ`, `cwd`, el
-uid ni la IP. Su propia memoria (`memory`) figura disponible cuando está
+uid ni la IP. La habilidad de **ayuda** (dominio `help`) ofrece la herramienta
+`search_help`, que responde preguntas de «cómo hacer las cosas» en VasakOS buscando
+en un corpus local de documentación y **citando la fuente** (ver «El corpus de
+ayuda» más abajo); si la documentación no cubre la pregunta, lo dice en vez de
+inventar. No toca datos de la persona ni sale a la red, así que —a diferencia de los
+demás— no exige permiso ni queda tras un gate de compartir: se ofrece siempre,
+también con un modelo remoto; el contenido igual viaja enmarcado como dato no
+confiable. Su propia memoria (`memory`) figura disponible cuando está
 encendida y abierta (ver más abajo). Si el backend no responde, no tiene el modelo,
 pide una clave que no está o la configuración no se puede usar, `Status` lo dice
 con un motivo legible y `Chat` devuelve el error
@@ -341,6 +348,70 @@ systemd, `$STATE_DIRECTORY`). No va en el almacén de cuentas.
 `Capabilities` informa `memory` como disponible cuando está encendida y
 abierta; a un llamador confinado, siempre no disponible con «No disponible para
 aplicaciones confinadas».
+
+## El corpus de ayuda
+
+La habilidad de **ayuda** (`search_help`) busca en un corpus local de
+documentación de VasakOS y responde citando la fuente. El corpus es **de sólo
+lectura**: la habilidad arma su índice en memoria al arrancar el demonio —**no
+recorre el home**—.
+
+De dónde sale el corpus, en orden de prioridad:
+
+1. La carpeta instalada: `VASAK_ASSISTANT_HELP_CORPUS` si está, o
+   `/usr/share/vasak-assistant/help` por omisión. La puede llenar el paquete con un
+   corpus más completo (ver el generador, abajo).
+2. Si esa carpeta está vacía, no existe o es ilegible, el **seed embebido** en el
+   binario: un extracto how-to que versiona el repo (`daemon/help-seed/`, la sección
+   de usuario del sitio). Así la capacidad `help` está **disponible out-of-the-box**,
+   sin que el paquete tenga que instalar nada. Sólo si hasta el seed quedara vacío la
+   capacidad se ve no disponible, nunca rota.
+
+Cada documento es un `*.md` (se recorren las subcarpetas) con un front matter
+opcional entre `---`:
+
+```markdown
+---
+title: El escritorio no arranca
+source: https://os.vasak.net.ar/docs/user/errors/
+---
+
+Qué hacer cuando el escritorio de VasakOS no inicia…
+```
+
+- `source` es la **cita**: una URL o una ruta. Sin `source`, se cita la ruta
+  relativa del archivo dentro del corpus.
+- `title` es el título legible. Sin `title`, se toma el primer encabezado `#` del
+  cuerpo o el nombre del archivo.
+
+La búsqueda es **léxica** (BM25, con una lista corta de stopwords ES/EN); no usa
+embeddings, para quedar desacoplada de la búsqueda semántica (épica #73), que se
+puede sumar después sin tocar la habilidad.
+
+### Generar el corpus
+
+El binario `generate-help-corpus` (en este repo) produce el corpus desde el checkout
+del sitio, al formato de arriba. El mapeo de `source` sigue la config de Hugo del
+sitio (español en la raíz, inglés bajo `/en/`, `baseURL`
+`https://os.vasak.net.ar/`); se saltean los borradores (`draft: true`):
+
+```bash
+cargo run --bin generate-help-corpus -- \
+  --website ../website --out daemon/help-seed --section docs/user
+```
+
+El **seed embebido** se regenera así (sección `docs/user`); el `build.rs` lo compila
+dentro del binario. Para un corpus más completo en `/usr/share/vasak-assistant/help`,
+se corre el generador con más secciones (p. ej. también `docs/devs`) apuntando a esa
+carpeta.
+
+> **Pendiente de empaquetado (devops).** La capacidad ya funciona out-of-the-box con
+> el seed embebido. Para servir un corpus **más completo** desde
+> `/usr/share/vasak-assistant/help`, falta un paso en el `PKGBUILD` de
+> `vasak-assistant-git` (repo `PKGBUILDS`, va directo a `main`): correr
+> `generate-help-corpus` en `build()` contra el checkout del sitio e instalar el
+> resultado en `$pkgdir/usr/share/vasak-assistant/help`. Ese paso no se toca desde
+> este repositorio.
 
 ## Ver los errores
 

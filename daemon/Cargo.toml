@@ -10,6 +10,13 @@ license.workspace = true
 name = "vasak-assistant"
 path = "src/main.rs"
 
+# El generador del corpus de ayuda: una herramienta de build/empaquetado (std puro,
+# no arrastra las dependencias del demonio) que extrae la documentación how-to del
+# sitio al formato que lee la habilidad `help`. Ver `src/bin/generate-help-corpus.rs`.
+[[bin]]
+name = "generate-help-corpus"
+path = "src/bin/generate-help-corpus.rs"
+
 [dependencies]
 vasak-assistant-protocol.workspace = true
 # El contrato interno con el broker: el rasgo del backend, el protocolo IPC y la

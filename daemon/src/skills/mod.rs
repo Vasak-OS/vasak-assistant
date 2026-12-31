@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use crate::backend::{BoxFuture, ToolDef};
 use vasak_assistant_protocol::{
     Error, PendingAction, DOMAIN_CALENDAR, DOMAIN_CONTACTS, DOMAIN_DIAGNOSTICS, DOMAIN_FILES,
-    DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_STATUS, DOMAIN_WEB,
+    DOMAIN_HELP, DOMAIN_LOGS, DOMAIN_MAIL, DOMAIN_STATUS, DOMAIN_WEB,
 };
 
 pub mod calendar;
@@ -32,6 +32,7 @@ pub mod diagnostics;
 /// aparte para excluirlo de cobertura; se reexporta por `diagnostics`.
 pub(crate) mod diagnostics_dbus;
 pub mod files;
+pub mod help;
 pub mod logs;
 pub mod mail;
 pub mod system;
@@ -361,6 +362,10 @@ impl MailChat {
             // que la persona habilitó. Por eso la web se comparte siempre (no hay un
             // `share_web_with_remote` que decidir).
             DOMAIN_WEB => true,
+            // La ayuda lee documentación pública de un corpus local y no toca datos
+            // de la persona: como la web, se comparte siempre (tampoco hay un
+            // `share_help_with_remote` que decidir).
+            DOMAIN_HELP => true,
             _ => false,
         }
     }
