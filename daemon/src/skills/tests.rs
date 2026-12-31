@@ -4063,3 +4063,449 @@ async fn la_capa_por_omision_del_servicio_avisa_y_no_llama_al_modelo() {
     assert_eq!(reply.text, "No pude ejecutar ese atajo ahora.");
     assert_eq!(model_calls(&r.backend), 0);
 }
+
+// ── Dry-run: previsualizar el plan antes de ejecutar (#88) ─────────────────────
+
+/// Un turno del modelo que pide varias llamadas a la vez.
+fn calls_batch(batch: Vec<(&str, Value)>) -> Result<ModelTurn, BackendError> {
+    Ok(ModelTurn::Calls(
+        batch
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| ToolCall {
+                id: format!("id-{name}-{i}"),
+                name: name.into(),
+                arguments,
+            })
+            .collect(),
+    ))
+}
+
+fn send_args_to(to: &str) -> Value {
+    json!({"account_id": "a1", "to": to, "subject": "Hola", "body": "Cuerpo"})
+}
+
+impl Rig {
+    async fn planned(
+        &self,
+        content: &str,
+    ) -> Result<vasak_assistant_protocol::PlannedReply, Error> {
+        self.service
+            .planned_turn_with(OWNER, &self.conversation, content, true)
+            .await
+    }
+
+    /// Un plan de dos pasos con efecto, listo para confirmar o descartar: el modelo
+    /// pide dos envíos en un turno y cierra con texto. Después, lo que haga falta
+    /// para el re-corrido al confirmar.
+    fn two_step_rig(rerun: Vec<Result<ModelTurn, BackendError>>) -> Rig {
+        let mut turns = vec![
+            calls_batch(vec![
+                ("send_mail", send_args_to("ana@x.org")),
+                ("send_mail", send_args_to("beto@x.org")),
+            ]),
+            text("listo"),
+        ];
+        turns.extend(rerun);
+        rig(turns, true)
+    }
+}
+
+#[tokio::test]
+async fn un_plan_de_dos_pasos_se_previsualiza_sin_ejecutar_ni_registrar_nada() {
+    let r = Rig::two_step_rig(vec![]);
+    let reply = r
+        .planned("mandales un correo a Ana y a Beto")
+        .await
+        .unwrap();
+    assert_eq!(reply.plan.len(), 1, "{reply:?}");
+    assert!(reply.pending.is_empty(), "{reply:?}");
+    let plan = &reply.plan[0];
+    assert_eq!(plan.conversation_id, r.conversation);
+    assert_eq!(plan.steps.len(), 2);
+    assert!(plan.steps.iter().all(|step| step.kind == "send_mail"));
+    // Dry-run: ningún efecto corrió y no quedó ninguna acción pendiente.
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+    // El plan sí quedó guardado, atado a su id.
+    assert!(r.service.mail.plans.lock().by_id.contains_key(&plan.id));
+}
+
+#[tokio::test]
+async fn confirmar_el_plan_no_ejecuta_por_adelantado_cada_paso_se_confirma_aparte() {
+    // Invariante de #88: el plan es una vista previa, no una autorización.
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args_to("ana@x.org"))]);
+    let plan_id = r.planned("mandales un correo").await.unwrap().plan[0]
+        .id
+        .clone();
+    assert_eq!(
+        r.skill.sent.load(Ordering::SeqCst),
+        0,
+        "el dry-run no ejecuta"
+    );
+
+    // Confirmar el plan re-corre el turno y vuelve con una acción REAL a confirmar.
+    let reply = r
+        .service
+        .confirm_plan_as(OWNER, &plan_id, true)
+        .await
+        .unwrap();
+    assert_eq!(reply.pending.len(), 1, "{reply:?}");
+    let action = &reply.pending[0];
+    assert_eq!(action.kind, "send_mail");
+    assert_eq!(action.to, "ana@x.org");
+    assert_eq!(action.body_preview, "Cuerpo");
+    assert_eq!(
+        r.skill.sent.load(Ordering::SeqCst),
+        0,
+        "confirmar el plan no dispara el efecto por su cuenta"
+    );
+
+    // Recién confirmar ESA acción ejecuta el efecto.
+    r.service.confirm_pending(OWNER, &action.id).await.unwrap();
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn confirmar_el_plan_dos_veces_no_arranca_dos_ejecuciones() {
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    r.service
+        .confirm_plan_as(OWNER, &plan_id, true)
+        .await
+        .unwrap();
+    let again = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    assert!(matches!(again, Err(Error::NotFound(_))), "{again:?}");
+}
+
+#[tokio::test]
+async fn en_dry_run_las_lecturas_corren_y_los_pasos_con_efecto_no() {
+    let r = rig(
+        vec![
+            call("search_mail", json!({"account_id": "a1"})),
+            calls_batch(vec![
+                ("send_mail", send_args_to("ana@x.org")),
+                ("send_mail", send_args_to("beto@x.org")),
+            ]),
+            text("listo"),
+        ],
+        true,
+    );
+    let reply = r.planned("respondeles a los dos").await.unwrap();
+    assert_eq!(reply.plan.len(), 1, "{reply:?}");
+    // La lectura se ejecutó de verdad para armar el plan.
+    assert_eq!(r.skill.calls_named("search_mail"), 1);
+    // Los pasos con efecto no.
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    // Y el modelo recibió el aviso de «planificado» en lugar de un resultado.
+    let threads = r.backend.threads.lock();
+    let contents = tool_contents(threads.last().unwrap());
+    assert_eq!(
+        contents
+            .iter()
+            .filter(|c| c.starts_with("[dry-run] Paso planificado"))
+            .count(),
+        2,
+        "{contents:?}"
+    );
+}
+
+#[tokio::test]
+async fn un_solo_paso_con_efecto_no_se_previsualiza_vuelve_como_una_accion_pendiente() {
+    let r = rig(vec![call("send_mail", send_args())], true);
+    let reply = r.planned("mandale un correo a Ana").await.unwrap();
+    assert!(reply.plan.is_empty(), "{reply:?}");
+    assert_eq!(reply.pending.len(), 1);
+    assert_eq!(reply.text, reply.pending[0].summary);
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+    // Se confirma y ejecuta igual que por `chat_turn`.
+    r.service
+        .confirm_pending(OWNER, &reply.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn un_turno_de_solo_texto_en_dry_run_no_trae_plan_ni_acciones() {
+    let r = rig(vec![text("hola, ¿qué tal?")], true);
+    let reply = r.planned("hola").await.unwrap();
+    assert_eq!(reply.text, "hola, ¿qué tal?");
+    assert!(reply.plan.is_empty() && reply.pending.is_empty());
+    // Sin plan, el intercambio se guarda como en un chat normal.
+    assert_eq!(r.history().len(), 2);
+}
+
+#[tokio::test]
+async fn un_turno_de_solo_lectura_en_dry_run_no_trae_plan_ni_acciones() {
+    let r = rig(
+        vec![
+            call("search_mail", json!({"account_id": "a1"})),
+            text("nada nuevo"),
+        ],
+        true,
+    );
+    let reply = r.planned("¿hay correo nuevo?").await.unwrap();
+    assert_eq!(reply.text, "nada nuevo");
+    assert!(reply.plan.is_empty() && reply.pending.is_empty());
+    assert_eq!(r.skill.calls_named("search_mail"), 1);
+}
+
+#[tokio::test]
+async fn el_plan_no_lleva_destinatarios_asunto_ni_cuerpo_ni_secretos() {
+    const CANARY: &str = "sk-clavecanariaqzx";
+    let args = |to: &str| {
+        json!({
+            "account_id": "a1",
+            "to": format!("{CANARY}-{to}@x.org"),
+            "subject": format!("asunto {CANARY}"),
+            "body": format!("cuerpo con {CANARY}"),
+        })
+    };
+    let r = rig(
+        vec![
+            calls_batch(vec![("send_mail", args("a")), ("send_mail", args("b"))]),
+            text("listo"),
+        ],
+        true,
+    );
+    let reply = r.planned("mandá").await.unwrap();
+    assert_eq!(reply.plan.len(), 1);
+    // Ni en la respuesta ni en el plan guardado aparece el dato crudo del borrador.
+    let visible = format!("{reply:?}");
+    assert!(!visible.contains(CANARY), "{visible}");
+    assert!(!visible.contains("x.org"), "{visible}");
+    assert!(!visible.contains("Cuerpo"), "{visible}");
+}
+
+/// Una habilidad de efecto cuyo resumen es larguísimo y multibyte.
+struct LongSummarySkill;
+
+impl Skill for LongSummarySkill {
+    fn domain(&self) -> &'static str {
+        DOMAIN_MAIL
+    }
+
+    fn permission(&self) -> &'static str {
+        PERMISSION_EMAIL
+    }
+
+    fn tools(&self) -> Vec<ToolDef> {
+        vec![tool("send_mail")]
+    }
+
+    fn call<'a>(
+        &'a self,
+        _name: &'a str,
+        _args: &'a Value,
+        ctx: &'a SkillCtx,
+    ) -> BoxFuture<'a, Result<ToolOutcome, Error>> {
+        let action = PendingAction {
+            id: uuid::Uuid::new_v4().to_string(),
+            conversation_id: ctx.conversation_id.clone(),
+            kind: "send_mail".into(),
+            summary: "á".repeat(1000),
+            to: String::new(),
+            subject: String::new(),
+            body_preview: String::new(),
+        };
+        let execute: SendAction = Box::new(|| Box::pin(async { Ok(None) }));
+        Box::pin(async move { Ok(ToolOutcome::Pending { action, execute }) })
+    }
+
+    fn probe(&self) -> BoxFuture<'_, bool> {
+        Box::pin(async { true })
+    }
+}
+
+fn long_summary_service(turns: Vec<Result<ModelTurn, BackendError>>) -> (AssistantService, String) {
+    let mail = Arc::new(MailChat {
+        skills: SkillRegistry::new(vec![Arc::new(LongSummarySkill) as Arc<dyn Skill>]),
+        permission: FakePerm::new(true),
+        ..MailChat::default()
+    });
+    let service = build(ToolBackend::new(turns), mail, false);
+    let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+    (service, conversation)
+}
+
+#[tokio::test]
+async fn el_resumen_de_cada_paso_del_plan_se_recorta_en_borde_de_caracter() {
+    use vasak_assistant_protocol::MAX_PLAN_STEP_SUMMARY_BYTES;
+    let (service, conversation) = long_summary_service(vec![
+        calls_batch(vec![("send_mail", json!({})), ("send_mail", json!({}))]),
+        text("listo"),
+    ]);
+    let reply = service
+        .planned_turn_with(OWNER, &conversation, "mandá", true)
+        .await
+        .unwrap();
+    assert_eq!(reply.plan.len(), 1, "{reply:?}");
+    for step in &reply.plan[0].steps {
+        assert!(step.summary.len() <= MAX_PLAN_STEP_SUMMARY_BYTES);
+        assert!(!step.summary.is_empty());
+        // «á» ocupa 2 bytes: el tope es par y no parte ningún carácter.
+        assert!(step.summary.chars().all(|c| c == 'á'));
+    }
+}
+
+#[tokio::test]
+async fn el_plan_se_acota_a_la_cantidad_maxima_de_pasos() {
+    use vasak_assistant_protocol::MAX_PLAN_STEPS;
+    let batch = (0..MAX_PLAN_STEPS)
+        .map(|i| ("send_mail", send_args_to(&format!("p{i}@x.org"))))
+        .collect();
+    let r = rig(vec![calls_batch(batch), text("listo")], true);
+    let reply = r.planned("mandá a todos").await.unwrap();
+    assert_eq!(reply.plan.len(), 1, "{reply:?}");
+    assert_eq!(reply.plan[0].steps.len(), MAX_PLAN_STEPS);
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn pasarse_del_presupuesto_de_llamadas_en_dry_run_no_ejecuta_ni_registra_nada() {
+    use vasak_assistant_protocol::MAX_PLAN_STEPS;
+    let batch = (0..=MAX_PLAN_STEPS)
+        .map(|i| ("send_mail", send_args_to(&format!("p{i}@x.org"))))
+        .collect();
+    let r = rig(vec![calls_batch(batch)], true);
+    let reply = r.planned("mandá a todos").await.unwrap();
+    assert!(
+        reply.plan.is_empty() && reply.pending.is_empty(),
+        "{reply:?}"
+    );
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+}
+
+#[tokio::test]
+async fn un_dry_run_con_plan_no_deja_el_intercambio_en_el_historial() {
+    let r = Rig::two_step_rig(vec![]);
+    assert!(r.history().is_empty());
+    let reply = r.planned("mandales un correo").await.unwrap();
+    assert_eq!(reply.plan.len(), 1);
+    // Ni el pedido ni el texto del plan quedan para un turno posterior.
+    assert!(r.history().is_empty(), "{:?}", r.history());
+}
+
+#[tokio::test]
+async fn cancelar_el_plan_lo_descarta_sin_ejecutar_nada() {
+    let r = Rig::two_step_rig(vec![]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    r.service.cancel_plan_as(OWNER, &plan_id).unwrap();
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    assert!(matches!(
+        r.service.confirm_plan_as(OWNER, &plan_id, true).await,
+        Err(Error::NotFound(_))
+    ));
+    assert!(matches!(
+        r.service.cancel_plan_as(OWNER, &plan_id),
+        Err(Error::NotFound(_))
+    ));
+}
+
+#[tokio::test]
+async fn cerrar_la_conversacion_descarta_su_plan() {
+    let r = Rig::two_step_rig(vec![]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    r.service
+        .delete_conversation_as(OWNER, &r.conversation)
+        .await
+        .unwrap();
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+    let confirm = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn un_plan_de_otra_conexion_no_se_confirma_ni_se_cancela() {
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    let confirm = r.service.confirm_plan_as(":1.99", &plan_id, true).await;
+    assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
+    assert!(matches!(
+        r.service.cancel_plan_as(":1.99", &plan_id),
+        Err(Error::NotFound(_))
+    ));
+    // El intento ajeno no lo consumió: el dueño todavía lo confirma.
+    let ok = r
+        .service
+        .confirm_plan_as(OWNER, &plan_id, true)
+        .await
+        .unwrap();
+    assert_eq!(ok.pending.len(), 1);
+}
+
+/// Envejece un plan, como si hubiera pasado `by` desde que se creó.
+fn age_plan(mail: &MailChat, id: &str, by: Duration) {
+    let mut plans = mail.plans.lock();
+    let entry = plans.by_id.get_mut(id).expect("el plan existe");
+    entry.created = Instant::now().checked_sub(by).unwrap();
+}
+
+#[tokio::test]
+async fn un_plan_vencido_no_se_confirma() {
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    age_plan(
+        &r.service.mail,
+        &plan_id,
+        PENDING_TTL + Duration::from_secs(1),
+    );
+    let confirm = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn un_plan_justo_dentro_del_vencimiento_todavia_se_confirma() {
+    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
+    age_plan(
+        &r.service.mail,
+        &plan_id,
+        PENDING_TTL - Duration::from_secs(5),
+    );
+    let reply = r
+        .service
+        .confirm_plan_as(OWNER, &plan_id, true)
+        .await
+        .unwrap();
+    assert_eq!(reply.pending.len(), 1);
+}
+
+#[tokio::test]
+async fn un_turno_nuevo_reemplaza_el_plan_anterior_de_la_conversacion() {
+    let r = rig(
+        vec![
+            calls_batch(vec![("send_mail", send_args()), ("send_mail", send_args())]),
+            text("listo"),
+            calls_batch(vec![("send_mail", send_args()), ("send_mail", send_args())]),
+            text("listo otra vez"),
+        ],
+        true,
+    );
+    let first = r.planned("uno").await.unwrap().plan[0].id.clone();
+    let second = r.planned("dos").await.unwrap().plan[0].id.clone();
+    assert_ne!(first, second);
+    assert!(matches!(
+        r.service.cancel_plan_as(OWNER, &first),
+        Err(Error::NotFound(_))
+    ));
+    r.service.cancel_plan_as(OWNER, &second).unwrap();
+}
+
+#[tokio::test]
+async fn un_llamador_confinado_en_dry_run_chatea_sin_habilidades() {
+    let r = rig(vec![call("send_mail", send_args())], true);
+    let reply = r
+        .service
+        .planned_turn_with(OWNER, &r.conversation, "mandá", false)
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "texto plano");
+    assert!(reply.plan.is_empty() && reply.pending.is_empty());
+    assert_eq!(r.skill.calls_named("send_mail"), 0);
+}
