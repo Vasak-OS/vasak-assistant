@@ -714,6 +714,15 @@ pub trait Assistant {
     /// del registro antes de ejecutarse, así un envío no se repite.
     fn confirm_action(&self, action_id: &str) -> Result<String, Error>;
 
+    /// Como [`Self::confirm_action`], pero para encadenar los pasos de un plan:
+    /// confirma la acción por su `id`, la ejecuta y, si era un paso de un plan de
+    /// varios pasos, devuelve el paso siguiente como una nueva acción pendiente en
+    /// `pending` (vacío cuando el plan terminó), para que la persona lo apruebe
+    /// aparte. Ejecuta **un solo** efecto por llamada: confirmar un paso nunca
+    /// autoriza los que siguen. Sirve igual para una acción suelta (vuelve sin
+    /// acción). `NotFound` con las mismas condiciones que [`Self::confirm_action`].
+    fn confirm_action_planned(&self, action_id: &str) -> Result<ChatReply, Error>;
+
     /// Descarta una acción propuesta por su `id` sin ejecutarla. `NotFound` con
     /// las mismas condiciones que [`Self::confirm_action`].
     fn cancel_action(&self, action_id: &str) -> Result<(), Error>;

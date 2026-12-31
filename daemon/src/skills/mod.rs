@@ -257,6 +257,13 @@ pub struct PendingEntry {
     /// qué pasó: un movimiento no se anuncia como un correo encolado.
     pub kind: String,
     pub execute: SendAction,
+    /// Los pasos del plan que vienen **después** de esta acción, en orden, cada uno
+    /// con su acción a confirmar y su ejecución. Vacío para una acción suelta (la que
+    /// no viene de un plan de varios pasos). Al confirmar esta acción se ejecuta su
+    /// efecto y, si quedan pasos, el primero de `rest` se registra como la próxima
+    /// acción pendiente para que la persona lo apruebe aparte: confirmar nunca
+    /// ejecuta más de un efecto, y la vista previa no autorizó ninguno.
+    pub rest: Vec<(PendingAction, SendAction)>,
     created: Instant,
 }
 
@@ -285,6 +292,7 @@ impl PendingActions {
         conversation_id: &str,
         action: PendingAction,
         execute: SendAction,
+        rest: Vec<(PendingAction, SendAction)>,
     ) {
         self.purge_expired();
         self.by_id
@@ -297,6 +305,7 @@ impl PendingActions {
                 conversation_id: conversation_id.to_owned(),
                 kind,
                 execute,
+                rest,
                 created: Instant::now(),
             },
         );
@@ -326,19 +335,19 @@ impl PendingActions {
 }
 
 /// Un plan previsualizado guardado en el servicio: quién lo propuso, en qué
-/// conversación y el mensaje que lo originó, para volver a correr el turno —esta
-/// vez ejecutando de verdad— cuando la persona lo confirma. **No guarda las
-/// acciones del dry-run**: confirmarlo vuelve a planear con las habilidades, así
-/// cada paso con efecto se arma con los datos reales del momento (y un paso que
-/// dependía de otro ve su resultado, no un marcador). El plan vence igual que una
+/// conversación y **sus pasos con efecto ya preparados** —cada uno con su acción a
+/// confirmar y su ejecución—, en orden. Confirmar el plan registra el primer paso
+/// como acción pendiente (no ejecuta nada) y adjunta el resto a esa pendiente, así
+/// la ejecución avanza paso a paso por el flujo de aprobación de siempre: un efecto
+/// por confirmación, nunca una autorización en bloque. El plan vence igual que una
 /// acción, a los [`PENDING_TTL`].
 pub struct PlanEntry {
     pub owner: String,
     pub conversation_id: String,
-    /// El mensaje de la persona que originó el plan, para volver a correr el turno
-    /// al confirmar. Se queda en el servicio; no viaja a ningún lado hasta que el
-    /// re-corrido se lo da al modelo local, igual que cualquier turno.
-    pub content: String,
+    /// Los pasos con efecto, en orden, cada uno con su acción y su ejecución. Se
+    /// quedan en el servicio; el efecto de cada uno ocurre recién al confirmar su
+    /// propia acción pendiente, nunca al confirmar el plan.
+    pub steps: Vec<(PendingAction, SendAction)>,
     created: Instant,
 }
 
@@ -362,7 +371,13 @@ impl PendingPlans {
 
     /// Guarda un plan, reemplazando el que hubiera en la misma conversación del
     /// mismo dueño (un turno nuevo deja uno solo). De paso descarta los vencidos.
-    pub fn insert(&mut self, id: &str, owner: &str, conversation_id: &str, content: &str) {
+    pub fn insert(
+        &mut self,
+        id: &str,
+        owner: &str,
+        conversation_id: &str,
+        steps: Vec<(PendingAction, SendAction)>,
+    ) {
         self.purge_expired();
         self.by_id
             .retain(|_, entry| !(entry.owner == owner && entry.conversation_id == conversation_id));
@@ -371,7 +386,7 @@ impl PendingPlans {
             PlanEntry {
                 owner: owner.to_owned(),
                 conversation_id: conversation_id.to_owned(),
-                content: content.to_owned(),
+                steps,
                 created: Instant::now(),
             },
         );
