@@ -515,6 +515,101 @@ async fn un_turno_sin_datos_de_correo_conserva_su_historial_normal() {
         .all(|m| !m.content.contains("asunto")));
 }
 
+/// Un servicio con SÓLO la habilidad de ayuda real (corpus en memoria) y el
+/// modelo guionado; devuelve el servicio, el respaldo y la conversación.
+fn ayuda_rig(
+    turns: Vec<Result<ModelTurn, BackendError>>,
+) -> (AssistantService, Arc<ToolBackend>, String) {
+    let corpus = crate::skills::help::HelpCorpus::from_docs(vec![crate::skills::help::HelpDoc {
+        title: "Cambiar la resolución".into(),
+        source: "https://vasak.example/docs/pantalla".into(),
+        body: "Abrí Ajustes y elegí Pantalla.\nAhí cambiás la resolución del monitor.".into(),
+    }]);
+    let backend = ToolBackend::new(turns);
+    let mail = Arc::new(MailChat {
+        skills: SkillRegistry::new(vec![Arc::new(crate::skills::help::HelpSkill::new(Arc::new(
+            corpus,
+        ))) as Arc<dyn Skill>]),
+        permission: FakePerm::new(true),
+        pending: Mutex::new(PendingActions::default()),
+        share_mail_with_remote: false,
+        share_calendar_with_remote: false,
+        share_contacts_with_remote: false,
+        share_files_with_remote: false,
+        share_logs_with_remote: false,
+        share_status_with_remote: false,
+        share_diagnostics_with_remote: false,
+    });
+    let service = build(backend.clone(), mail, false);
+    let conversation = service.conversations.lock().create(OWNER, false).unwrap();
+    (service, backend, conversation)
+}
+
+#[tokio::test]
+async fn un_turno_de_solo_ayuda_conserva_pregunta_y_respuesta_en_el_historial() {
+    let (service, _backend, conv) = ayuda_rig(vec![
+        call("search_help", json!({"query": "resolución pantalla"})),
+        text("La opción está en Ajustes › Pantalla"),
+    ]);
+    let reply = service
+        .chat_turn_with(OWNER, &conv, "¿cómo cambio la resolución?", true)
+        .await
+        .unwrap();
+    assert_eq!(reply.text, "La opción está en Ajustes › Pantalla");
+
+    // La ayuda es documentación pública: el intercambio queda para el seguimiento.
+    let history = service.conversations.lock().history(OWNER, &conv).unwrap();
+    assert_eq!(history.len(), 2, "{history:?}");
+    assert_eq!(history[0].role, Role::User);
+    assert_eq!(history[0].content, "¿cómo cambio la resolución?");
+    assert_eq!(history[1].role, Role::Assistant);
+    assert_eq!(history[1].content, "La opción está en Ajustes › Pantalla");
+}
+
+#[tokio::test]
+async fn un_turno_de_ayuda_sigue_enmarcando_el_resultado_como_dato_no_confiable() {
+    let (service, backend, conv) = ayuda_rig(vec![
+        call("search_help", json!({"query": "resolución pantalla"})),
+        text("ok"),
+    ]);
+    service
+        .chat_turn_with(OWNER, &conv, "¿cómo cambio la resolución?", true)
+        .await
+        .unwrap();
+    let threads = backend.threads.lock();
+    let contents = tool_contents(&threads[1]);
+    assert_eq!(contents.len(), 1);
+    assert!(contents[0].contains("resolución"), "{}", contents[0]);
+    assert!(
+        contents[0].starts_with(TOOL_DATA_OPEN_PREFIX),
+        "{}",
+        contents[0]
+    );
+    assert!(
+        contents[0]
+            .rsplit('\n')
+            .next()
+            .unwrap()
+            .starts_with(TOOL_DATA_CLOSE_PREFIX),
+        "el cierre debe ir al final: {}",
+        contents[0]
+    );
+}
+
+#[tokio::test]
+async fn un_turno_con_datos_personales_sigue_sin_dejar_nada_en_el_historial_junto_a_la_ayuda() {
+    // Guarda de privacidad: la ayuda no relaja la supresión de correo.
+    let r = rig(
+        vec![
+            call("search_mail", json!({"account_id": "a1"})),
+            text("Tenés un correo: Hola"),
+        ],
+        true,
+    );
+    assert_eq!(r.turn("buscá").await.unwrap().text, "Tenés un correo: Hola");
+    assert!(r.history().is_empty(), "{:?}", r.history());
+}
+
 #[tokio::test]
 async fn una_accion_pendiente_tras_leer_correo_no_deja_su_resumen_en_el_historial() {
     let r = rig(
