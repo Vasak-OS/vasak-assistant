@@ -263,6 +263,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         share_status_with_remote: settings.share_status_with_remote,
         share_diagnostics_with_remote: settings.share_diagnostics_with_remote,
     });
+    // Los atajos instantáneos le hablan al escritorio (`org.vasak.os.Desktop`) por
+    // su propia conexión al bus de **sesión**. El emparejado de frases funciona
+    // siempre; ejecutar un atajo depende de que el escritorio esté en el bus (si
+    // no, se le informa parejo a la persona). Las frases de fábrica se pueden
+    // extender con `shortcuts.json` de la carpeta de estado, nunca las acciones.
+    let shortcuts = skills::shortcuts::Shortcuts::new(
+        Arc::new(skills::shortcuts::ZbusDesktop::new(
+            Connection::session().await?,
+        )),
+        skills::shortcuts::load_extra_phrases(),
+    );
     let service = AssistantService {
         backend,
         conversations: conversations.clone(),
@@ -271,6 +282,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         memory,
         labels: Arc::new(service::BusLabels),
         mail,
+        shortcuts,
     };
 
     // Se sirve el objeto sobre la conexión que ya se usa como cliente del

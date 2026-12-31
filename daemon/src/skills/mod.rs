@@ -35,6 +35,7 @@ pub mod files;
 pub mod help;
 pub mod logs;
 pub mod mail;
+pub mod shortcuts;
 pub mod system;
 pub mod web;
 

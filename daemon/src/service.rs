@@ -38,6 +38,7 @@ use crate::conversations::Conversations;
 use crate::keyring::{ApiKey, SecretSource};
 use crate::logging::Call;
 use crate::memory::Memory;
+use crate::skills::shortcuts::{ShortcutOutcome, Shortcuts};
 use crate::skills::{MailChat, SkillCtx, ToolOutcome};
 
 pub struct AssistantService {
@@ -54,6 +55,11 @@ pub struct AssistantService {
     /// Las habilidades (correo, por ahora), el permiso que las gatea y las
     /// acciones pendientes de confirmación. Por omisión, sin habilidades.
     pub mail: Arc<MailChat>,
+    /// Los atajos instantáneos: comandos deterministas que se resuelven por
+    /// patrón **antes** del modelo y se ejecutan por D-Bus del escritorio, sin
+    /// que el texto toque el modelo ni el broker. Por omisión, con el escritorio
+    /// no disponible (el emparejado funciona; ejecutar da el aviso parejo).
+    pub shortcuts: Shortcuts,
 }
 
 /// La etiqueta de seguridad de quien llama. Un rasgo para que las pruebas
@@ -916,6 +922,17 @@ impl AssistantService {
             reply: None,
         };
 
+        // Atajos instantáneos: antes del modelo. Sólo para un llamador no
+        // confinado (como las habilidades): por esta vía un confinado no maneja el
+        // escritorio. Un atajo que coincide se resuelve y se ejecuta local, sin que
+        // el texto toque el modelo ni el broker; uno que no coincide sigue de largo
+        // al flujo normal de abajo.
+        if use_skills {
+            if let Some(outcome) = self.shortcuts.resolve(content, conversation_id).await {
+                return Ok(self.finish_shortcut(outcome, &mut turn, owner, conversation_id));
+            }
+        }
+
         // El soporte de herramientas del modelo **efectivo** (no sólo del
         // backend): un modelo local sin capacidad `tools` chatea en texto plano.
         let supports_tools = use_skills
@@ -1087,6 +1104,50 @@ impl AssistantService {
         Ok(safe_reply(&mut turn, TOO_MANY_STEPS))
     }
 
+    /// Convierte el resultado de un atajo en la respuesta del turno. Una acción
+    /// directa ya se ejecutó: su texto va al historial. Una que pide confirmación
+    /// se registra como pendiente —bajo el candado de las conversaciones, el mismo
+    /// orden que el borrado, igual que una herramienta— para que la persona la
+    /// confirme; si la conversación se cerró en el ínterin, no se registra y la
+    /// respuesta va sin acción. El texto de un atajo es nuestro (nunca datos de la
+    /// persona), así que entra al historial reutilizable como cualquier respuesta.
+    fn finish_shortcut(
+        &self,
+        outcome: ShortcutOutcome,
+        turn: &mut Turn,
+        owner: &str,
+        conversation_id: &str,
+    ) -> ChatReply {
+        match outcome {
+            ShortcutOutcome::Done(text) => {
+                turn.reply = Some(text.clone());
+                ChatReply {
+                    text,
+                    pending: Vec::new(),
+                }
+            }
+            ShortcutOutcome::Pending { action, execute } => {
+                let text = action.summary.clone();
+                turn.reply = Some(text.clone());
+                let conversations = self.conversations.lock();
+                if !conversations.contains(owner, conversation_id) {
+                    drop(conversations);
+                    return ChatReply {
+                        text,
+                        pending: Vec::new(),
+                    };
+                }
+                let pending = vec![action.clone()];
+                self.mail
+                    .pending
+                    .lock()
+                    .insert(owner, conversation_id, action, execute);
+                drop(conversations);
+                ChatReply { text, pending }
+            }
+        }
+    }
+
     /// Ejecuta una llamada a herramienta: busca la habilidad, comprueba el
     /// permiso y la corre. Un fallo de la herramienta vuelve como resultado para
     /// el modelo, no rompe el turno.
@@ -1198,6 +1259,7 @@ impl AssistantService {
             "create_event" => CREATED_EVENT.to_owned(),
             "create_task" => CREATED_TASK.to_owned(),
             "create_contact" => CREATED_CONTACT.to_owned(),
+            "clear_screen_time" => CLEARED_SCREEN_TIME.to_owned(),
             "report_problem" => match detail {
                 Some(location) => format!("{REPORT_SAVED} {location}"),
                 None => REPORT_SAVED.to_owned(),
@@ -1574,6 +1636,9 @@ const MOVED_FILE: &str = "Archivo movido";
 const CREATED_EVENT: &str = "Evento creado";
 const CREATED_TASK: &str = "Tarea creada";
 const CREATED_CONTACT: &str = "Contacto creado";
+/// El cierre del atajo `clear_screen_time` al confirmarlo: el borrado del
+/// historial de tiempo de pantalla ya ocurrió cuando el escritorio contestó.
+const CLEARED_SCREEN_TIME: &str = "Borré el historial de tiempo de pantalla.";
 /// El prefijo del mensaje de cierre del reporte: se completa con la ruta donde
 /// quedó guardado (p. ej. «Reporte guardado en /…/reports/…md»).
 const REPORT_SAVED: &str = "Reporte guardado en";
@@ -2102,6 +2167,7 @@ mod tests {
     fn service(backend: impl ModelBackend + 'static, remote_allowed: bool) -> AssistantService {
         AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(backend),
             conversations: Arc::new(Mutex::new(Conversations::default())),
             remote_allowed,
@@ -2239,6 +2305,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::replying("respuesta"));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -2282,6 +2349,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::failing(BackendError::Failed("se cayó".into())));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -2353,6 +2421,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::replying("x"));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -2528,6 +2597,7 @@ mod tests {
         let backend = Arc::new(FakeBackend::replying("respuesta"));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -2711,6 +2781,7 @@ mod tests {
         let keys = FixedKey::new(None);
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             secrets: keys.clone(),
             labels: crate::test_support::FixedLabel::none(),
             ..service(FakeBackend::replying(""), false)
@@ -2948,6 +3019,7 @@ mod memory_tests {
             );
             let service = AssistantService {
                 mail: Default::default(),
+                shortcuts: Default::default(),
                 backend: backend.clone(),
                 conversations: Arc::default(),
                 remote_allowed: false,
@@ -3097,6 +3169,7 @@ mod memory_tests {
             Memory::new(Some(world.tmp.memory_dir()), world.keys.clone()).with_remote_blocked(true);
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: true,
@@ -3335,6 +3408,7 @@ mod gate_tests {
         let memory = Arc::new(Memory::new(Some(tmp.memory_dir()), keys.clone()));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -3610,6 +3684,7 @@ mod gate_tests {
         memory.set_enabled(true).await.unwrap();
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(crate::backend::Limited::new(Arc::new(ollama))),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -3786,6 +3861,7 @@ mod effective_model_tests {
             .unwrap();
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend,
             conversations: Arc::default(),
             remote_allowed: true,
@@ -4417,6 +4493,7 @@ mod no_sender_tests {
         let conversations = Arc::new(parking_lot::Mutex::new(Conversations::default()));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: conversations.clone(),
             remote_allowed: false,
@@ -4610,6 +4687,7 @@ mod no_sender_tests {
         let keys = FixedKey::new(None);
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(FakeBackend::replying("hola")),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -4657,6 +4735,7 @@ mod delete_conversation_tests {
         memory.set_enabled(true).await.unwrap();
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(FakeBackend::replying("hola")),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -4969,6 +5048,7 @@ mod log_tests {
         let backend = Arc::new(backend);
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: backend.clone(),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -5411,6 +5491,7 @@ mod privacy_tests {
         seeded(&memory).await;
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(Limited::new(Arc::new(OllamaBackend::new(
                 client(),
                 local_selection("ollama", &server.url(""), None),
@@ -5478,6 +5559,7 @@ mod privacy_tests {
         seeded(&memory).await;
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             // El backend real de OpenAI toma la clave por el rasgo angosto del
             // broker; el `keys` del servicio es el llavero del demonio (memoria y
             // SetProviderKey). En producción la clave va por el IPC; acá se la da
@@ -5515,6 +5597,7 @@ mod privacy_tests {
         let memory = Arc::new(Memory::new(Some(tmp.memory_dir()), keys.clone()));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(crate::test_support::FakeBackend::replying(
                 "respuestacanariaqzx",
             )),
@@ -5563,6 +5646,7 @@ mod owner_chat_limit_tests {
     fn service(backend: Arc<dyn ModelBackend>) -> Arc<AssistantService> {
         Arc::new(AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend,
             conversations: Arc::default(),
             remote_allowed: false,
@@ -5742,6 +5826,7 @@ mod owner_chat_limit_tests {
         memory.set_enabled(true).await.unwrap();
         let service = Arc::new(AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(Limited::new(backend.clone())),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -5782,6 +5867,7 @@ mod owner_chat_limit_tests {
         let backend = Arc::new(fake);
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(Limited::new(backend.clone())),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -5968,6 +6054,7 @@ mod turn_epoch_tests {
         memory.set_enabled(true).await.unwrap();
         let service = Arc::new(AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend,
             conversations: Arc::default(),
             remote_allowed: false,
@@ -6339,6 +6426,7 @@ mod provider_tests {
         let memory = Arc::new(Memory::new(Some(state.memory_dir()), keys.clone()));
         let service = AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend,
             conversations: Arc::default(),
             remote_allowed: false,
@@ -6370,6 +6458,7 @@ mod provider_tests {
     fn bare_service() -> AssistantService {
         AssistantService {
             mail: Default::default(),
+            shortcuts: Default::default(),
             backend: Arc::new(FakeBackend::replying("hola")),
             conversations: Arc::default(),
             remote_allowed: false,
@@ -7127,6 +7216,7 @@ mod diagnostics_tests {
             secrets: FixedKey::new(None),
             memory: memory_off(),
             labels: FixedLabel::none(),
+            shortcuts: Default::default(),
         }
     }
 

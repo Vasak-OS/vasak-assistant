@@ -321,6 +321,7 @@ fn build(backend: Arc<ToolBackend>, mail: Arc<MailChat>, share: bool) -> Assista
         memory: Arc::new(Memory::new(None, FixedKey::new(None)).with_share_with_remote(share)),
         labels: FixedLabel::none(),
         mail,
+        shortcuts: Default::default(),
     }
 }
 
