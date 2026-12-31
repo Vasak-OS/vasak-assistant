@@ -17,6 +17,7 @@
 //! `UnavailableDesktop` falla cerrado.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use parking_lot::Mutex;
@@ -404,4 +405,108 @@ async fn la_capa_por_omision_empareja_pero_avisa_que_no_pudo_ejecutar() {
     assert!(
         matches!(outcome, ShortcutOutcome::Done(text) if text == "No pude ejecutar ese atajo ahora.")
     );
+}
+
+// ── state_dir_from ──────────────────────────────────────────────────────────────
+
+#[test]
+fn state_directory_absoluto_se_usa_tal_cual() {
+    let dir = state_dir_from(
+        Some("/var/lib/lince".into()),
+        Some(PathBuf::from("/home/ana/.local/state")),
+    );
+    assert_eq!(dir, Some(PathBuf::from("/var/lib/lince")));
+}
+
+#[test]
+fn sin_state_directory_o_vacio_se_usa_la_base_xdg_con_la_subcarpeta() {
+    let xdg = PathBuf::from("/home/ana/.local/state");
+    let esperado = Some(xdg.join("vasak-assistant"));
+    assert_eq!(state_dir_from(None, Some(xdg.clone())), esperado);
+    assert_eq!(state_dir_from(Some("".into()), Some(xdg)), esperado);
+}
+
+#[test]
+fn una_base_relativa_se_descarta() {
+    assert_eq!(state_dir_from(Some("relativo/estado".into()), None), None);
+    assert_eq!(
+        state_dir_from(None, Some(PathBuf::from("relativo/state"))),
+        None
+    );
+    // Un STATE_DIRECTORY relativo no cae a la base XDG: se descarta.
+    assert_eq!(
+        state_dir_from(
+            Some("relativo".into()),
+            Some(PathBuf::from("/home/ana/.local/state"))
+        ),
+        None
+    );
+}
+
+#[test]
+fn sin_state_directory_ni_xdg_no_hay_carpeta() {
+    assert_eq!(state_dir_from(None, None), None);
+    assert_eq!(state_dir_from(Some("".into()), None), None);
+}
+
+// ── extra_phrases_from ──────────────────────────────────────────────────────────
+
+/// Un directorio temporal que se borra al soltarlo (`tempfile` no es dependencia
+/// del crate: se arma a mano, como en las pruebas de diagnóstico).
+struct TempDir(PathBuf);
+
+impl TempDir {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!("vasak-shortcuts-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, contents: &str) -> PathBuf {
+        let path = self.0.join("shortcuts.json");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn un_json_valido_de_frases_extra_se_parsea() {
+    let dir = TempDir::new();
+    let path = dir.file(r#"{"open_menu":["mostrá el inicio","open menu"]}"#);
+    let extra = extra_phrases_from(&path);
+    assert_eq!(extra.len(), 1);
+    assert_eq!(
+        extra["open_menu"],
+        vec!["mostrá el inicio".to_owned(), "open menu".to_owned()]
+    );
+    // Lo leído, pasado a `Shortcuts::new`, agrega la frase.
+    let s = Shortcuts::new(FakeDesktop::ok(), extra);
+    assert_eq!(key_of(&s, "Open menu"), Some("open_menu"));
+}
+
+#[test]
+fn un_archivo_de_frases_inexistente_da_un_mapa_vacio() {
+    let dir = TempDir::new();
+    assert!(extra_phrases_from(&dir.0.join("no-existe.json")).is_empty());
+}
+
+#[test]
+fn un_json_invalido_o_de_otra_forma_da_un_mapa_vacio() {
+    let dir = TempDir::new();
+    assert!(extra_phrases_from(&dir.file("{no es json")).is_empty());
+    assert!(extra_phrases_from(&dir.file(r#"{"open_menu":"no es lista"}"#)).is_empty());
+    assert!(extra_phrases_from(&dir.file(r#"["x"]"#)).is_empty());
+}
+
+#[test]
+fn una_ruta_ilegible_que_no_es_not_found_da_un_mapa_vacio() {
+    // Un directorio en lugar de un archivo: la lectura falla con otro error.
+    let dir = TempDir::new();
+    assert!(extra_phrases_from(&dir.0).is_empty());
 }
