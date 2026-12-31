@@ -887,7 +887,7 @@ async fn confirmar_un_movimiento_informa_que_el_archivo_se_movio() {
         .mail
         .pending
         .lock()
-        .insert(OWNER, &r.conversation, action, execute);
+        .insert(OWNER, &r.conversation, action, execute, Vec::new());
     let result = r.service.confirm_pending(OWNER, "mover-1").await.unwrap();
     assert_eq!(result, "Archivo movido");
     assert_eq!(moved.load(Ordering::SeqCst), 1);
@@ -922,7 +922,7 @@ async fn confirmar_la_creacion_de_un_evento_una_tarea_o_un_contacto_lo_informa()
             .mail
             .pending
             .lock()
-            .insert(OWNER, &r.conversation, action, execute);
+            .insert(OWNER, &r.conversation, action, execute, Vec::new());
         let result = r
             .service
             .confirm_pending(OWNER, &format!("{kind}-1"))
@@ -1500,9 +1500,9 @@ async fn un_draft_que_llega_cuando_la_conversacion_ya_se_cerro_no_se_registra() 
 #[test]
 fn remove_conversation_saca_solo_los_drafts_de_esa_conversacion_y_dueno() {
     let mut pending = PendingActions::default();
-    pending.insert("a", "c1", action("1"), noop());
-    pending.insert("a", "c2", action("2"), noop());
-    pending.insert("b", "c1", action("3"), noop());
+    pending.insert("a", "c1", action("1"), noop(), Vec::new());
+    pending.insert("a", "c2", action("2"), noop(), Vec::new());
+    pending.insert("b", "c1", action("3"), noop(), Vec::new());
     pending.remove_conversation("a", "c1");
     assert!(pending.take("1", "a").is_err());
     assert!(pending.take("2", "a").is_ok());
@@ -1643,10 +1643,10 @@ fn noop() -> SendAction {
 #[test]
 fn el_registro_reemplaza_por_conversacion_del_mismo_dueno_y_no_toca_las_ajenas() {
     let mut pending = PendingActions::default();
-    pending.insert("a", "c1", action("1"), noop());
-    pending.insert("a", "c1", action("2"), noop());
-    pending.insert("b", "c1", action("3"), noop());
-    pending.insert("a", "c2", action("4"), noop());
+    pending.insert("a", "c1", action("1"), noop(), Vec::new());
+    pending.insert("a", "c1", action("2"), noop(), Vec::new());
+    pending.insert("b", "c1", action("3"), noop(), Vec::new());
+    pending.insert("a", "c2", action("4"), noop(), Vec::new());
     assert!(pending.take("1", "a").is_err(), "la primera se reemplazó");
     assert!(pending.take("2", "a").is_ok());
     assert!(
@@ -1659,11 +1659,11 @@ fn el_registro_reemplaza_por_conversacion_del_mismo_dueno_y_no_toca_las_ajenas()
 #[test]
 fn el_registro_descarta_las_vencidas_al_insertar() {
     let mut pending = PendingActions::default();
-    pending.insert("a", "c1", action("viejo"), noop());
+    pending.insert("a", "c1", action("viejo"), noop(), Vec::new());
     pending.by_id.get_mut("viejo").unwrap().created = Instant::now()
         .checked_sub(PENDING_TTL + Duration::from_secs(1))
         .unwrap();
-    pending.insert("a", "c2", action("nuevo"), noop());
+    pending.insert("a", "c2", action("nuevo"), noop(), Vec::new());
     assert!(!pending.by_id.contains_key("viejo"));
     assert!(pending.by_id.contains_key("nuevo"));
 }
@@ -1671,7 +1671,7 @@ fn el_registro_descarta_las_vencidas_al_insertar() {
 #[test]
 fn take_de_otro_dueno_no_la_saca_del_registro() {
     let mut pending = PendingActions::default();
-    pending.insert("a", "c", action("1"), noop());
+    pending.insert("a", "c", action("1"), noop(), Vec::new());
     assert!(pending.take("1", "b").is_err());
     let entry = pending.take("1", "a").unwrap();
     assert_eq!(entry.owner, "a");
@@ -4096,24 +4096,25 @@ impl Rig {
     }
 
     /// Un plan de dos pasos con efecto, listo para confirmar o descartar: el modelo
-    /// pide dos envíos en un turno y cierra con texto. Después, lo que haga falta
-    /// para el re-corrido al confirmar.
-    fn two_step_rig(rerun: Vec<Result<ModelTurn, BackendError>>) -> Rig {
-        let mut turns = vec![
-            calls_batch(vec![
-                ("send_mail", send_args_to("ana@x.org")),
-                ("send_mail", send_args_to("beto@x.org")),
-            ]),
-            text("listo"),
-        ];
-        turns.extend(rerun);
-        rig(turns, true)
+    /// pide dos envíos en un turno y cierra con texto. Confirmar el plan no vuelve a
+    /// llamar al modelo, así que no hacen falta más turnos.
+    fn two_step_rig() -> Rig {
+        rig(
+            vec![
+                calls_batch(vec![
+                    ("send_mail", send_args_to("ana@x.org")),
+                    ("send_mail", send_args_to("beto@x.org")),
+                ]),
+                text("listo"),
+            ],
+            true,
+        )
     }
 }
 
 #[tokio::test]
 async fn un_plan_de_dos_pasos_se_previsualiza_sin_ejecutar_ni_registrar_nada() {
-    let r = Rig::two_step_rig(vec![]);
+    let r = Rig::two_step_rig();
     let reply = r
         .planned("mandales un correo a Ana y a Beto")
         .await
@@ -4134,7 +4135,7 @@ async fn un_plan_de_dos_pasos_se_previsualiza_sin_ejecutar_ni_registrar_nada() {
 #[tokio::test]
 async fn confirmar_el_plan_no_ejecuta_por_adelantado_cada_paso_se_confirma_aparte() {
     // Invariante de #88: el plan es una vista previa, no una autorización.
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args_to("ana@x.org"))]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandales un correo").await.unwrap().plan[0]
         .id
         .clone();
@@ -4144,12 +4145,8 @@ async fn confirmar_el_plan_no_ejecuta_por_adelantado_cada_paso_se_confirma_apart
         "el dry-run no ejecuta"
     );
 
-    // Confirmar el plan re-corre el turno y vuelve con una acción REAL a confirmar.
-    let reply = r
-        .service
-        .confirm_plan_as(OWNER, &plan_id, true)
-        .await
-        .unwrap();
+    // Confirmar el plan registra su primer paso y vuelve con esa acción a confirmar.
+    let reply = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
     assert_eq!(reply.pending.len(), 1, "{reply:?}");
     let action = &reply.pending[0];
     assert_eq!(action.kind, "send_mail");
@@ -4168,13 +4165,10 @@ async fn confirmar_el_plan_no_ejecuta_por_adelantado_cada_paso_se_confirma_apart
 
 #[tokio::test]
 async fn confirmar_el_plan_dos_veces_no_arranca_dos_ejecuciones() {
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
-    r.service
-        .confirm_plan_as(OWNER, &plan_id, true)
-        .await
-        .unwrap();
-    let again = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    let again = r.service.confirm_plan_as(OWNER, &plan_id).await;
     assert!(matches!(again, Err(Error::NotFound(_))), "{again:?}");
 }
 
@@ -4364,6 +4358,31 @@ async fn el_plan_se_acota_a_la_cantidad_maxima_de_pasos() {
 }
 
 #[tokio::test]
+async fn juntar_el_maximo_de_pasos_y_pedir_uno_mas_no_muestra_un_plan_completo() {
+    use vasak_assistant_protocol::MAX_PLAN_STEPS;
+    // El modelo junta justo el tope de pasos y después pide uno más en vez de cerrar
+    // con texto: el plan de 12 no estaba completo, así que no se muestra como tal.
+    let batch = (0..MAX_PLAN_STEPS)
+        .map(|i| ("send_mail", send_args_to(&format!("p{i}@x.org"))))
+        .collect();
+    let r = rig(
+        vec![
+            calls_batch(batch),
+            calls_batch(vec![("send_mail", send_args_to("extra@x.org"))]),
+        ],
+        true,
+    );
+    let reply = r.planned("mandá a todos y uno más").await.unwrap();
+    assert!(
+        reply.plan.is_empty() && reply.pending.is_empty(),
+        "{reply:?}"
+    );
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+}
+
+#[tokio::test]
 async fn pasarse_del_presupuesto_de_llamadas_en_dry_run_no_ejecuta_ni_registra_nada() {
     use vasak_assistant_protocol::MAX_PLAN_STEPS;
     let batch = (0..=MAX_PLAN_STEPS)
@@ -4381,7 +4400,7 @@ async fn pasarse_del_presupuesto_de_llamadas_en_dry_run_no_ejecuta_ni_registra_n
 
 #[tokio::test]
 async fn un_dry_run_con_plan_no_deja_el_intercambio_en_el_historial() {
-    let r = Rig::two_step_rig(vec![]);
+    let r = Rig::two_step_rig();
     assert!(r.history().is_empty());
     let reply = r.planned("mandales un correo").await.unwrap();
     assert_eq!(reply.plan.len(), 1);
@@ -4391,12 +4410,12 @@ async fn un_dry_run_con_plan_no_deja_el_intercambio_en_el_historial() {
 
 #[tokio::test]
 async fn cancelar_el_plan_lo_descarta_sin_ejecutar_nada() {
-    let r = Rig::two_step_rig(vec![]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
     r.service.cancel_plan_as(OWNER, &plan_id).unwrap();
     assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
     assert!(matches!(
-        r.service.confirm_plan_as(OWNER, &plan_id, true).await,
+        r.service.confirm_plan_as(OWNER, &plan_id).await,
         Err(Error::NotFound(_))
     ));
     assert!(matches!(
@@ -4407,34 +4426,30 @@ async fn cancelar_el_plan_lo_descarta_sin_ejecutar_nada() {
 
 #[tokio::test]
 async fn cerrar_la_conversacion_descarta_su_plan() {
-    let r = Rig::two_step_rig(vec![]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
     r.service
         .delete_conversation_as(OWNER, &r.conversation)
         .await
         .unwrap();
     assert!(r.service.mail.plans.lock().by_id.is_empty());
-    let confirm = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    let confirm = r.service.confirm_plan_as(OWNER, &plan_id).await;
     assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
     assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn un_plan_de_otra_conexion_no_se_confirma_ni_se_cancela() {
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
-    let confirm = r.service.confirm_plan_as(":1.99", &plan_id, true).await;
+    let confirm = r.service.confirm_plan_as(":1.99", &plan_id).await;
     assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
     assert!(matches!(
         r.service.cancel_plan_as(":1.99", &plan_id),
         Err(Error::NotFound(_))
     ));
     // El intento ajeno no lo consumió: el dueño todavía lo confirma.
-    let ok = r
-        .service
-        .confirm_plan_as(OWNER, &plan_id, true)
-        .await
-        .unwrap();
+    let ok = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
     assert_eq!(ok.pending.len(), 1);
 }
 
@@ -4447,32 +4462,28 @@ fn age_plan(mail: &MailChat, id: &str, by: Duration) {
 
 #[tokio::test]
 async fn un_plan_vencido_no_se_confirma() {
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
     age_plan(
         &r.service.mail,
         &plan_id,
         PENDING_TTL + Duration::from_secs(1),
     );
-    let confirm = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
+    let confirm = r.service.confirm_plan_as(OWNER, &plan_id).await;
     assert!(matches!(confirm, Err(Error::NotFound(_))), "{confirm:?}");
     assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
 }
 
 #[tokio::test]
 async fn un_plan_justo_dentro_del_vencimiento_todavia_se_confirma() {
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
+    let r = Rig::two_step_rig();
     let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
     age_plan(
         &r.service.mail,
         &plan_id,
         PENDING_TTL - Duration::from_secs(5),
     );
-    let reply = r
-        .service
-        .confirm_plan_as(OWNER, &plan_id, true)
-        .await
-        .unwrap();
+    let reply = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
     assert_eq!(reply.pending.len(), 1);
 }
 
@@ -4638,7 +4649,7 @@ async fn el_resumen_nombra_destinatario_y_asunto_a_proposito_pero_nunca_el_cuerp
     assert_eq!(keys, ["kind", "summary"]);
 }
 
-// ── Dry-run: un turno agotado no es un plan completo, y Busy no pierde el plan ──
+// ── Dry-run: un turno agotado no es un plan completo ──
 
 /// Más llamadas en una sola respuesta que `MAX_TOOL_CALLS_PER_TURN` (12): la
 /// tanda entera se rechaza por presupuesto antes de ejecutar ninguna.
@@ -4691,29 +4702,202 @@ async fn un_turno_agotado_con_dos_pasos_juntados_no_devuelve_un_plan_truncado() 
     assert_exhausted_safely(&r, &reply);
 }
 
+// ── Dry-run: el plan se ejecuta paso a paso, un efecto por confirmación ────────
+
+/// Un plan de `n` pasos con efecto (`p0@x.org`, `p1@x.org`…), previsualizado y listo
+/// para confirmar. Confirmar el plan no llama al modelo: no hacen falta más turnos.
+async fn planned_n_steps(n: usize) -> (Rig, String) {
+    let batch = (0..n)
+        .map(|i| ("send_mail", send_args_to(&format!("p{i}@x.org"))))
+        .collect();
+    let r = rig(vec![calls_batch(batch), text("listo")], true);
+    let plan_id = r.planned("mandá a todos").await.unwrap().plan[0].id.clone();
+    assert_eq!(r.skill.sent.load(Ordering::SeqCst), 0);
+    (r, plan_id)
+}
+
+fn sent(r: &Rig) -> usize {
+    r.skill.sent.load(Ordering::SeqCst)
+}
+
 #[tokio::test]
-async fn un_plan_sigue_reintentable_si_la_admision_del_turno_da_busy() {
-    let r = Rig::two_step_rig(vec![call("send_mail", send_args())]);
-    let plan_id = r.planned("mandá").await.unwrap().plan[0].id.clone();
-    // Otro pedido deja la conversación ocupada: la admisión rechaza con Busy.
-    r.service
-        .conversations
-        .lock()
-        .begin_turn(OWNER, &r.conversation, "otro pedido")
-        .unwrap();
-    let busy = r.service.confirm_plan_as(OWNER, &plan_id, true).await;
-    assert!(matches!(busy, Err(Error::Busy(_))), "{busy:?}");
-    // El plan no se perdió: sigue registrado con su mismo id.
-    assert!(r.service.mail.plans.lock().by_id.contains_key(&plan_id));
-    // Con la conversación libre, el reintento arranca el turno (no da NotFound).
-    r.service
-        .conversations
-        .lock()
-        .finish_turn(&r.conversation, "otro pedido", None);
-    let ok = r
+async fn confirmar_el_plan_devuelve_el_primer_paso_sin_ejecutar_ningun_envio() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let reply = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    assert_eq!(reply.pending.len(), 1, "{reply:?}");
+    assert_eq!(reply.pending[0].to, "p0@x.org");
+    // El invariante: confirmar el plan no autoriza ni dispara ningún efecto.
+    assert_eq!(sent(&r), 0, "confirmar el plan no ejecuta nada");
+    // El plan salió del registro y el paso 1 quedó pendiente, con el 2 adjunto.
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+    let pending = r.service.mail.pending.lock();
+    assert_eq!(pending.by_id.len(), 1);
+    assert_eq!(pending.by_id[&reply.pending[0].id].rest.len(), 1);
+}
+
+#[tokio::test]
+async fn confirmar_un_paso_ejecuta_solo_ese_envio_y_asoma_el_siguiente_sin_ejecutarlo() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    let step1 = &first.pending[0];
+
+    let reply = r
         .service
-        .confirm_plan_as(OWNER, &plan_id, true)
+        .confirm_pending_planned(OWNER, &step1.id)
         .await
         .unwrap();
-    assert_eq!(ok.pending.len(), 1, "{ok:?}");
+    assert_eq!(sent(&r), 1, "exactamente un envío: el del paso 1");
+    assert_eq!(reply.pending.len(), 1, "{reply:?}");
+    assert_ne!(reply.pending[0].id, step1.id);
+    // El paso 2 se asoma como una acción pendiente propia, sin haberse ejecutado.
+    let pending = r.service.mail.pending.lock();
+    assert!(pending.by_id.contains_key(&reply.pending[0].id));
+    assert!(!pending.by_id.contains_key(&step1.id));
+}
+
+#[tokio::test]
+async fn el_paso_que_se_asoma_trae_los_datos_reales_de_ese_paso() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    assert_eq!(first.pending[0].to, "p0@x.org");
+    let reply = r
+        .service
+        .confirm_pending_planned(OWNER, &first.pending[0].id)
+        .await
+        .unwrap();
+    let step2 = &reply.pending[0];
+    assert_eq!(step2.kind, "send_mail");
+    assert_eq!(step2.to, "p1@x.org");
+    assert_eq!(step2.subject, "Hola");
+    assert_eq!(step2.body_preview, "Cuerpo");
+    assert_eq!(step2.conversation_id, r.conversation);
+}
+
+#[tokio::test]
+async fn un_plan_de_dos_pasos_se_ejecuta_completo_en_orden_y_deja_los_registros_vacios() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    let second = r
+        .service
+        .confirm_pending_planned(OWNER, &first.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 1);
+    assert_eq!(second.pending[0].to, "p1@x.org");
+    let last = r
+        .service
+        .confirm_pending_planned(OWNER, &second.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 2, "los dos efectos, uno por confirmación");
+    assert!(last.pending.is_empty(), "el plan terminó: {last:?}");
+    assert!(r.service.mail.plans.lock().by_id.is_empty());
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+}
+
+#[tokio::test]
+async fn un_plan_de_tres_pasos_avanza_de_a_uno_en_el_orden_del_plan() {
+    let (r, plan_id) = planned_n_steps(3).await;
+    let mut current = r
+        .service
+        .confirm_plan_as(OWNER, &plan_id)
+        .await
+        .unwrap()
+        .pending;
+    let mut seen = Vec::new();
+    for expected_sent in 1..=3 {
+        assert_eq!(current.len(), 1, "{current:?}");
+        seen.push(current[0].to.clone());
+        // Antes de confirmar, todavía no corrió este paso.
+        assert_eq!(sent(&r), expected_sent - 1);
+        current = r
+            .service
+            .confirm_pending_planned(OWNER, &current[0].id)
+            .await
+            .unwrap()
+            .pending;
+        assert_eq!(sent(&r), expected_sent);
+    }
+    assert_eq!(seen, ["p0@x.org", "p1@x.org", "p2@x.org"]);
+    assert!(current.is_empty());
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+}
+
+#[tokio::test]
+async fn confirmar_con_el_camino_viejo_un_paso_de_plan_ejecuta_solo_ese_y_corta_la_cadena() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    r.service
+        .confirm_pending(OWNER, &first.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 1, "sólo el paso 1");
+    // El resto se descartó: no quedó ningún paso 2 pendiente que confirmar.
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+    assert_eq!(sent(&r), 1);
+}
+
+#[tokio::test]
+async fn confirmar_planned_una_accion_suelta_la_ejecuta_y_vuelve_sin_pendientes() {
+    let r = rig(vec![call("send_mail", send_args())], true);
+    let planned = r.planned("mandale un correo a Ana").await.unwrap();
+    let reply = r
+        .service
+        .confirm_pending_planned(OWNER, &planned.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 1);
+    assert!(reply.pending.is_empty(), "{reply:?}");
+}
+
+#[tokio::test]
+async fn cerrar_la_conversacion_tras_confirmar_el_plan_limpia_el_paso_y_su_resto() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    r.service
+        .delete_conversation_as(OWNER, &r.conversation)
+        .await
+        .unwrap();
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+    let late = r
+        .service
+        .confirm_pending_planned(OWNER, &first.pending[0].id)
+        .await;
+    assert!(matches!(late, Err(Error::NotFound(_))), "{late:?}");
+    assert_eq!(sent(&r), 0);
+}
+
+#[tokio::test]
+async fn si_la_conversacion_se_cierra_entre_pasos_el_siguiente_no_se_registra() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    // Se cierra la conversación sin pasar por el borrado de drafts (sólo la saca del
+    // registro de conversaciones): el paso 1 sigue confirmable, el 2 no se registra.
+    r.service.delete_as(OWNER, &r.conversation).unwrap();
+    let reply = r
+        .service
+        .confirm_pending_planned(OWNER, &first.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 1);
+    assert!(reply.pending.is_empty(), "{reply:?}");
+    assert!(r.service.mail.pending.lock().by_id.is_empty());
+}
+
+#[tokio::test]
+async fn confirmar_un_paso_de_plan_de_otra_conexion_no_ejecuta_ni_consume_nada() {
+    let (r, plan_id) = planned_n_steps(2).await;
+    let first = r.service.confirm_plan_as(OWNER, &plan_id).await.unwrap();
+    let denied = r
+        .service
+        .confirm_pending_planned(":1.99", &first.pending[0].id)
+        .await;
+    assert!(matches!(denied, Err(Error::NotFound(_))), "{denied:?}");
+    assert_eq!(sent(&r), 0);
+    // El dueño todavía lo confirma.
+    r.service
+        .confirm_pending_planned(OWNER, &first.pending[0].id)
+        .await
+        .unwrap();
+    assert_eq!(sent(&r), 1);
 }
