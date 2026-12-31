@@ -1114,7 +1114,6 @@ impl AssistantService {
             conversation_id,
             request: content,
         };
-        let mut messages = to_chat_messages(&context);
         // Con el modelo local se usa el camino que exige localidad en el envío
         // (atrapa un cambio a remoto a mitad de turno); con un remoto consentido,
         // el camino normal. run_tool re-chequea el dominio por si el modelo llama
@@ -1124,29 +1123,31 @@ impl AssistantService {
             conversation_id: conversation_id.to_owned(),
         };
 
-        // Presupuesto del turno: cuántas llamadas en total y cuántos bytes de
-        // resultado se retienen para el próximo pedido. `MAX_TOOL_ITERATIONS`
-        // sólo acota cuántas veces responde el modelo; una sola respuesta puede
-        // traer decenas de llamadas.
+        // Presupuesto del turno: cuántas llamadas en total (el resto de los
+        // acumuladores va en `scratch`). `MAX_TOOL_ITERATIONS` sólo acota cuántas
+        // veces responde el modelo; una sola respuesta puede traer decenas de
+        // llamadas.
         let mut calls_used = 0usize;
-        let mut result_bytes = 0usize;
-        // Si el turno trajo datos del usuario (correo, calendario): su texto
-        // final no entra al historial reutilizable (no se persiste ni se
-        // reenvía en un chat posterior). Un turno sin esos datos conserva su
-        // historial normal.
-        let mut user_data = false;
-        // Modo Plan (dry-run): los pasos con efecto no se ejecutan; se juntan acá
-        // —su paso para la vista previa, más la acción y la ejecución, por si
-        // resulta ser uno solo— y se le devuelve al modelo un aviso de que quedaron
-        // planificados, para que siga planeando. En modo Execute esta lista queda
-        // vacía y el primer paso con efecto corta el turno como siempre.
-        let mut planned: Vec<(PlanStep, PendingAction, SendAction)> = Vec::new();
+        // Los acumuladores que el bucle y `absorb_step` se van pasando: el historial
+        // que se le arma al modelo; los pasos juntados en dry-run (modo Plan: los
+        // pasos con efecto no se ejecutan, se juntan —su paso para la vista previa,
+        // más la acción y su ejecución, por si resulta ser uno solo—); si el turno
+        // trajo datos de la persona (correo, calendario), que entonces no entran al
+        // historial reutilizable; y los bytes de resultado retenidos.
+        let mut scratch = TurnScratch {
+            messages: to_chat_messages(&context),
+            planned: Vec::new(),
+            user_data: false,
+            result_bytes: 0,
+        };
 
         for _ in 0..MAX_TOOL_ITERATIONS {
             let turn_result = if local_only {
-                self.backend.chat_tools_local_only(&messages, &tools).await
+                self.backend
+                    .chat_tools_local_only(&scratch.messages, &tools)
+                    .await
             } else {
-                self.backend.chat_tools(&messages, &tools).await
+                self.backend.chat_tools(&scratch.messages, &tools).await
             };
             let model_turn = match turn_result {
                 Ok(model_turn) => model_turn,
@@ -1174,14 +1175,14 @@ impl AssistantService {
                         return Ok(self.finish_plan(
                             &mut turn,
                             &turn_ref,
-                            user_data,
-                            planned,
+                            scratch.user_data,
+                            scratch.planned,
                             Some(text),
                         ));
                     }
                     // El texto que puede citar correo se devuelve a quien llama
                     // pero no se guarda en el historial reutilizable.
-                    if !user_data {
+                    if !scratch.user_data {
                         turn.reply = Some(text.clone());
                     }
                     return Ok(TurnOutcome::Reply(ChatReply {
@@ -1198,101 +1199,16 @@ impl AssistantService {
             }
             calls_used += calls.len();
             // El turno del asistente con las llamadas que pidió, para el próximo paso.
-            messages.push(ChatMessage::Assistant {
+            scratch.messages.push(ChatMessage::Assistant {
                 text: String::new(),
                 calls: calls.clone(),
             });
             for call in calls {
-                let id = call.id.clone();
-                match self.run_tool(&call, &ctx, model_local).await? {
-                    // Una acción pendiente. En modo Execute corta el turno: ahora
-                    // decide la persona. En modo Plan se registra como paso del plan
-                    // y el turno sigue, sin ejecutar nada con efecto.
-                    ToolStep::Pending { action, execute } => {
-                        if let TurnMode::Plan = mode {
-                            // El resumen del paso sale de la frase del skill (hecha
-                            // con los argumentos del modelo, nunca del llavero), y el
-                            // tipo `PlanStep` deja afuera destinatarios, asunto y
-                            // cuerpo: la vista previa no filtra secretos ni
-                            // borradores. El contrato recorta el resumen al tope.
-                            let step = PlanStep::new(action.kind.clone(), action.summary.clone());
-                            // Se le avisa al modelo que el paso quedó planificado y
-                            // que su resultado todavía no está, para que siga
-                            // planeando sin apoyarse en un efecto que no ocurrió. Es
-                            // un aviso nuestro, no un dato externo: no se enmarca.
-                            let stub = dry_run_stub(&action.kind);
-                            planned.push((step, action, execute));
-                            messages.push(ChatMessage::Tool { id, content: stub });
-                            // No se juntan más pasos que los que el plan puede
-                            // mostrar: al llegar al tope se finaliza con lo que hay.
-                            if planned.len() >= MAX_PLAN_STEPS {
-                                return Ok(self
-                                    .finish_plan(&mut turn, &turn_ref, user_data, planned, None));
-                            }
-                            continue;
-                        }
-                        // Modo Execute: se registra la acción y se corta el turno.
-                        // El resumen puede venir de datos del usuario (el asunto
-                        // de un borrador sacado de un correo o de un evento):
-                        // como el texto final, no entra al historial reutilizable
-                        // si el turno los tocó. Hoy la única herramienta que
-                        // devuelve `Pending` (`send_mail`) arma el resumen sólo
-                        // con los argumentos del modelo, y cualquier dato de
-                        // usuario llegó antes por un `Result { data: true }` que
-                        // prendió `user_data`. Una herramienta futura que **lea**
-                        // datos del usuario y devuelva `Pending` en la misma
-                        // llamada tendría que llevar su propio `data` a la
-                        // variante `Pending` para no esquivar esta guarda.
-                        let reply = self.register_pending(owner, conversation_id, action, execute);
-                        if !user_data {
-                            turn.reply = Some(reply.text.clone());
-                        }
-                        return Ok(TurnOutcome::Reply(reply));
-                    }
-                    ToolStep::Result {
-                        content,
-                        data,
-                        private,
-                    } => {
-                        // `private` (no `data`) decide el historial: una
-                        // habilidad pública (la ayuda) se enmarca igual pero su
-                        // intercambio se conserva para los seguimientos.
-                        user_data |= private;
-                        // El contenido externo (un correo, una página, un
-                        // archivo) es dato no confiable: se enmarca como tal
-                        // antes de dárselo al modelo. Los resultados sintéticos
-                        // nuestros (`data: false`: errores, permiso negado,
-                        // herramienta inexistente) son avisos del propio
-                        // sistema y van sin enmarcar.
-                        // Tope de bytes retenidos para el próximo pedido al
-                        // modelo, contado sobre el contenido CRUDO (el dato de la
-                        // herramienta) y antes de enmarcar: los delimitadores del
-                        // marco de dato no confiable son sobrecarga nuestra,
-                        // acotada, y no deben comerse el presupuesto de datos (si
-                        // no, una lectura que entraba se cae por el marco).
-                        result_bytes += content.len();
-                        if result_bytes > MAX_TOOL_RESULT_BYTES {
-                            return Ok(self.exhausted(&mut turn));
-                        }
-                        let content = if data {
-                            // Señal, no filtro: si el contenido trae marcas de
-                            // inyección, se registra de forma genérica (sin el
-                            // contenido ni la consulta, que nunca van al
-                            // registro) y se enmarca igual; no se corta el turno
-                            // ni se pide confirmación.
-                            if crate::memory::filter::has_injection_markers(&content) {
-                                tracing::warn!(
-                                    tool = %call.name,
-                                    "resultado de herramienta con señal de inyección; \
-                                     enmarcado como dato no confiable"
-                                );
-                            }
-                            crate::untrusted::frame_tool_output(&content)
-                        } else {
-                            content
-                        };
-                        messages.push(ChatMessage::Tool { id, content });
-                    }
+                let step = self.run_tool(&call, &ctx, model_local).await?;
+                if let CallStep::Finish(outcome) =
+                    self.absorb_step(step, mode, &mut turn, &turn_ref, &call, &mut scratch)
+                {
+                    return Ok(outcome);
                 }
             }
         }
@@ -1300,6 +1216,124 @@ impl AssistantService {
         // Se agotaron las iteraciones sin que el modelo cerrara: respuesta segura
         // sin acción, en los dos modos. Un turno agotado no dejó un plan completo.
         Ok(self.exhausted(&mut turn))
+    }
+
+    /// Procesa una llamada ya resuelta dentro del bucle del turno y dice si seguir
+    /// con la próxima o cerrar el turno. Un `Pending`: en modo Plan lo junta como
+    /// paso del plan (y cierra al llegar al tope); en Execute registra la acción y
+    /// corta el turno para que la persona la confirme. Un `Result`: acumula el
+    /// presupuesto de bytes (y cierra seguro si se pasa), marca `user_data` si la
+    /// habilidad trae datos de la persona, enmarca el contenido externo como dato no
+    /// confiable y lo agrega al historial para el próximo pedido al modelo.
+    fn absorb_step(
+        &self,
+        step: ToolStep,
+        mode: TurnMode,
+        turn: &mut Turn,
+        turn_ref: &TurnRef,
+        call: &crate::backend::ToolCall,
+        scratch: &mut TurnScratch,
+    ) -> CallStep {
+        let id = call.id.clone();
+        match step {
+            // Una acción pendiente. En modo Execute corta el turno: ahora decide la
+            // persona. En modo Plan se registra como paso del plan y el turno sigue,
+            // sin ejecutar nada con efecto.
+            ToolStep::Pending { action, execute } => {
+                if let TurnMode::Plan = mode {
+                    // El resumen del paso sale de la frase del skill (hecha con los
+                    // argumentos del modelo, nunca del llavero), y el tipo `PlanStep`
+                    // deja afuera destinatarios, asunto y cuerpo: la vista previa no
+                    // filtra secretos ni borradores. El contrato recorta el resumen al
+                    // tope.
+                    let plan_step = PlanStep::new(action.kind.clone(), action.summary.clone());
+                    // Se le avisa al modelo que el paso quedó planificado y que su
+                    // resultado todavía no está, para que siga planeando sin apoyarse
+                    // en un efecto que no ocurrió. Es un aviso nuestro, no un dato
+                    // externo: no se enmarca.
+                    let stub = dry_run_stub(&action.kind);
+                    scratch.planned.push((plan_step, action, execute));
+                    scratch
+                        .messages
+                        .push(ChatMessage::Tool { id, content: stub });
+                    // No se juntan más pasos que los que el plan puede mostrar: al
+                    // llegar al tope se finaliza con lo que hay.
+                    if scratch.planned.len() >= MAX_PLAN_STEPS {
+                        let steps = std::mem::take(&mut scratch.planned);
+                        return CallStep::Finish(self.finish_plan(
+                            turn,
+                            turn_ref,
+                            scratch.user_data,
+                            steps,
+                            None,
+                        ));
+                    }
+                    return CallStep::Continue;
+                }
+                // Modo Execute: se registra la acción y se corta el turno. El resumen
+                // puede venir de datos del usuario (el asunto de un borrador sacado de
+                // un correo o de un evento): como el texto final, no entra al historial
+                // reutilizable si el turno los tocó. Hoy la única herramienta que
+                // devuelve `Pending` (`send_mail`) arma el resumen sólo con los
+                // argumentos del modelo, y cualquier dato de usuario llegó antes por un
+                // `Result { data: true }` que prendió `user_data`. Una herramienta
+                // futura que **lea** datos del usuario y devuelva `Pending` en la misma
+                // llamada tendría que llevar su propio `data` a la variante `Pending`
+                // para no esquivar esta guarda.
+                let reply = self.register_pending(
+                    turn_ref.owner,
+                    turn_ref.conversation_id,
+                    action,
+                    execute,
+                );
+                if !scratch.user_data {
+                    turn.reply = Some(reply.text.clone());
+                }
+                CallStep::Finish(TurnOutcome::Reply(reply))
+            }
+            ToolStep::Result {
+                content,
+                data,
+                private,
+            } => {
+                // `private` (no `data`) decide el historial: una habilidad pública (la
+                // ayuda) se enmarca igual pero su intercambio se conserva para los
+                // seguimientos.
+                scratch.user_data |= private;
+                // Tope de bytes retenidos para el próximo pedido al modelo, contado
+                // sobre el contenido CRUDO (el dato de la herramienta) y antes de
+                // enmarcar: los delimitadores del marco de dato no confiable son
+                // sobrecarga nuestra, acotada, y no deben comerse el presupuesto de
+                // datos (si no, una lectura que entraba se cae por el marco).
+                scratch.result_bytes += content.len();
+                if scratch.result_bytes > MAX_TOOL_RESULT_BYTES {
+                    return CallStep::Finish(self.exhausted(turn));
+                }
+                // El contenido externo (un correo, una página, un archivo) es dato no
+                // confiable: se enmarca como tal antes de dárselo al modelo. Los
+                // resultados sintéticos nuestros (`data: false`: errores, permiso
+                // negado, herramienta inexistente) son avisos del propio sistema y van
+                // sin enmarcar.
+                let content = if data {
+                    // Señal, no filtro: si el contenido trae marcas de inyección, se
+                    // registra de forma genérica (sin el contenido ni la consulta, que
+                    // nunca van al registro) y se enmarca igual; no se corta el turno ni
+                    // se pide confirmación.
+                    if crate::memory::filter::has_injection_markers(&content) {
+                        tracing::warn!(
+                            tool = %call.name,
+                            "resultado de herramienta con señal de inyección; \
+                             enmarcado como dato no confiable"
+                        );
+                    }
+                    crate::untrusted::frame_tool_output(&content)
+                } else {
+                    content
+                };
+                scratch.messages.push(ChatMessage::Tool { id, content });
+                CallStep::Continue
+            }
+        }
     }
 
     /// Cierra un turno que se quedó sin presupuesto —de llamadas, de bytes o de
@@ -2026,6 +2060,31 @@ struct TurnRef<'a> {
     conversation_id: &'a str,
     /// El mensaje de la persona, para re-correr el turno al confirmar el plan.
     request: &'a str,
+}
+
+/// Los acumuladores mutables de un turno con herramientas, que el bucle y
+/// [`AssistantService::absorb_step`] se van pasando. Van juntos para no arrastrar
+/// cuatro `&mut` sueltos por cada llamada que se procesa.
+struct TurnScratch {
+    /// El historial que se le arma al modelo pedido tras pedido.
+    messages: Vec<ChatMessage>,
+    /// Los pasos con efecto juntados en modo Plan (dry-run): su paso para la vista
+    /// previa, más la acción y su ejecución, por si resulta ser uno solo. En modo
+    /// Execute queda vacío (el primer paso con efecto corta el turno).
+    planned: Vec<(PlanStep, PendingAction, SendAction)>,
+    /// Si el turno tocó datos de la persona (correo, calendario): su texto final no
+    /// entra al historial reutilizable.
+    user_data: bool,
+    /// Bytes de resultado retenidos para el próximo pedido al modelo (presupuesto).
+    result_bytes: usize,
+}
+
+/// Qué hacer tras procesar una llamada del modelo dentro del bucle del turno.
+enum CallStep {
+    /// Seguir con la próxima llamada o iteración.
+    Continue,
+    /// Cerrar el turno ya con este resultado.
+    Finish(TurnOutcome),
 }
 
 /// Lo que informa una confirmación: `AccountsSync` acepta el draft en la cola,
