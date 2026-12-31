@@ -54,20 +54,16 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use super::dbus::{backend_error, call_with_timeout, CALL_TIMEOUT};
 use super::SendAction;
 use crate::backend::BoxFuture;
 use crate::memory::filter::normalize_terms;
-use vasak_assistant_protocol::{cgroup_is_service, Error, PendingAction};
+use vasak_assistant_protocol::{Error, PendingAction};
 
-/// El nombre del servicio del escritorio en el bus de **sesión**, dónde vive su
-/// objeto y la unidad de usuario a la que systemd lo mapea (para verificar al
-/// dueño del nombre). El servicio despacha por nombre de método y no filtra por
-/// ruta ni interfaz, pero se usan las convencionales —las mismas que usan los
-/// demás clientes del escritorio— para que la llamada quede bien formada.
-const DESKTOP_SERVICE: &str = "org.vasak.os.Desktop";
-const DESKTOP_PATH: &str = "/org/vasak/os/Desktop";
-const DESKTOP_UNIT: &str = "vasak-desktop.service";
+/// El [`DesktopBus`] real que le habla al escritorio por D-Bus vive aparte, en
+/// `shortcuts_dbus.rs`, para excluir del cálculo de cobertura el glue de D-Bus que
+/// no se puede probar sin un bus real; se reexporta acá para que quien arma la capa
+/// lo use como `shortcuts::ZbusDesktop`.
+pub use super::shortcuts_dbus::ZbusDesktop;
 
 /// La subcarpeta del asistente dentro de la carpeta de estado, y el archivo de
 /// frases extra. El mismo criterio que la memoria y los reportes de diagnóstico.
@@ -277,76 +273,6 @@ pub trait DesktopBus: Send + Sync {
     fn invoke<'a>(&'a self, member: &'a str) -> BoxFuture<'a, Result<(), Error>>;
 }
 
-/// El [`DesktopBus`] real: le habla al escritorio por una conexión al bus de
-/// sesión.
-pub struct ZbusDesktop {
-    connection: zbus::Connection,
-}
-
-impl ZbusDesktop {
-    pub fn new(connection: zbus::Connection) -> Self {
-        Self { connection }
-    }
-}
-
-impl DesktopBus for ZbusDesktop {
-    fn invoke<'a>(&'a self, member: &'a str) -> BoxFuture<'a, Result<(), Error>> {
-        Box::pin(async move {
-            verify_desktop_owner(&self.connection).await?;
-            // Se espera respuesta a propósito: el escritorio contesta apenas
-            // despacha (los métodos que siguen trabajando lo hacen en otra tarea),
-            // así que un `Failed` sincrónico vuelve como error y se puede informar,
-            // y el plazo evita quedar colgado si no contesta.
-            call_with_timeout(
-                CALL_TIMEOUT,
-                self.connection.call_method(
-                    Some(DESKTOP_SERVICE),
-                    DESKTOP_PATH,
-                    Some(DESKTOP_SERVICE),
-                    member,
-                    &(),
-                ),
-            )
-            .await
-            .map(|_message| ())
-        })
-    }
-}
-
-/// Comprueba que el dueño de `org.vasak.os.Desktop` en el bus de sesión es el
-/// escritorio real —su proceso corre en el cgroup de `vasak-desktop.service`—
-/// antes de invocarle un método. Falla cerrado ([`Error::AccessDenied`]) si no se
-/// puede resolver el dueño, leer su pid o leer su cgroup, o si no coincide.
-async fn verify_desktop_owner(connection: &zbus::Connection) -> Result<(), Error> {
-    use zbus::names::BusName;
-
-    let deny = |motivo: String| Error::AccessDenied(motivo);
-
-    let bus = zbus::fdo::DBusProxy::new(connection)
-        .await
-        .map_err(backend_error)?;
-    let service = BusName::try_from(DESKTOP_SERVICE)
-        .map_err(|error| deny(format!("nombre del escritorio inválido: {error}")))?;
-    let owner = bus.get_name_owner(service).await.map_err(|error| {
-        deny(format!(
-            "nadie es dueño de {DESKTOP_SERVICE}: el escritorio no está en el bus ({error})"
-        ))
-    })?;
-    let pid = bus
-        .get_connection_unix_process_id(BusName::Unique(owner.into()))
-        .await
-        .map_err(|error| deny(format!("no se pudo leer el pid del escritorio: {error}")))?;
-    let cgroup = std::fs::read_to_string(format!("/proc/{pid}/cgroup"))
-        .map_err(|error| deny(format!("no se pudo leer el cgroup del escritorio: {error}")))?;
-    if cgroup_is_service(&cgroup, DESKTOP_UNIT) {
-        Ok(())
-    } else {
-        Err(deny(format!(
-            "el dueño de {DESKTOP_SERVICE} no es {DESKTOP_UNIT}: no se ejecuta el atajo"
-        )))
-    }
-}
-
 /// Lo que produce resolver un atajo: o ya se ejecutó (reversible) y hay un texto
 /// para la persona, o es una acción que la persona tiene que confirmar. Es el
 /// análogo de [`ToolOutcome`](super::ToolOutcome) para los atajos; el servicio lo
@@ -472,27 +398,33 @@ impl Default for Shortcuts {
     }
 }
 
-/// La carpeta de estado del asistente: `$STATE_DIRECTORY` (systemd) si está; si
-/// no, la de XDG (`~/.local/state`) más `vasak-assistant`. Una base relativa se
-/// descarta (`None`). El mismo criterio que la memoria y los reportes.
-fn state_dir() -> Option<PathBuf> {
-    let base = match std::env::var_os("STATE_DIRECTORY").filter(|value| !value.is_empty()) {
+/// La carpeta de estado del asistente a partir de `$STATE_DIRECTORY` (systemd) y
+/// de la base XDG (`~/.local/state`). `$STATE_DIRECTORY` manda si está y no está
+/// vacía; si no, la base XDG más `vasak-assistant`. Una base relativa se descarta
+/// (`None`). Pura (toma los dos valores) para poder probarla sin tocar el entorno;
+/// el mismo criterio que la memoria y los reportes.
+fn state_dir_from(
+    state_directory: Option<std::ffi::OsString>,
+    xdg_state: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let base = match state_directory.filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
-        None => dirs::state_dir()?.join(STATE_SUBDIR),
+        None => xdg_state?.join(STATE_SUBDIR),
     };
     base.is_absolute().then_some(base)
 }
 
-/// Las frases extra que la persona haya puesto en `shortcuts.json` de la carpeta
-/// de estado: un objeto JSON `{"clave de acción": ["frase", …]}`. Si no hay
-/// archivo, no se puede leer o no parsea, se devuelve vacío y se usan sólo las
-/// frases de fábrica (se anota el motivo, no se cae nada). **No recorre el home**
-/// ni toca otra cosa: un único archivo de sólo lectura.
-pub fn load_extra_phrases() -> HashMap<String, Vec<String>> {
-    let Some(path) = state_dir().map(|dir| dir.join(PHRASES_FILE)) else {
-        return HashMap::new();
-    };
-    let text = match std::fs::read_to_string(&path) {
+/// La carpeta de estado real: lee el entorno y la base XDG.
+fn state_dir() -> Option<PathBuf> {
+    state_dir_from(std::env::var_os("STATE_DIRECTORY"), dirs::state_dir())
+}
+
+/// Parsea el archivo de frases extra en `path`: un objeto JSON `{"clave de acción":
+/// ["frase", …]}`. Si no existe, no se puede leer o no parsea, devuelve vacío (se
+/// anota el motivo, salvo que no exista —lo normal—). Toma la ruta para poder
+/// probarla con un archivo temporal, sin depender de la carpeta de estado.
+fn extra_phrases_from(path: &std::path::Path) -> HashMap<String, Vec<String>> {
+    let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         // Que no exista es lo normal (nadie puso frases extra); no se anota.
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
@@ -507,6 +439,16 @@ pub fn load_extra_phrases() -> HashMap<String, Vec<String>> {
             tracing::warn!(?path, %error, "shortcuts.json inválido: se usan las frases de fábrica");
             HashMap::new()
         }
+    }
+}
+
+/// Las frases extra que la persona haya puesto en `shortcuts.json` de la carpeta
+/// de estado. **No recorre el home** ni toca otra cosa: un único archivo de sólo
+/// lectura. Si no hay carpeta de estado, vacío.
+pub fn load_extra_phrases() -> HashMap<String, Vec<String>> {
+    match state_dir() {
+        Some(dir) => extra_phrases_from(&dir.join(PHRASES_FILE)),
+        None => HashMap::new(),
     }
 }
 
